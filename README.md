@@ -13,6 +13,18 @@ A minimalist railway dispatching game and trackside board simulator—or maybe s
 
 ---
 
+## What's New in `v26.1205.10` (Since `v26.1127.14`)
+
+- **New Component — ApexBOSVox ([`ApexBOSVox.py`](ApexBOSVox.py) / [VOX_README.md](VOX_README.md))**: Clean-room **160 MHz AAR VHF (Ch 007–097, `160.215–161.565 MHz`) NFM Live Voice Monitor & DTMF Crossing Receiver**. Uses a **Shared Overlap-Save FFT Channelizer** (~40× speedup, decoding all 10 default or all 91 AAR channels in real time), a **dedicated child `multiprocessing.Process` speaker sink** (`sounddevice`/PortAudio primary with `pygame.mixer` fallback and `mute`/`unmute`/`audio`/`vol` controls), **baked `-6 dB/octave` FM de-emphasis + `275–2800 Hz` voice FIR + STFT Wiener spectral hiss suppression**, and **user-adjustable FM-quieting / RSSI squelch (`sq`)** with hysteresis and hang timer.
+- **WIU / CTC Research Mode vs. Monitoring Mode (`ApexBOS.220.py` & `View_ApexBOS.220.py`)**: Press **`F2`** (or click **`Mode: Monitor`**) to toggle between fast **Simple Monitoring Mode** and **WIU/CTC Research Mode**, unlocking live **WIU Bits (`P`)**, **CTC Bits (`C`)**, and **WIU/CTC Activity Timeline & Observed Train Discoveries (`T`)** with turnout/plant switch inference, `[Apply]` auto-binding, colored **Observed Signal Halos**, layout-tied `<layout_stem>_wiu_discovery.json` export, and `Start Over`.
+- **Locomotive Telemetry (`config/loco_rules.json`)**: Engine & Viewer now decode locomotive packets and populate Train Board Locos.
+- **Privacy-First Class D EMP Monitoring (`emp_panel.py` / `config/emp_rules.json`)**: Optional conversation tracking for non-private Class D EMP traffic (alert tiers, CTC correlation, GPS map pin, and locomotive linkage). To monitor EMP messages in the Viewer, **the EMP Panel (`+EMP`) must be added to your layout** in Creator. Private/crew/employee EMP message IDs are permanently blocked and personal/foreman/EIC names in bulletins are automatically censored across raw logs, cache, and UI.
+- **UI/UX Upgrades in Viewer & Creator**: Top HUD buttons take click priority over floating panels; **double-click** filename autocomplete suggestions to load/save immediately; **ApexBOS Creator** adds smart non-occluding property editor placement, `Ctrl/Shift` modifier picking, middle-click signal `Protects <-> Rear` swap, bit-offset suggestions, last-GPS pick reuse, startup last-layout resume, and automatic `<layout_stem>_wiu_discovery.json` import prompts.
+- **Grabber, Flux, Engine & Viewer Efficiency**: Shared binary-delta Engine→Viewer streaming (`ABBD`/`ABD1`/`ABD2`), binary frame fast-path in Flux (`b'I'`/`b'A{'`/`b'E{'`/`b'B{'`), restored Grabber demodulator filter yield with `0.5s` TIU refresh, dynamic minimum sample-rate calculation, graceful `MemoryError` recovery, and minimal `2s` `I/O Flow` indicator.
+- **Compliance & Setup (`ApexBOSBanc` & `setup_wizard.py`)**: Red & Yellow **47 U.S.C. § 605** legal warning banner on Banc console startup (auto-skipped for boot/scripts), Telnet welcome, and Setup Wizard Step 3; plus Setup Wizard Step 1 `sounddevice` recommendation for ApexBOSVox and Python 3.6+ compatibility.
+
+---
+
 ## Table of Contents
 
 1. [Ecosystem Overview: The Dual-World Architecture](#ecosystem-overview-the-dual-world-architecture)
@@ -86,9 +98,10 @@ ApexBOS is partitioned into modular, independently executable components. Each c
 | **ApexBOSGrabber** | [ApexBOSGrabber.py](ApexBOSGrabber.py) | [GRABBER_README.md](GRABBER_README.md) | High-speed 220 MHz PTC SDR receiver and $\pi/4$-DQPSK demodulator. Decodes 220 MHz bursts, executes Viterbi and Reed-Solomon FEC, filters noisy control packets (`0x01`/`0x04`/`0x05`) outbound by default while counting them in stats and showing all packets in Chroma, and publishes streams over ZeroMQ PUB sockets (`18071`–`18131`) and UDP. |
 | **ApexBOSLatch** | [ApexBOSLatch.py](ApexBOSLatch.py) | [LATCH_README.md](LATCH_README.md) | Clean-room 900 MHz ATCS (AAR Spec 200) 4800 bps 2-FSK + BCH(48, 32) SDR demodulator. Monitors 935 MHz BCP and 896 MHz MCP channels on a dedicated SDR (with independent gain/PPM) and publishes unified telemetry to Flux, Engine, Packet Scroller, Spy (`18201`), and Chroma (`18299`/`18298`). |
 | **ApexBOSFred** | [ApexBOSFred.py](ApexBOSFred.py) | [FRED_README.md](FRED_README.md) | Clean-room 450 MHz EOT/HOT (AAR S-9152) 1200-baud coherent FFSK + BCH(63, 45) & DPU/RLC SDR demodulator (with independent gain/PPM). Decodes rear brake pressure, motion, marker light, battery health, and DPU consist telemetry into Flux, Engine Train Board, Packet Scroller, Spy (`18301`), and Chroma (`18399`/`18398`). |
+| **ApexBOSVox** | [ApexBOSVox.py](ApexBOSVox.py) | [VOX_README.md](VOX_README.md) | Clean-room 160 MHz AAR VHF (Ch 007–097) NFM Live Voice Monitor & ITU-T Q.23 DTMF crossing/wayside tone decoder. Runs a Shared Overlap-Save FFT Channelizer, dedicated speaker process (`sounddevice` / `pygame.mixer`) with de-emphasis + Wiener hiss removal + adjustable squelch (`sq`), and publishes DTMF frames (`b'B{...}'`) on `18401` and Chroma IQ/control on `18499`/`18498`. |
 | **ApexBOSScanner** | [ApexBOSScanner.py](ApexBOSScanner.py) | [SCANNER_README.md](SCANNER_README.md) | Automated ITC 220 MHz channel scanner & master oscillator PPM calibrator. Hunts active PTC channels (97–176), sweeps tuner offsets $\pm 4$ PPM, calculates consensus tuner PPM and safe gain headroom, and updates Grabber configurations. |
-| **ApexBOSChroma** | [ApexBOSChroma.py](ApexBOSChroma.py) | [CHROMA_README.md](CHROMA_README.md) | Real-time multi-band Pygame FFT spectrum analyzer & scrolling waterfall covering **PTC 220 MHz**, **ATCS 935/896 MHz**, and **FRED 457/452 MHz** (RTL-SDR, SDRplay, SoapySDR, Standalone, & `--mock`). Features dynamic Native/Wideband (`2.304 MS/s`) switching, live PPM/Gain/Bias-T controls, high-contrast EMP black-dot blips, and full all-packet visibility via Grabber's XPUB tap. |
-| **ApexBOSFlux** | [ApexBOSFlux.py](ApexBOSFlux.py) | [FLUX_README.md](FLUX_README.md) | Asynchronous multi-channel, multi-band telemetry aggregator. Collects ZMQ streams from Grabber, Latch, and Fred, performs sliding-window deduplication, relays packets locally on UDP multicast (`239.1.1.1:23003`), and uploads encrypted bursts (plus optional opt-in private sensor anchors) to Banc Cloud. |
+| **ApexBOSChroma** | [ApexBOSChroma.py](ApexBOSChroma.py) | [CHROMA_README.md](CHROMA_README.md) | Real-time multi-band Pygame FFT spectrum analyzer & scrolling waterfall covering **PTC 220 MHz**, **ATCS 935/896 MHz**, **FRED 457/452 MHz**, and **BELL/VOX 160 MHz AAR VHF** (RTL-SDR, SDRplay, SoapySDR, Standalone, & `--mock`). Features dynamic Native/Wideband (`2.304 MS/s`) switching, live PPM/Gain/Bias-T controls, high-contrast EMP black-dot blips, and full all-packet visibility via Grabber's XPUB tap. |
+| **ApexBOSFlux** | [ApexBOSFlux.py](ApexBOSFlux.py) | [FLUX_README.md](FLUX_README.md) | Asynchronous multi-channel, multi-band telemetry aggregator. Collects ZMQ streams from Grabber, Latch, Fred, and Vox, performs sliding-window deduplication, relays packets locally on UDP multicast (`239.1.1.1:23003`), and uploads encrypted bursts (plus optional opt-in private sensor anchors) to Banc Cloud. |
 | **ApexBOSBanc** | [ApexBOSBanc.py](ApexBOSBanc.py)<br/>[rf_localizer.py](rf_localizer.py) | [BANC_README.md](BANC_README.md) | Dual-stack (IPv4/IPv6) cloud telemetry server. Features SQLite WAL storage, rolling TOTP authentication (`mosfet_auth`), centralized layout distribution, inter-station Foamer Chat relay (TCP `23009`), and a **privacy-preserving multi-SDR RF Triangulation Engine** (`rf_localizer.py`) estimating stationary WIU and moving EOT/HOT/DPU locations under strict k-anonymity. |
 | **Dispatcher Engine** | [ApexBOS.220.py](ApexBOS.220.py)<br/>[dispatcher_engine.py](dispatcher_engine.py) | [ENGINE_README.md](ENGINE_README.md) | The computational heart of the system. Compiles layout geometries, ingests 220/900/450 MHz telemetry from multicast or Banc, resolves WIU & CTC rules (`K`/`C`/letterless/Out-of-Service `; Z...` bits, PTC-over-CTC priority), infers PTC & EOT/HOT/DPU trains, reloads the Viewer's active layout on `'r'`, and broadcasts delta frames (`224.1.1.1:5007`). |
 | **ApexBOS Viewer** | [View_ApexBOS.220.py](View_ApexBOS.220.py) | [VIEWER_README.md](VIEWER_README.md) | Hardware-accelerated Pygame trackside display. Renders glowing clear/route/occupied/dotted-OOS track blocks, multi-head signals, power turnouts, sortable **Train Board** (PTC + EOT/HOT/DPU), minimal labels with `<fn±N>` font sizing, live session-only WIU/Bit/CTC Inspector overrides, right-click GPS mini-map, WIU table, and operator chat. |
@@ -107,20 +120,23 @@ The diagram below illustrates the end-to-end data pipeline across local hardware
 ```mermaid
 flowchart TD
     subgraph RF_Layer["1. RF Ingestion - Local Site (Multi-SDR Ready)"]
-        ANT["220 / 900 / 450 MHz Antennas"] --> SDR["RTL-SDR / SDRplay RSP1B / SoapySDR"]
+        ANT["220 / 900 / 450 / 160 MHz Antennas"] --> SDR["RTL-SDR / SDRplay RSP1B / SoapySDR"]
         SDR --> GRAB["ApexBOSGrabber.py<br/>220 MHz PTC Demod"]
         SDR --> LATCH["ApexBOSLatch.py<br/>900 MHz ATCS Demod"]
         SDR --> FRED["ApexBOSFred.py<br/>450 MHz EOT/HOT Demod"]
+        SDR --> VOX["ApexBOSVox.py<br/>160 MHz AAR Voice + DTMF"]
     end
 
     subgraph Relay_Layer["2. Telemetry Aggregation"]
         GRAB -->|"ZMQ PUB 18071..18131"| FLUX["ApexBOSFlux.py<br/>Local Multicast Relay"]
         LATCH -->|"ZMQ PUB 18201"| FLUX
         FRED -->|"ZMQ PUB 18301"| FLUX
+        VOX -->|"ZMQ PUB 18401"| FLUX
         GRAB -.->|"ZeroMQ or UDP"| SPY["ApexBOSSpy.py<br/>Packet Inspector"]
         GRAB -.->|"ZMQ XPUB 18099 + REP 18098"| CHROMA["ApexBOSChroma.py<br/>Multi-Band RF Spectrum"]
         LATCH -.->|"XPUB 18299 / REP 18298"| CHROMA
         FRED -.->|"XPUB 18399 / REP 18398"| CHROMA
+        VOX -.->|"XPUB 18499 / REP 18498"| CHROMA
     end
 
     subgraph Cloud_Layer["3. Cloud WAN Infrastructure"]
@@ -149,6 +165,7 @@ flowchart TD
 | `18098`–`18099` | TCP (ZeroMQ REP / XPUB) | Localhost | ApexBOSGrabber | ApexBOSChroma | Localhost-only gated IQ spectrum tap (`18099`, 0% load when unsubscribed) and live SDR control bridge (`18098`) for ApexBOSChroma (220 MHz PTC). |
 | `18201` / `18298`–`18299` | TCP (ZeroMQ PUB / REP / XPUB) | Unicast / Localhost | ApexBOSLatch | Flux / Spy / Chroma | 900 MHz ATCS decoded telemetry stream (`18201`), Chroma control bridge (`18298`), and gated IQ spectrum tap (`18299`). |
 | `18301` / `18398`–`18399` | TCP (ZeroMQ PUB / REP / XPUB) | Unicast / Localhost | ApexBOSFred | Flux / Spy / Chroma | 450 MHz EOT/HOT decoded telemetry stream (`18301`), Chroma control bridge (`18398`), and gated IQ spectrum tap (`18399`). |
+| `18401` / `18498`–`18499` | TCP (ZeroMQ PUB / REP / XPUB) | Unicast / Localhost | ApexBOSVox | Flux / Spy / Chroma | 160 MHz AAR VHF DTMF crossing telemetry stream (`18401`), Chroma control bridge (`18498`), and gated IQ spectrum tap (`18499`). |
 | `239.1.1.1:23003` | UDP Multicast | Local LAN | ApexBOSFlux | Dispatcher Engine / Spy | Local area network telemetry distribution for sub-millisecond packet delivery. |
 | `23009` | TCP (Dual-Stack IPv4/IPv6) | WAN / LAN | ApexBOSFlux / Engine / Viewer | ApexBOSBanc Cloud | Encrypted cloud telemetry uplink, packet archives, layout synchronization, and Foamer Chat. |
 | `23010` | TCP (HTTP / Telnet) | Localhost / LAN | Browser / Terminal | ApexBOSBanc | Banc cloud telemetry monitoring dashboard, active connection table, and cooldown manager. |
@@ -527,7 +544,8 @@ python View_ApexBOS.220.py --engine-port 5018 --mcast-port 5017
 
 ### Automatic Frequency Calibration, Live Spectrum & Gain Optimization
 - **ApexBOSScanner**: Built-in channel scanner and oscillator calibration tool ([ApexBOSScanner.py](ApexBOSScanner.py) / [SCANNER_README.md](SCANNER_README.md)). Sweeps channels 97 to 176, identifies active transmitters via physical-layer 64-bit unique word correlation, performs a $\pm 4\text{ PPM}$ sweep to find the consensus tuner offset, and calculates the optimal RF gain providing $\ge 12\text{ dB}$ headroom to prevent front-end clipping. Run standalone or from the Launcher dashboard.
-- **ApexBOSChroma**: Real-time PTC 220 MHz FFT spectrum analyzer & scrolling waterfall ([ApexBOSChroma.py](ApexBOSChroma.py) / [CHROMA_README.md](CHROMA_README.md)). Attaches directly to a running Grabber without impacting demodulation (or runs standalone directly on the RTL-SDR), letting you visually inspect signal quality, ADC clipping, fading RSSI peaks, and flowing packet blips while adjusting PPM, Gain, Bias-T, Wideband (`2.304 MS/s`), and monitored channels live.
+- **ApexBOSChroma**: Real-time multi-band FFT spectrum analyzer & scrolling waterfall ([ApexBOSChroma.py](ApexBOSChroma.py) / [CHROMA_README.md](CHROMA_README.md)). Attaches directly to a running Grabber, Latch, Fred, or Vox without impacting demodulation (or runs standalone directly on the RTL-SDR/SDRplay/SoapySDR), letting you visually inspect signal quality across **220 MHz PTC**, **900 MHz ATCS**, **450 MHz EOT/HOT/DPU**, and **160 MHz AAR VHF**, ADC clipping, fading RSSI peaks, and flowing packet blips while adjusting PPM, Gain, Bias-T, Wideband (`2.304 MS/s`), and monitored channels live.
+- **ApexBOSVox (160 MHz AAR VHF Voice + DTMF)**: Run `python ApexBOSVox.py` (or enable Step 9 in `setup_wizard.py`, installing the optional `sounddevice` package recommended on Step 1 for lowest-latency PortAudio output) to monitor live railroad voice dispatchers on computer speakers with baked `-6 dB/oct` FM de-emphasis + Wiener hiss suppression (`mute`/`unmute`/`m`, `audio <ch|all>`, `vol <0-100>`, `sq <dB|auto|+|->`) while decoding crossing/wayside DTMF commands into Flux/Engine. See [VOX_README.md](VOX_README.md) for full details.
 
 ---
 

@@ -5,7 +5,7 @@
 
 **ApexBOSLatch** ([ApexBOSLatch.py](ApexBOSLatch.py)) is a standalone, clean-room Python/NumPy Software-Defined Radio (SDR) demodulator and decoder for North American **900 MHz ATCS (AAR Specification 200)** 4800 bps 2-FSK railway telemetry.
 
-Designed to run on a dedicated SDR alongside [ApexBOSGrabber](GRABBER_README.md) (220 MHz PTC) and [ApexBOSFred](FRED_README.md) (450 MHz EOT/HOT), `ApexBOSLatch` streams decoded wayside indications and control messages directly into **ApexBOSFlux**, **Dispatcher Engine**, the **Layout Packet Scroller**, **ApexBOSSpy**, and **ApexBOSChroma**.
+Designed to run on a dedicated SDR alongside [ApexBOSGrabber](GRABBER_README.md) (220 MHz PTC), [ApexBOSFred](FRED_README.md) (450 MHz EOT/HOT), and [ApexBOSVox](VOX_README.md) (160 MHz AAR VHF Voice + DTMF), `ApexBOSLatch` streams decoded wayside indications and control messages directly into **ApexBOSFlux**, **Dispatcher Engine**, the **Layout Packet Scroller**, **ApexBOSSpy**, and **ApexBOSChroma** (`v26.1205.10`, Python 3.6+ compatible).
 
 ---
 

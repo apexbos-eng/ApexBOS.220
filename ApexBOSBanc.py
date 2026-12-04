@@ -76,16 +76,41 @@ if not hasattr(asyncio, "run") or getattr(asyncio.run, "_is_compat", False):
         return loop.run_until_complete(coro)
     _compat_asyncio_run._is_compat = True
     asyncio.run = _compat_asyncio_run
-if hasattr(asyncio, "Server") and not hasattr(asyncio.Server, "serve_forever"):
-    async def _compat_serve_forever(self):
-        loop = getattr(self, "_loop", None) or asyncio.get_event_loop()
-        fut = loop.create_future()
-        try:
-            await fut
-        except asyncio.CancelledError:
+
+if not hasattr(asyncio, "all_tasks") and hasattr(asyncio, "Task") and hasattr(asyncio.Task, "all_tasks"):
+    asyncio.all_tasks = lambda loop=None: {t for t in asyncio.Task.all_tasks(loop=loop) if not t.done()}
+
+_async_srv_cls = getattr(asyncio, "Server", None) or (getattr(asyncio, "base_events", None) and getattr(asyncio.base_events, "Server", None))
+if _async_srv_cls is not None:
+    if not hasattr(_async_srv_cls, "wait_closed"):
+        async def _compat_srv_wait_closed(self):
+            await asyncio.sleep(0)
+        _async_srv_cls.wait_closed = _compat_srv_wait_closed
+    if not hasattr(_async_srv_cls, "serve_forever"):
+        async def _compat_srv_serve_forever(self):
+            loop = getattr(self, "_loop", None) or asyncio.get_event_loop()
+            fut = loop.create_future()
+            try:
+                await fut
+            except asyncio.CancelledError:
+                self.close()
+                await self.wait_closed()
+        _async_srv_cls.serve_forever = _compat_srv_serve_forever
+    if not hasattr(_async_srv_cls, "__aenter__"):
+        async def _compat_srv_aenter(self):
+            return self
+        _async_srv_cls.__aenter__ = _compat_srv_aenter
+    if not hasattr(_async_srv_cls, "__aexit__"):
+        async def _compat_srv_aexit(self, *exc):
             self.close()
             await self.wait_closed()
-    asyncio.Server.serve_forever = _compat_serve_forever
+        _async_srv_cls.__aexit__ = _compat_srv_aexit
+
+_async_sw_cls = getattr(asyncio, "StreamWriter", None) or (getattr(asyncio, "streams", None) and getattr(asyncio.streams, "StreamWriter", None))
+if _async_sw_cls is not None and not hasattr(_async_sw_cls, "wait_closed"):
+    async def _compat_sw_wait_closed(self):
+        await asyncio.sleep(0)
+    _async_sw_cls.wait_closed = _compat_sw_wait_closed
 from collections import deque
 from datetime import datetime, timezone
 from cryptography.fernet import Fernet
@@ -2775,7 +2800,67 @@ async def ui_reader_task(reader, writer, server: BancServer, session_state: dict
     except Exception:
         pass
 
+async def _wait_for_telnet_enter(reader) -> bool:
+    """Reads bytes from a telnet stream until Enter (CR/LF) is pressed, ignoring telnet IAC sequences."""
+    in_iac = False
+    in_iac_sb = False
+    need_opt = False
+    while True:
+        try:
+            data = await reader.read(64)
+        except Exception:
+            return False
+        if not data:
+            return False
+        for b in data:
+            if in_iac_sb:
+                if in_iac:
+                    in_iac = False
+                    if b == 240:  # SE
+                        in_iac_sb = False
+                elif b == 255:
+                    in_iac = True
+                continue
+            if need_opt:
+                need_opt = False
+                continue
+            if in_iac:
+                in_iac = False
+                if b == 250:  # SB
+                    in_iac_sb = True
+                elif b >= 251:  # WILL/WONT/DO/DONT take 1 option byte
+                    need_opt = True
+                continue
+            if b == 255:  # IAC
+                in_iac = True
+                continue
+            if b in (10, 13):  # LF / CR
+                return True
+
+
 async def telnet_ui_handler(reader, writer, server: BancServer):
+    try:
+        prompt_banner = (
+            "\033[2J\033[H"
+            + format_sec605_warning(use_color=True, sec_symbol="\u00a7").replace("\n", "\r\n")
+            + f"\r\n\r\n{C_RED}{C_BOLD}>>> {C_YELLOW}{C_BOLD}Press [ENTER] to acknowledge that you have read this warning: {C_RESET}"
+        )
+        writer.write(prompt_banner.encode("utf-8"))
+        await writer.drain()
+        if not await _wait_for_telnet_enter(reader):
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except Exception:
+                pass
+            return
+    except Exception:
+        try:
+            writer.close()
+        except Exception:
+            pass
+        return
+
     session_state = {"buffer": ""}
     w_task = asyncio.create_task(ui_writer_task(writer, server, session_state))
     r_task = asyncio.create_task(ui_reader_task(reader, writer, server, session_state))
@@ -2800,6 +2885,11 @@ def create_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--display", action="store_true", help="Display the UI locally in the console")
     parser.add_argument("--no-tui", action="store_true", help="Run console display in plain text scrolling mode")
     parser.add_argument("--no-color", action="store_true", help="Disable ANSI terminal colors")
+    parser.add_argument(
+        "--acknowledge-warning",
+        action="store_true",
+        help="Non-interactive confirmation that the 47 U.S.C. Sec. 605 legal warning has been read (for headless daemons)",
+    )
     parser.add_argument("--inspect-db", type=int, metavar="LIMIT", help="Print the latest N rows from the database and exit")
     parser.add_argument(
         "--mirror",
@@ -3010,6 +3100,160 @@ def _unwrap_unified_banc_config(raw_cfg: dict) -> dict:
     return banc_cfg
 
 
+def format_sec605_warning(use_color: bool = True, sec_symbol: Optional[str] = None) -> str:
+    """Builds the 47 U.S.C. Sec. 605 unauthorized communications warning banner in Red & Yellow."""
+    if sec_symbol is None:
+        enc = getattr(sys.stdout, "encoding", None) or "utf-8"
+        try:
+            "\u00a7".encode(enc)
+            sec_sym = "\u00a7"
+        except Exception:
+            sec_sym = "Sec."
+    else:
+        sec_sym = sec_symbol
+
+    bar = "=" * 78
+    if use_color:
+        r = C_RED + C_BOLD
+        y = C_YELLOW
+        yb = C_YELLOW + C_BOLD
+        banner_bg = "\033[41;1;93m"  # Red background, bold yellow text
+        rst = C_RESET
+    else:
+        r = y = yb = banner_bg = rst = ""
+
+    lines = [
+        f"{r}{bar}{rst}",
+        f"{banner_bg}  LEGAL WARNING: 47 U.S.C. {sec_sym} 605 - UNAUTHORIZED PUBLICATION OR USE OF COMMUNICATIONS  {rst}",
+        f"{r}{bar}{rst}",
+        f"{y}  Under {r}47 U.S.C. {sec_sym} 605{rst}{y}, unauthorized interception, receipt, divulgence, publication,{rst}",
+        f"{y}  or use of non-public radio or wire communications (including publishing or using{rst}",
+        f"{y}  intercepted transmissions for your own benefit or the benefit of another not{rst}",
+        f"{y}  entitled thereto) is strictly prohibited by federal law and may carry civil and{rst}",
+        f"{y}  criminal penalties.{rst}",
+        "",
+        f"{y}  By starting and operating {yb}ApexBOSBanc{rst}{y}, you confirm that your collection,{rst}",
+        f"{y}  storage, relay, and publication of telemetry comply with all applicable laws{rst}",
+        f"{y}  and {r}47 U.S.C. {sec_sym} 605{rst}{y}.{rst}",
+        f"{r}{bar}{rst}",
+    ]
+    return "\n".join(lines)
+
+
+def _enable_console_ansi_if_supported(no_color: bool = False) -> bool:
+    """Enables ANSI Red/Yellow rendering across Linux/macOS/Windows consoles."""
+    if no_color:
+        return False
+    try:
+        import config_loader as _cfg_term
+        _, use_color, _ = _cfg_term.init_terminal_mode(no_color=False, announce_fallback=False)
+        if use_color:
+            return True
+    except Exception:
+        pass
+    if sys.platform == "win32":
+        try:
+            import colorama
+            colorama.init()
+            return True
+        except Exception:
+            return bool(os.environ.get("WT_SESSION") or os.environ.get("TERM"))
+    return os.environ.get("TERM", "").lower() != "dumb"
+
+
+def is_boot_or_script_launch(args=None) -> bool:
+    """
+    Returns True when ApexBOSBanc is started non-interactively (at OS boot, as a service/scheduler
+    task, or from an automated/background script) so startup does not hang waiting for [ENTER].
+    """
+    if args is not None and bool(getattr(args, "acknowledge_warning", False)):
+        return True
+    for env_key in ("APEXBOS_AUTOSTART", "APEXBOS_HEADLESS", "APEXBOS_SCRIPT"):
+        if os.environ.get(env_key, "").strip().lower() in ("1", "true", "yes", "on"):
+            return True
+    # Linux systemd sets INVOCATION_ID / JOURNAL_STREAM automatically for service units
+    if os.environ.get("INVOCATION_ID") or os.environ.get("JOURNAL_STREAM"):
+        return True
+    # Boot tasks (Windows Task Scheduler, macOS launchd, cron, nohup < /dev/null) & scripts lack a TTY stdin
+    if sys.stdin is None or not hasattr(sys.stdin, "isatty"):
+        return True
+    try:
+        if not sys.stdin.isatty():
+            return True
+    except Exception:
+        return True
+    # On Windows, NUL (e.g. subprocess.DEVNULL / background service) reports isatty() == True;
+    # confirm stdin is an actual interactive console handle via GetConsoleMode.
+    if sys.platform == "win32":
+        try:
+            fd = sys.stdin.fileno()
+        except Exception:
+            fd = None
+        if fd is not None:
+            try:
+                import ctypes
+                import msvcrt
+                handle = msvcrt.get_osfhandle(fd)
+                mode = ctypes.c_uint32(0)
+                if ctypes.windll.kernel32.GetConsoleMode(handle, ctypes.byref(mode)) == 0:
+                    return True
+            except Exception:
+                pass
+    # Detached tmux session (e.g., background script launching tmux new-session -d)
+    if os.environ.get("TMUX"):
+        try:
+            import subprocess
+            res = subprocess.run(
+                ["tmux", "display-message", "-p", "#{session_attached}"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                universal_newlines=True,
+                timeout=1.0,
+            )
+            if res.returncode == 0 and res.stdout.strip() == "0":
+                return True
+        except Exception:
+            pass
+    return False
+
+
+def prompt_sec605_acknowledgment(
+    use_color: Optional[bool] = None,
+    input_fn=None,
+    auto_acknowledged: Optional[bool] = None,
+) -> bool:
+    """
+    Displays the Red & Yellow 47 U.S.C. Sec. 605 warning and waits for Enter acknowledgment
+    in interactive sessions. Automatically proceeds without blocking when started at boot or
+    from a non-interactive script (still printing the warning to console/log).
+    """
+    if use_color is None:
+        use_color = _enable_console_ansi_if_supported(no_color=False)
+    print("\n" + format_sec605_warning(use_color=use_color), flush=True)
+    if auto_acknowledged is None:
+        auto_acknowledged = is_boot_or_script_launch()
+    r = (C_RED + C_BOLD) if use_color else ""
+    yb = (C_YELLOW + C_BOLD) if use_color else ""
+    rst = C_RESET if use_color else ""
+    if auto_acknowledged:
+        print(
+            f"{yb}[*] Non-interactive / boot / script launch detected: 47 U.S.C. 605 warning logged (Enter prompt skipped).{rst}"
+            if use_color
+            else "[*] Non-interactive / boot / script launch detected: 47 U.S.C. 605 warning logged (Enter prompt skipped).",
+            flush=True,
+        )
+        return True
+    prompt_str = f"{r}>>> {yb}Press [ENTER] to acknowledge that you have read and understand this warning: {rst}"
+    reader = input if input_fn is None else input_fn
+    try:
+        reader(prompt_str)
+    except EOFError:
+        err_msg = "Legal warning acknowledgment requires pressing Enter in an interactive terminal."
+        print(f"{r}[!] {err_msg}{rst}" if use_color else f"[!] {err_msg}", file=sys.stderr, flush=True)
+        return False
+    return True
+
+
 async def main():
     parser = create_arg_parser()
     args = parser.parse_args()
@@ -3067,6 +3311,13 @@ async def main():
             for s in stats:
                 print(f"Channel {s[0]}: {s[1]} packets")
         sys.exit(0)
+
+    _warn_color = False if bool(getattr(args, "no_color", False)) else _enable_console_ansi_if_supported(no_color=False)
+    if not prompt_sec605_acknowledgment(
+        use_color=_warn_color,
+        auto_acknowledged=is_boot_or_script_launch(args),
+    ):
+        sys.exit(1)
 
     server = BancServer(config)
     asyncio.create_task(db_cleanup_loop(server))

@@ -26,7 +26,7 @@ import re
 from typing import Dict, List, Optional, Tuple, Any, Set
 import math
 import time
-from datetime import datetime
+from datetime import datetime, timezone, timedelta
 from version import VERSION
 
 # Train source labels displayed in Engine, Viewer, Creator, and Train Scroller
@@ -35,6 +35,8 @@ TRAIN_SOURCE_EMP = "EMP"
 TRAIN_SOURCE_HOT_EOT = "HOT/EOT"
 TRAIN_SOURCE_DPU = "DPU"
 TRAIN_SOURCE_HOT_EOT_DPU = "HOT/EOT/DPU"
+TRAIN_SOURCE_OBSERVED = "Observed"
+TRAIN_SOURCE_LOCO = "PTC Loco"
 
 # RF train lifecycle & correlation parameters
 RF_TRAIN_TIMEOUT_SEC = 420.0        # 7 minutes of inactivity -> delete EOT/HOT or DPU train
@@ -74,6 +76,36 @@ def fade_rgb_by_age(
     )
 
 
+_HAS_DATETIME_FROMISOFORMAT = hasattr(datetime, "fromisoformat")
+_RE_ISO_OFFSET = re.compile(r"([+-])(\d{2}):?(\d{2})$")
+
+
+def _parse_iso_timestamp(ts_str: str) -> float:
+    s = ts_str.strip()
+    if _HAS_DATETIME_FROMISOFORMAT:
+        return datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp()
+    tzinfo = None
+    if s.endswith("Z"):
+        tzinfo = timezone.utc
+        s = s[:-1]
+    else:
+        m_off = _RE_ISO_OFFSET.search(s)
+        if m_off:
+            sign = 1 if m_off.group(1) == "+" else -1
+            tzinfo = timezone(sign * timedelta(hours=int(m_off.group(2)), minutes=int(m_off.group(3))))
+            s = s[:m_off.start()]
+    s = s.replace("T", " ")
+    for fmt in ("%Y-%m-%d %H:%M:%S.%f", "%Y-%m-%d %H:%M:%S", "%Y-%m-%d"):
+        try:
+            dt = datetime.strptime(s, fmt)
+            if tzinfo is not None:
+                dt = dt.replace(tzinfo=tzinfo)
+            return dt.timestamp()
+        except ValueError:
+            continue
+    raise ValueError(f"Invalid isoformat string: {ts_str!r}")
+
+
 def _coerce_packet_ts(raw_ts: Any) -> float:
     if isinstance(raw_ts, (int, float)) and float(raw_ts) > 0.0:
         return float(raw_ts)
@@ -82,7 +114,7 @@ def _coerce_packet_ts(raw_ts: Any) -> float:
             return float(raw_ts)
         except ValueError:
             try:
-                return datetime.fromisoformat(raw_ts.strip().replace("Z", "+00:00")).timestamp()
+                return _parse_iso_timestamp(raw_ts)
             except Exception:
                 pass
     return time.time()
@@ -157,7 +189,7 @@ def _natural_sort_key(text: str) -> Tuple[Tuple[int, Any], ...]:
 
 def _train_source_sort_badge(trn: dict) -> str:
     src = str(trn.get("train_source") or TRAIN_SOURCE_PTC)
-    if src in (TRAIN_SOURCE_HOT_EOT_DPU, TRAIN_SOURCE_HOT_EOT, TRAIN_SOURCE_DPU, TRAIN_SOURCE_EMP):
+    if src in (TRAIN_SOURCE_HOT_EOT_DPU, TRAIN_SOURCE_HOT_EOT, TRAIN_SOURCE_DPU, TRAIN_SOURCE_EMP, TRAIN_SOURCE_OBSERVED, TRAIN_SOURCE_LOCO):
         return src
     st = str(trn.get("status") or "Confirmed")
     return "PTC Cnf" if st == "Confirmed" else "PTC Inf"
@@ -733,6 +765,205 @@ class TrainTracker:
                 info_parts.append("Linked")
             rec["last_location"] = " ".join(info_parts) if info_parts else (rec.get("train_source") or "RF")
 
+    def _apply_loco_telemetry_to_record(self, train_key: str, rec: dict, parsed_pkt: dict, ts: float):
+        """Enriches a locomotive (or linked train) record with all known fields from a PTC/EMP locomotive packet."""
+        prots = list(rec.get("rf_protocols") or [])
+        if "loco" not in prots:
+            prots.append("loco")
+        rec["rf_protocols"] = prots
+
+        loco_id = str(parsed_pkt.get("_loco_") or parsed_pkt.get("loco_id") or "").strip()
+        if loco_id:
+            rec["loco_id"] = loco_id
+        loco_raw = str(parsed_pkt.get("_loco_raw_") or "").strip()
+        if loco_raw:
+            rec["loco_raw"] = loco_raw
+
+        # Extract Railroad from packet field, _loco_raw_ ('l.<rr>.<id>'), or leading alpha prefix of _loco_
+        rr = str(parsed_pkt.get("railroad") or parsed_pkt.get("_rr_") or "").strip().upper()
+        if not rr and loco_raw:
+            rparts = [p.strip() for p in loco_raw.split(".") if p.strip()]
+            if len(rparts) >= 2 and rparts[0].lower() == "l" and rparts[1].isalpha():
+                rr = rparts[1].upper()
+        if not rr and loco_id:
+            m_rr = re.match(r"^([A-Za-z]{2,5})\d", loco_id)
+            if m_rr:
+                rr = m_rr.group(1).upper()
+        if rr:
+            rec["loco_rr"] = rr
+
+        # Parse EMP NUL-separated source/destination address strings from _addr_ (if present)
+        raw_addr = parsed_pkt.get("_addr_")
+        emp_src = ""
+        emp_dst = ""
+        if isinstance(raw_addr, str) and raw_addr:
+            addr_parts = [re.sub(r"[^\x20-\x7e]", "", p).strip() for p in raw_addr.split("\x00")]
+            addr_parts = [p for p in addr_parts if p]
+            if len(addr_parts) >= 1:
+                emp_src = addr_parts[0]
+            if len(addr_parts) >= 2:
+                emp_dst = addr_parts[1]
+        if emp_src:
+            rec["loco_emp_src"] = emp_src
+        if emp_dst:
+            rec["loco_emp_dst"] = emp_dst
+
+        # Determine whether packet is FROM locomotive (direct loco TX) or TO locomotive (from BOS/wayside)
+        is_from_loco: Optional[bool] = None
+        loco_idx_raw = parsed_pkt.get("_loco_idx_")
+        if loco_idx_raw is not None:
+            try:
+                li = int(loco_idx_raw)
+                if li == 0:
+                    is_from_loco = True
+                elif li > 0:
+                    is_from_loco = False
+            except (ValueError, TypeError):
+                pass
+        if is_from_loco is None:
+            if emp_src.lower().startswith("l."):
+                is_from_loco = True
+            elif emp_dst.lower().startswith("l."):
+                is_from_loco = False
+
+        if is_from_loco is True:
+            rec["loco_from_count"] = int(rec.get("loco_from_count", 0)) + 1
+            if emp_dst:
+                rec["loco_peer_addr"] = emp_dst
+        elif is_from_loco is False:
+            rec["loco_to_count"] = int(rec.get("loco_to_count", 0)) + 1
+            if emp_src:
+                rec["loco_peer_addr"] = emp_src
+
+        # Record 24-bit PTC transport source/destination node addresses
+        ptc_src = parsed_pkt.get("_src_")
+        ptc_dst = parsed_pkt.get("_dst_")
+        if ptc_src is not None and str(ptc_src).strip() != "":
+            rec["loco_ptc_src"] = str(ptc_src).strip()
+        if ptc_dst is not None and str(ptc_dst).strip() != "":
+            rec["loco_ptc_dst"] = str(ptc_dst).strip()
+        if parsed_pkt.get("_src_n_") is not None:
+            rec["loco_ptc_src_hex"] = str(parsed_pkt.get("_src_n_")).strip()
+        if parsed_pkt.get("_dst_n_") is not None:
+            rec["loco_ptc_dst_hex"] = str(parsed_pkt.get("_dst_n_")).strip()
+        if is_from_loco is True and ptc_src is not None:
+            rec["loco_ptc_id"] = str(ptc_src).strip()
+        elif is_from_loco is False and ptc_dst is not None:
+            rec["loco_ptc_id"] = str(ptc_dst).strip()
+
+        # Channel
+        ch_raw = parsed_pkt.get("Channel") if parsed_pkt.get("Channel") not in (None, 0, "") else parsed_pkt.get("channel_meta")
+        if ch_raw not in (None, "", 0):
+            try:
+                ch_i = int(ch_raw)
+                if ch_i > 0:
+                    rec["loco_channel"] = ch_i
+            except (ValueError, TypeError):
+                pass
+
+        # RSSI & trend: prefer direct FROM-loco TX RSSI once heard so fixed base-station TO-loco RSSI doesn't distort trend
+        rssi_raw = parsed_pkt.get("rssi") if parsed_pkt.get("rssi") is not None else parsed_pkt.get("rssi_dbfs")
+        if is_from_loco is True:
+            if not rec.get("_has_direct_loco_rssi"):
+                self._rssi_history[train_key] = []
+                rec["_has_direct_loco_rssi"] = True
+            self._update_rssi_stats(train_key, rec, rssi_raw, ts)
+        elif not rec.get("_has_direct_loco_rssi"):
+            self._update_rssi_stats(train_key, rec, rssi_raw, ts)
+
+        # Optional speed, direction, GPS, PSI, motion fields if present in locomotive rules
+        spd_raw = parsed_pkt.get("_speed_") if parsed_pkt.get("_speed_") is not None else parsed_pkt.get("speed_mph")
+        if spd_raw is not None:
+            try:
+                s = float(spd_raw)
+                rec["speed_mph"] = round(s, 1)
+                rec["speed_str"] = f"{s:.1f} MPH"
+            except (ValueError, TypeError):
+                pass
+        dir_raw = parsed_pkt.get("direction") or parsed_pkt.get("_direction_")
+        if dir_raw is not None and str(dir_raw).strip():
+            rec["direction"] = str(dir_raw).strip()
+        if parsed_pkt.get("pressure_psi") is not None:
+            try:
+                rec["psi"] = int(parsed_pkt["pressure_psi"])
+            except (ValueError, TypeError):
+                pass
+        if parsed_pkt.get("motion") is not None:
+            mv = parsed_pkt["motion"]
+            if isinstance(mv, bool):
+                rec["motion"] = "MOV" if mv else "STOP"
+            elif str(mv).strip():
+                rec["motion"] = str(mv).strip().upper()[:4]
+        pkt_lat = parsed_pkt.get("lat") if parsed_pkt.get("lat") is not None else parsed_pkt.get("latitude")
+        pkt_lon = parsed_pkt.get("lon") if parsed_pkt.get("lon") is not None else parsed_pkt.get("longitude")
+        if pkt_lat is not None and pkt_lon is not None:
+            try:
+                rec["loco_gps"] = [float(pkt_lat), float(pkt_lon)]
+            except (ValueError, TypeError):
+                pass
+
+        # Enrich Train Board locomotive with parsed Class D EMP message info (when present)
+        emsg_raw = parsed_pkt.get("_emsg_")
+        if emsg_raw is not None:
+            emsg_id = str(emsg_raw).strip()
+            rec["loco_emp_emsg"] = emsg_id
+            if parsed_pkt.get("_emsg_name_"):
+                rec["loco_emp_name"] = str(parsed_pkt["_emsg_name_"])
+            if parsed_pkt.get("_emp_summary_"):
+                rec["loco_emp_summary"] = str(parsed_pkt["_emp_summary_"])[:96]
+        extra_emp = parsed_pkt.get("_emp_extra_") if isinstance(parsed_pkt.get("_emp_extra_"), dict) else None
+        if extra_emp:
+            if extra_emp.get("tons") or extra_emp.get("cars"):
+                c_parts = []
+                if extra_emp.get("tons"):
+                    c_parts.append(f"{int(extra_emp['tons']):,}t")
+                if extra_emp.get("cars"):
+                    c_parts.append(f"{int(extra_emp['cars'])}c")
+                if extra_emp.get("feet"):
+                    c_parts.append(f"{int(extra_emp['feet']):,}ft")
+                rec["loco_consist_info"] = " ".join(c_parts)
+            if extra_emp.get("fault_alert"):
+                rec["loco_fault_alert"] = str(extra_emp["fault_alert"])[:80]
+
+        rec["is_receiving_packets"] = True
+        rec["packets_received"] = int(rec.get("packets_received", 0)) + 1
+        rec["last_packet_ts"] = ts
+        rec["updated_ts"] = ts
+        rec["time_str"] = time.strftime("%H:%M:%S", time.localtime(ts))
+        rec["is_dimmed"] = False
+
+        # Refresh concise LOC/INFO summary for standalone locomotive rows (do not overwrite PTC/Observed track location)
+        if rec.get("train_source") == TRAIN_SOURCE_LOCO:
+            explicit_loc = str(parsed_pkt.get("location") or "").strip()
+            if explicit_loc:
+                rec["last_location"] = explicit_loc
+            elif rec.get("loco_gps"):
+                glat, glon = rec["loco_gps"]
+                rec["last_location"] = f"GPS:{glat:.4f},{glon:.4f}"
+            else:
+                info_parts: List[str] = []
+                if rec.get("loco_channel"):
+                    info_parts.append(f"Ch:{rec['loco_channel']}")
+                f_cnt = int(rec.get("loco_from_count", 0))
+                t_cnt = int(rec.get("loco_to_count", 0))
+                if f_cnt > 0 and t_cnt > 0:
+                    info_parts.append("TX/TO")
+                elif f_cnt > 0:
+                    info_parts.append("TX")
+                elif t_cnt > 0:
+                    info_parts.append("TO")
+                if rec.get("loco_peer_addr"):
+                    info_parts.append(str(rec["loco_peer_addr"])[:20])
+                elif rec.get("loco_ptc_id"):
+                    info_parts.append(f"PTC:{rec['loco_ptc_id']}")
+                if rec.get("loco_emp_emsg"):
+                    e_tag = f"E{rec['loco_emp_emsg']}"
+                    if rec.get("loco_consist_info"):
+                        e_tag = f"{e_tag} {rec['loco_consist_info']}"
+                    info_parts.append(e_tag)
+                info_parts.append(f"({rec['packets_received']}p)")
+                rec["last_location"] = " ".join(info_parts) if info_parts else "Loco"
+
     def _merge_eot_and_dpu_trains(self, eot_key: str, dpu_key: str, score: float, now: float) -> Optional[str]:
         """Merges a correlated standalone HOT/EOT train with a standalone DPU consist into one HOT/EOT/DPU entry."""
         eot_rec = self.trains.get(eot_key)
@@ -974,8 +1205,10 @@ class TrainTracker:
             return
 
         # 1. Rule 10: Check if packet matches any existing train's user-assigned ID
+        is_loco_pkt = bool(parsed_pkt.get("is_locomotive", False)) or bool(str(parsed_pkt.get("_loco_") or "").strip())
         candidate_ids: Set[str] = set()
-        for fld in ("_node_id_", "unit_id", "ADDR", "loco_id", "TRID"):
+        candidate_ids_upper: Set[str] = set()
+        for fld in ("_loco_", "_node_id_", "unit_id", "ADDR", "loco_id", "TRID"):
             v = parsed_pkt.get(fld)
             if v is not None and str(v).strip() != "":
                 # TRID=0 is common/unlinked on DPU frames -> never treat "0" as a matchable train ID
@@ -985,10 +1218,14 @@ class TrainTracker:
                             continue
                     except (ValueError, TypeError):
                         pass
-                candidate_ids.add(str(v).strip())
+                s_val = str(v).strip()
+                candidate_ids.add(s_val)
+                candidate_ids_upper.add(s_val.upper())
                 if fld == "unit_id":
                     try:
-                        candidate_ids.add(f"{int(v):05d}")
+                        z_val = f"{int(v):05d}"
+                        candidate_ids.add(z_val)
+                        candidate_ids_upper.add(z_val.upper())
                     except (ValueError, TypeError):
                         pass
 
@@ -996,8 +1233,12 @@ class TrainTracker:
         if candidate_ids:
             for tkey, trn in self.trains.items():
                 aid = trn.get("assigned_id")
-                if aid is not None and str(aid).strip() in candidate_ids:
-                    if proto in ("eot", "hot", "dpu"):
+                if aid is not None and (str(aid).strip() in candidate_ids or str(aid).strip().upper() in candidate_ids_upper):
+                    if is_loco_pkt:
+                        self._apply_loco_telemetry_to_record(tkey, trn, parsed_pkt, ts)
+                        if not trn.get("is_rf_train"):
+                            matched_assigned_non_rf = True
+                    elif proto in ("eot", "hot", "dpu"):
                         self._apply_rf_telemetry_to_record(tkey, trn, parsed_pkt, proto, ts)
                         if not trn.get("is_rf_train"):
                             matched_assigned_non_rf = True
@@ -1015,8 +1256,60 @@ class TrainTracker:
                         except (ValueError, TypeError):
                             pass
 
-        # If a HOT/EOT/DPU packet already attached to a user-assigned PTC track train, do not create a duplicate RF row
+        # If a HOT/EOT/DPU or Locomotive packet already attached to a user-assigned PTC/Observed track train, do not create a duplicate row
         if matched_assigned_non_rf:
+            return
+
+        # 1b. Standalone PTC/EMP Locomotive packet tracking (loco_rules.json: is_locomotive=True, _loco_='UP3321')
+        if is_loco_pkt:
+            loco_id = str(parsed_pkt.get("_loco_") or parsed_pkt.get("loco_id") or "").strip()
+            if not loco_id:
+                return
+            tkey = f"LOCO-{loco_id.upper()}"
+            rec = self.trains.get(tkey)
+            if rec is None:
+                for k, trn in self.trains.items():
+                    if str(trn.get("loco_id") or "").strip().upper() == loco_id.upper():
+                        tkey = k
+                        rec = trn
+                        break
+            if rec is None:
+                rec = {
+                    "train_key": tkey,
+                    "train_name": loco_id,
+                    "board_order": self._alloc_board_order(),
+                    "train_source": TRAIN_SOURCE_LOCO,
+                    "is_rf_train": True,
+                    "assigned_id": None,
+                    "assigned_name": parsed_pkt.get("train_name") or None,
+                    "status": "Active",
+                    "direction": "---",
+                    "speed_mph": None,
+                    "speed_str": "---",
+                    "last_location": "Loco",
+                    "is_dimmed": False,
+                    "is_receiving_packets": True,
+                    "packets_received": 0,
+                    "last_packet_ts": ts,
+                    "loco_id": loco_id,
+                    "loco_from_count": 0,
+                    "loco_to_count": 0,
+                    "rssi_dbfs": None,
+                    "rssi_avg": None,
+                    "rssi_delta_db": 0.0,
+                    "rssi_trend": "NONE",
+                    "rssi_trend_label": "---",
+                    "psi": None,
+                    "motion": None,
+                    "marker_light": None,
+                    "light_str": "---",
+                    "rf_protocols": ["loco"],
+                    "created_ts": ts,
+                    "updated_ts": ts,
+                    "time_str": time.strftime("%H:%M:%S", time.localtime(ts)),
+                }
+                self.trains[tkey] = rec
+            self._apply_loco_telemetry_to_record(tkey, rec, parsed_pkt, ts)
             return
 
         # 2. Standalone HOT / EOT tracking (unified by shared 5-digit AAR S-9152 unit_id)
@@ -1447,7 +1740,7 @@ class TrainTracker:
         self.prune_rf_trains(now=now, rf_max_age=RF_TRAIN_TIMEOUT_SEC)
         to_delete = []
         for tname, rec in self.trains.items():
-            if rec.get("is_rf_train") or rec.get("status") == "Potential":
+            if rec.get("is_rf_train") or rec.get("is_observed") or rec.get("status") == "Potential":
                 continue
             if rec.get("current_element_id") in active_elem_ids or rec.get("last_element_id") in active_elem_ids:
                 continue

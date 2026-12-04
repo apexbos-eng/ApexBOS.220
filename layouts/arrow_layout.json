@@ -1,5 +1,5 @@
 {
-  "version": "v26.1117.05",
+  "version": "v26.1205.10",
   "layout_filename": "arrow_layout.json",
   "thanks_text": "Special thanks to the PTC 220 MHz community, field contributors, and testers supporting ApexBOS.220!",
   "rrdata": {
@@ -12,6 +12,7 @@
     "168": "CSSB",
     "190": "CSAO",
     "400": "KCS",
+    "401": "KCT",
     "103": "CN",
     "024": "SEPTA",
     "083": "BRC",
@@ -58,7 +59,9 @@
       },
       "parallel_track_id": null,
       "has_occ_bit": false,
-      "occ_bit_offset": null
+      "occ_bit_offset": null,
+      "railroads": "",
+      "subdivisions": ""
     },
     {
       "id": "T20",
@@ -85,7 +88,9 @@
       },
       "parallel_track_id": null,
       "has_occ_bit": false,
-      "occ_bit_offset": null
+      "occ_bit_offset": null,
+      "railroads": "",
+      "subdivisions": ""
     },
     {
       "id": "T21",
@@ -112,7 +117,9 @@
       },
       "parallel_track_id": null,
       "has_occ_bit": false,
-      "occ_bit_offset": null
+      "occ_bit_offset": null,
+      "railroads": "",
+      "subdivisions": ""
     },
     {
       "id": "T22",
@@ -139,7 +146,9 @@
       },
       "parallel_track_id": "T33",
       "has_occ_bit": false,
-      "occ_bit_offset": null
+      "occ_bit_offset": null,
+      "railroads": "",
+      "subdivisions": ""
     },
     {
       "id": "S1",
@@ -352,7 +361,9 @@
       },
       "parallel_track_id": null,
       "has_occ_bit": false,
-      "occ_bit_offset": null
+      "occ_bit_offset": null,
+      "railroads": "",
+      "subdivisions": ""
     },
     {
       "id": "T26",
@@ -379,7 +390,9 @@
       },
       "parallel_track_id": null,
       "has_occ_bit": false,
-      "occ_bit_offset": null
+      "occ_bit_offset": null,
+      "railroads": "",
+      "subdivisions": ""
     },
     {
       "id": "ST1",
@@ -417,7 +430,11 @@
       "monitored_tracks": [
         "T19",
         "T20"
-      ]
+      ],
+      "dtmf_activate_code": "",
+      "dtmf_deactivate_code": "",
+      "dtmf_channel": null,
+      "dtmf_hold_timeout_sec": 90.0
     },
     {
       "id": "WL1",
@@ -457,7 +474,7 @@
       "id": "TL1",
       "elem_type": "train_scroller",
       "x": 23,
-      "y": 14,
+      "y": 12.5,
       "label": "",
       "label_pos": "top",
       "wiu_id": null,
@@ -591,7 +608,9 @@
       },
       "parallel_track_id": "T28",
       "has_occ_bit": false,
-      "occ_bit_offset": null
+      "occ_bit_offset": null,
+      "railroads": "",
+      "subdivisions": ""
     },
     {
       "id": "T28",
@@ -618,7 +637,9 @@
       },
       "parallel_track_id": "T27",
       "has_occ_bit": false,
-      "occ_bit_offset": null
+      "occ_bit_offset": null,
+      "railroads": "",
+      "subdivisions": ""
     },
     {
       "id": "S13",
@@ -758,7 +779,9 @@
       },
       "parallel_track_id": null,
       "has_occ_bit": false,
-      "occ_bit_offset": null
+      "occ_bit_offset": null,
+      "railroads": "",
+      "subdivisions": ""
     },
     {
       "id": "S16",
@@ -907,7 +930,11 @@
       "monitored_tracks": [
         "T29",
         "W3"
-      ]
+      ],
+      "dtmf_activate_code": "",
+      "dtmf_deactivate_code": "",
+      "dtmf_channel": null,
+      "dtmf_hold_timeout_sec": 90.0
     },
     {
       "id": "B1",
@@ -978,14 +1005,14 @@
       "ctc_rules": "",
       "width": 300,
       "height": 50,
-      "last_datetime_str": "2026-11-17 07:39:10 UTC",
+      "last_datetime_str": "2026-12-02 23:12:26 UTC",
       "year": 2026,
-      "month": 11,
-      "day": 17,
-      "hour": 7,
-      "minute": 39,
-      "second": 10,
-      "last_source_wiu": 1594503
+      "month": 12,
+      "day": 2,
+      "hour": 23,
+      "minute": 12,
+      "second": 26,
+      "last_source_wiu": 4718906
     },
     {
       "id": "T6A",
@@ -1012,7 +1039,9 @@
       },
       "parallel_track_id": null,
       "has_occ_bit": false,
-      "occ_bit_offset": null
+      "occ_bit_offset": null,
+      "railroads": "",
+      "subdivisions": ""
     },
     {
       "id": "T5A",
@@ -1039,7 +1068,9 @@
       },
       "parallel_track_id": null,
       "has_occ_bit": false,
-      "occ_bit_offset": null
+      "occ_bit_offset": null,
+      "railroads": "",
+      "subdivisions": ""
     },
     {
       "id": "T3A",
@@ -1066,7 +1097,9 @@
       },
       "parallel_track_id": null,
       "has_occ_bit": false,
-      "occ_bit_offset": null
+      "occ_bit_offset": null,
+      "railroads": "",
+      "subdivisions": ""
     },
     {
       "id": "S4A",
@@ -1228,7 +1261,9 @@
       },
       "parallel_track_id": null,
       "has_occ_bit": false,
-      "occ_bit_offset": null
+      "occ_bit_offset": null,
+      "railroads": "",
+      "subdivisions": ""
     },
     {
       "id": "T2A",
@@ -1255,7 +1290,9 @@
       },
       "parallel_track_id": null,
       "has_occ_bit": false,
-      "occ_bit_offset": null
+      "occ_bit_offset": null,
+      "railroads": "",
+      "subdivisions": ""
     },
     {
       "id": "T4A",
@@ -1282,7 +1319,9 @@
       },
       "parallel_track_id": null,
       "has_occ_bit": false,
-      "occ_bit_offset": null
+      "occ_bit_offset": null,
+      "railroads": "",
+      "subdivisions": ""
     },
     {
       "id": "T30",
@@ -1309,7 +1348,9 @@
       },
       "parallel_track_id": "T32",
       "has_occ_bit": false,
-      "occ_bit_offset": null
+      "occ_bit_offset": null,
+      "railroads": "",
+      "subdivisions": ""
     },
     {
       "id": "T31",
@@ -1333,7 +1374,9 @@
       },
       "parallel_track_id": null,
       "has_occ_bit": false,
-      "occ_bit_offset": null
+      "occ_bit_offset": null,
+      "railroads": "",
+      "subdivisions": ""
     },
     {
       "id": "SB DnTwn",
@@ -1398,7 +1441,9 @@
       },
       "parallel_track_id": "T6A",
       "has_occ_bit": false,
-      "occ_bit_offset": null
+      "occ_bit_offset": null,
+      "railroads": "",
+      "subdivisions": ""
     },
     {
       "id": "W4",
@@ -1562,7 +1607,9 @@
       },
       "parallel_track_id": "T28_2",
       "has_occ_bit": false,
-      "occ_bit_offset": null
+      "occ_bit_offset": null,
+      "railroads": "",
+      "subdivisions": ""
     },
     {
       "id": "T28_2",
@@ -1589,7 +1636,9 @@
       },
       "parallel_track_id": "T27_2",
       "has_occ_bit": false,
-      "occ_bit_offset": null
+      "occ_bit_offset": null,
+      "railroads": "",
+      "subdivisions": ""
     },
     {
       "id": "S27",
@@ -1793,7 +1842,9 @@
       },
       "parallel_track_id": "T22",
       "has_occ_bit": false,
-      "occ_bit_offset": null
+      "occ_bit_offset": null,
+      "railroads": "",
+      "subdivisions": ""
     },
     {
       "id": "S33",
@@ -1847,7 +1898,9 @@
       },
       "parallel_track_id": null,
       "has_occ_bit": false,
-      "occ_bit_offset": null
+      "occ_bit_offset": null,
+      "railroads": "",
+      "subdivisions": ""
     },
     {
       "id": "S34",
@@ -1931,7 +1984,9 @@
       },
       "parallel_track_id": null,
       "has_occ_bit": false,
-      "occ_bit_offset": null
+      "occ_bit_offset": null,
+      "railroads": "",
+      "subdivisions": ""
     },
     {
       "id": "T36",
@@ -1955,7 +2010,9 @@
       },
       "parallel_track_id": null,
       "has_occ_bit": false,
-      "occ_bit_offset": null
+      "occ_bit_offset": null,
+      "railroads": "",
+      "subdivisions": ""
     },
     {
       "id": "S35",
@@ -2084,7 +2141,11 @@
       "monitored_tracks": [
         "T5A",
         "T4A"
-      ]
+      ],
+      "dtmf_activate_code": "",
+      "dtmf_deactivate_code": "",
+      "dtmf_channel": null,
+      "dtmf_hold_timeout_sec": 90.0
     },
     {
       "id": "X4",
@@ -2105,7 +2166,28 @@
       "monitored_tracks": [
         "T4A",
         "T3A"
-      ]
+      ],
+      "dtmf_activate_code": "",
+      "dtmf_deactivate_code": "",
+      "dtmf_channel": null,
+      "dtmf_hold_timeout_sec": 90.0
+    },
+    {
+      "id": "EM1",
+      "elem_type": "emp_panel",
+      "x": -25.5,
+      "y": 21.5,
+      "label": "",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": null,
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "extra_info": "12",
+      "width": 640,
+      "height": 210
     }
   ],
   "scroller": {
@@ -2124,7 +2206,7 @@
   },
   "train_scroller": {
     "x": 23,
-    "y": 14,
+    "y": 12.5,
     "max_len": 10,
     "width": 520,
     "height": 120
@@ -2135,5 +2217,12 @@
     "max_len": 25,
     "width": 700,
     "height": 220
+  },
+  "emp_panel": {
+    "x": -25.5,
+    "y": 21.5,
+    "max_len": 12,
+    "width": 640,
+    "height": 210
   }
 }

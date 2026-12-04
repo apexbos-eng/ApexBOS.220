@@ -38,7 +38,7 @@ INSTALL_RECORD_NAME = "install_record.json"
 
 # Scripts whose processes belong to an ApexBOS installation.
 APEXBOS_SCRIPTS = (
-    "ApexBOSGrabber.py", "ApexBOSLatch.py", "ApexBOSFred.py", "ApexBOSFlux.py",
+    "ApexBOSGrabber.py", "ApexBOSLatch.py", "ApexBOSFred.py", "ApexBOSVox.py", "ApexBOSFlux.py",
     "ApexBOS.220.py", "View_ApexBOS.220.py", "ApexBOSCreator.py", "ApexBOSBanc.py",
     "ApexBOSChroma.py", "ApexBOSSpy.py", "PackFIG.py", "ApexBOSScanner.py",
 )
@@ -48,6 +48,7 @@ USER_OWNED_PATTERNS = (
     "config.json", "config.json.bak.*", INSTALL_RECORD_NAME, LOCAL_MANIFEST_NAME,
     "grabber_config.json", "MosFET.json", "banc.json",
     "prefs_*.json", "user_display_prefs.json",
+    "layouts/*", "config/*layout*.json", "*layout*.json",
     "*.db", "*.itcvl", "frags/*", "backups/*",
 )
 

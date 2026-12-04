@@ -44,6 +44,7 @@ import shutil
 import tempfile
 import threading
 import subprocess
+import weakref
 
 # Python 3.6 subprocess.run compatibility (capture_output and text were added in 3.7)
 if sys.version_info < (3, 7):
@@ -353,6 +354,7 @@ SUBSYSTEM_SCRIPTS = {
     "grabber": "ApexBOSGrabber.py",
     "latch": "ApexBOSLatch.py",
     "fred": "ApexBOSFred.py",
+    "vox": "ApexBOSVox.py",
     "flux": "ApexBOSFlux.py",
     "engine": "ApexBOS.220.py",
     "viewer": "View_ApexBOS.220.py",
@@ -368,7 +370,7 @@ SUBSYSTEM_SCRIPTS = {
 class ProcessManager:
     """Tracks and supervises all managed child processes."""
 
-    def __init__(self, config_path: Optional[str] = None):
+    def __init__(self, config_path: Optional[str] = None, start_scanner: bool = True):
         self.work_dir = os.path.dirname(os.path.abspath(__file__))
         self.config_path = config_path or os.path.join(self.work_dir, config_loader.CONFIG_FILENAME)
         migrated_msg = ""
@@ -390,14 +392,34 @@ class ProcessManager:
         self.monitoring_mode: str = "local"
         self._lock = threading.Lock()
         self._stop_scanner = threading.Event()
-        self._scanner_thread = threading.Thread(target=self._scan_loop, daemon=True)
-        self._scanner_thread.start()
+        self._scanner_thread: Optional[threading.Thread] = None
+        if start_scanner:
+            self._scanner_thread = threading.Thread(
+                target=self._scan_loop_weak,
+                args=(weakref.ref(self), self._stop_scanner),
+                daemon=True,
+            )
+            self._scanner_thread.start()
         self.status_toast: str = f"ApexBOS Control Center ready (v{VERSION}){migrated_msg}."
         self.toast_time: float = time.time()
         self._scanner_launched: bool = False
         self._scanner_seen: bool = False
         self._scanner_start_time: float = 0.0
         self._scanner_results_applied: bool = False
+
+    @staticmethod
+    def _scan_loop_weak(mgr_ref: "weakref.ref[ProcessManager]", stop_ev: threading.Event):
+        """Polls running processes via a weak reference so GC'd managers stop scanning."""
+        while not stop_ev.is_set():
+            mgr = mgr_ref()
+            if mgr is None:
+                break
+            try:
+                mgr.refresh_live_processes()
+            except Exception:
+                pass
+            del mgr
+            stop_ev.wait(1.0)
 
     def _scan_loop(self):
         while not self._stop_scanner.is_set():
@@ -406,6 +428,15 @@ class ProcessManager:
             except Exception:
                 pass
             self._stop_scanner.wait(1.0)
+
+    def shutdown(self):
+        """Stops the background process-table scanner thread cleanly."""
+        self._stop_scanner.set()
+        th = getattr(self, "_scanner_thread", None)
+        if th is not None and th.is_alive() and th is not threading.current_thread():
+            th.join(timeout=0.5)
+
+    close = shutdown
 
     def refresh_live_processes(self):
         """Scans OS process table so terminal-wrapped scripts stay accurately tracked."""
@@ -418,7 +449,7 @@ class ProcessManager:
                 continue
 
             # Check single subsystems
-            for skey in ("grabber", "latch", "fred", "flux", "banc", "creator", "chroma", "spy", "packfig", "scanner"):
+            for skey in ("grabber", "latch", "fred", "vox", "flux", "banc", "creator", "chroma", "spy", "packfig", "scanner"):
                 script = SUBSYSTEM_SCRIPTS.get(skey)
                 if script and script.lower() in cmd_low and skey not in live:
                     live[skey] = int(p["pid"])
@@ -680,11 +711,21 @@ class ProcessManager:
             self.set_toast(f"Started ApexBOSGrabber (SDR #{device_idx}, {num_procs} procs, {ch_count} chans).")
 
     def _build_aux_demod_args(self, kind: str) -> List[str]:
-        """Builds CLI args for ApexBOSLatch ('latch') or ApexBOSFred ('fred') from config.json."""
+        """Builds CLI args for ApexBOSLatch ('latch'), ApexBOSFred ('fred'), or ApexBOSVox ('vox') from config.json."""
+        norm_kind = "vox" if kind == "bell" else kind
         grabber_cfg = self.config.get("grabber", {}) if isinstance(self.config.get("grabber"), dict) else {}
-        sec = self.config.get(kind, {}) if isinstance(self.config.get(kind), dict) else {}
-        def_dev = config_loader.DEFAULT_ATCS_DEVICE if kind == "latch" else config_loader.DEFAULT_FRED_DEVICE
-        def_chans = "BCP1,BCP2,BCP3,BCP4,BCP5,BCP6" if kind == "latch" else "EOT,DPU3,DPU4"
+        sec = self.config.get(norm_kind, {}) if isinstance(self.config.get(norm_kind), dict) else {}
+        if not sec and norm_kind == "vox" and isinstance(self.config.get("bell"), dict):
+            sec = self.config.get("bell", {})
+        if norm_kind == "latch":
+            def_dev = config_loader.DEFAULT_ATCS_DEVICE
+            def_chans = "BCP1,BCP2,BCP3,BCP4,BCP5,BCP6"
+        elif norm_kind == "vox":
+            def_dev = config_loader.DEFAULT_VOX_DEVICE
+            def_chans = config_loader.DEFAULT_VOX_CHANS
+        else:
+            def_dev = config_loader.DEFAULT_FRED_DEVICE
+            def_chans = "EOT,DPU3,DPU4"
         dev_idx = int(sec.get("device", def_dev) if sec.get("device") is not None else def_dev)
         chans_s = str(sec.get("chans") or def_chans).strip()
         args = ["--device", str(dev_idx)]
@@ -723,6 +764,8 @@ class ProcessManager:
             args.extend(["--chroma-port", str(sec["chroma_port"])])
         if sec.get("ctrl_port"):
             args.extend(["--ctrl-port", str(sec["ctrl_port"])])
+        if norm_kind == "vox" and bool(sec.get("mute", False)):
+            args.append("--mute")
         return args
 
     def start_latch(self):
@@ -760,6 +803,26 @@ class ProcessManager:
             with self._lock:
                 self._starting_until["fred"] = time.time() + 2.5
             self.set_toast(f"Started ApexBOSFred (EOT/HOT/DPU/RLC, SDR #{dev_idx}).")
+
+    def start_vox(self):
+        """Starts ApexBOSVox (160 MHz AAR VHF Voice & DTMF Crossings) in its own terminal window."""
+        if self.is_running("vox"):
+            self.set_toast("ApexBOSVox is already running.")
+            return
+        sec = self.config.get("vox") if isinstance(self.config.get("vox"), dict) else (self.config.get("bell") if isinstance(self.config.get("bell"), dict) else {})
+        dev_idx = int(sec.get("device", config_loader.DEFAULT_VOX_DEVICE))
+        args = self._build_aux_demod_args("vox")
+        title = f"ApexBOSVox AAR 160 MHz Voice & DTMF (SDR #{dev_idx})"
+        marker = get_stop_marker_path("vox")
+        _clear_stop_marker(marker)
+        p = spawn_in_new_terminal(title, "ApexBOSVox.py", args, cwd=self.work_dir, stop_marker=marker)
+        if p:
+            self.procs["vox"] = p
+            with self._lock:
+                self._starting_until["vox"] = time.time() + 2.5
+            self.set_toast(f"Started ApexBOSVox (AAR 160 MHz Voice+DTMF, SDR #{dev_idx}).")
+
+    start_bell = start_vox
 
     def start_scanner(self, dwell: float = 3.5, update_config: bool = False) -> Optional[subprocess.Popen]:
         """
@@ -851,11 +914,8 @@ class ProcessManager:
             locked_set = set(int(c) for c in locked_chans_raw) & set(sorted_chans)
         chans_tokens = [f"{c}." if c in locked_set else str(c) for c in sorted_chans]
         chans_str = ", ".join(chans_tokens)
-        grabber_cfg["channels"] = sorted_chans
         grabber_cfg["chans"] = chans_str
-        grabber_cfg["locked_channels"] = sorted(locked_set)
         grabber_cfg["ppm"] = rec_ppm
-        grabber_cfg["frequency_correction"] = rec_ppm
         if rec_gain is not None:
             grabber_cfg["gain"] = float(rec_gain)
 
@@ -864,15 +924,14 @@ class ProcessManager:
         worker_count = min(existing_procs, max(1, len(sorted_chans)))
         ports, _ = config_loader.calculate_grabber_procs(sorted_chans, worker_count)
         grabber_cfg["ports"] = ports
-        procs_str = ",".join(str(p) for p in ports)
-        grabber_cfg["procs"] = procs_str
         grabber_cfg["process_count"] = len(ports)
+        config_loader.normalize_unified_config(self.config)
+        procs_str = ",".join(str(p) for p in ports)
 
         # Synchronize Flux relay sources if configured
         flux_cfg = self.config.get("flux")
         if isinstance(flux_cfg, dict):
-            flux_cfg["sources"] = [f"tcp://127.0.0.1:{p}" for p in ports]
-            flux_cfg["ports"] = list(ports)
+            flux_cfg["sources"] = ", ".join(f"127.0.0.1:{p}" for p in ports)
 
         config_loader.save_unified_config(self.config, self.config_path)
         config_loader.sync_legacy_configs(self.config, self.work_dir)
@@ -1099,20 +1158,35 @@ class ProcessManager:
             self.set_toast("Started ApexBOSBanc Cloud Server.")
 
     def start_creator(self):
-        """Starts ApexBOSCreator Studio."""
+        """Starts ApexBOSCreator Studio, reopening the last edited layout when available."""
         cmd = [sys.executable, os.path.join(self.work_dir, "ApexBOSCreator.py"), "--banc-config", self.config_path]
         eng_cfg = self.config.get("engine", {})
         creator_cfg = self.config.get("creator", {})
         default_layout = creator_cfg.get("default_layout") or eng_cfg.get("default_layout", "layouts/arrow_layout.json")
         resolved_layout = self._resolve_layout_file(default_layout)
         if resolved_layout and os.path.exists(resolved_layout):
-            cmd.extend(["--layout", resolved_layout])
+            cmd.extend(["--default-layout", resolved_layout])
+        display_layout = resolved_layout
+        state_file = os.path.join(self.work_dir, ".apexbos_creator_state.json")
+        if os.path.isfile(state_file):
+            try:
+                with open(state_file, "r", encoding="utf-8") as sf:
+                    st_data = json.load(sf) or {}
+                for cand in (st_data.get("last_layout"), st_data.get("last_layout_abs")):
+                    if not cand:
+                        continue
+                    c_path = cand if os.path.isabs(cand) else os.path.join(self.work_dir, cand)
+                    if os.path.isfile(c_path):
+                        display_layout = c_path
+                        break
+            except Exception:
+                pass
         child_env = os.environ.copy()
         child_env.pop("SDL_WINDOWID", None)
         child_env.pop("SDL_VIDEO_WINDOW_POS", None)
         p = subprocess.Popen(cmd, cwd=self.work_dir, env=child_env, stdin=subprocess.DEVNULL)
         self.procs["creator"] = p
-        self.set_toast(f"Launched ApexBOSCreator Studio ({os.path.basename(resolved_layout)}).")
+        self.set_toast(f"Launched ApexBOSCreator Studio ({os.path.basename(display_layout)}).")
 
     def start_chroma(self):
         """Starts ApexBOSChroma RF Spectrum Analyzer & Waterfall in a graphical window."""
@@ -1218,7 +1292,10 @@ class ProcessManager:
 
         if key_low in ("edit_layouts", "creator"):
             layout = self.get_layout_for_pair(1)
-            return subprocess.list2cmdline([py_exe, "ApexBOSCreator.py", "--banc-config", "config.json", "--layout", layout])
+            return subprocess.list2cmdline([py_exe, "ApexBOSCreator.py", "--banc-config", "config.json", "--default-layout", layout])
+
+        if key_low == "config_editor":
+            return subprocess.list2cmdline([py_exe, "config_editor.py", str(self.config_path or "config.json")])
 
         if key_low in ("stop_all", "stop"):
             if sys.platform == "win32":
@@ -1284,6 +1361,9 @@ class ProcessManager:
 
         if key_low == "fred":
             return subprocess.list2cmdline([py_exe, "ApexBOSFred.py"] + self._build_aux_demod_args("fred"))
+
+        if key_low in ("bell", "vox"):
+            return subprocess.list2cmdline([py_exe, "ApexBOSVox.py"] + self._build_aux_demod_args("vox"))
 
         if key_low == "flux":
             return subprocess.list2cmdline([py_exe, "ApexBOSFlux.py", "--config", "config.json", "--display"])
@@ -1381,7 +1461,7 @@ class ProcessManager:
 class ApexBOSLauncherApp:
     """Pygame-based graphical management dashboard."""
 
-    def __init__(self, config_path: Optional[str] = None):
+    def __init__(self, config_path: Optional[str] = None, start_scanner: bool = True):
         import pygame
         pygame.init()
         pygame.font.init()
@@ -1398,11 +1478,13 @@ class ApexBOSLauncherApp:
         self.font_sm = pygame.font.SysFont("Consolas,DejaVu Sans Mono,monospace", 11)
         self.font_tiny = pygame.font.SysFont("Consolas,DejaVu Sans Mono,monospace", 10)
 
-        self.mgr = ProcessManager(config_path)
+        self.mgr = ProcessManager(config_path, start_scanner=start_scanner)
         latch_on = bool((self.mgr.config.get("latch") or {}).get("enabled", True))
         fred_on = bool((self.mgr.config.get("fred") or {}).get("enabled", True))
+        vox_cfg = self.mgr.config.get("vox") if isinstance(self.mgr.config.get("vox"), dict) else self.mgr.config.get("bell")
+        vox_on = bool((vox_cfg or {}).get("enabled", True))
         is_ev_init = str(self.mgr.config.get("common", {}).get("deployment_mode", "")).lower() in ("engines_viewers", "client", "display")
-        extra_rows = (0 if is_ev_init else ((1 if latch_on else 0) + (1 if fred_on else 0)))
+        extra_rows = (0 if is_ev_init else ((1 if latch_on else 0) + (1 if fred_on else 0) + (1 if vox_on else 0)))
         if extra_rows > 0:
             self.height = 760 + extra_rows * 36
             self.screen = pygame.display.set_mode((self.width, self.height))
@@ -1411,7 +1493,16 @@ class ApexBOSLauncherApp:
         self._modal_mode: Optional[str] = None  # None, "dwell_prompt", or "scan_complete"
         self._dwell_input_text: str = "3.5"
         self._scan_results_pending: Optional[Dict[str, Any]] = None
+        self._config_editor_marker: Optional[str] = None
         self._running = True
+
+    def shutdown(self):
+        """Stops the dashboard loop and its ProcessManager scanner thread."""
+        self._running = False
+        if getattr(self, "mgr", None) is not None:
+            self.mgr.shutdown()
+
+    close = shutdown
 
     def run(self):
         import pygame
@@ -1470,6 +1561,8 @@ class ApexBOSLauncherApp:
                         self.mgr.set_toast(f"Scanner finished ({ch_count} active chans). Reloaded config.json.")
                     else:
                         self.mgr.set_toast("Scanner finished. Reloaded config.json.")
+
+            self._poll_config_editor_exit()
 
             self._draw()
             pygame.display.flip()
@@ -1653,6 +1746,18 @@ class ApexBOSLauncherApp:
                     f"ApexBOSFred EOT/DPU/RLC SDR #{f_dev} ({f_ch}, ZMQ {fred_cfg.get('zmq_port', 18301)})",
                     self.mgr.start_fred,
                     lambda: self.mgr.stop_process("fred"),
+                ))
+            vox_cfg = self.mgr.config.get("vox") if isinstance(self.mgr.config.get("vox"), dict) else (self.mgr.config.get("bell") if isinstance(self.mgr.config.get("bell"), dict) else {})
+            if bool(vox_cfg.get("enabled", True)):
+                v_dev = vox_cfg.get("device", config_loader.DEFAULT_VOX_DEVICE)
+                v_ch = str(vox_cfg.get("chans") or config_loader.DEFAULT_VOX_CHANS)
+                if len(v_ch) > 22:
+                    v_ch = v_ch[:19] + "..."
+                single_items.append((
+                    "vox",
+                    f"ApexBOSVox AAR 160 Voice+DTMF SDR #{v_dev} ({v_ch}, ZMQ {vox_cfg.get('zmq_port', 18401)})",
+                    self.mgr.start_vox,
+                    lambda: self.mgr.stop_process("vox"),
                 ))
             single_items.append((
                 "flux",
@@ -1884,6 +1989,7 @@ class ApexBOSLauncherApp:
 
         y += 38
         maint_btns = [
+            ("config_editor", "Edit Config (TUI)", self._run_config_editor_external, COLOR_BTN_BG),
             ("reload", "Reload config.json", self.mgr.reload_config, COLOR_BTN_BG),
             ("update", "Update (ZIP)", self._run_update_external, COLOR_BTN_BG),
             ("uninstall", "Uninstall", self._run_uninstall_external, COLOR_STOP_BG),
@@ -2081,6 +2187,42 @@ class ApexBOSLauncherApp:
         child_env.pop("SDL_VIDEO_WINDOW_POS", None)
         subprocess.Popen([sys.executable, "setup_wizard.py"], env=child_env)
         self.mgr.set_toast("Opened Setup Wizard.")
+
+    def _run_config_editor_external(self):
+        """Opens the TUI configuration editor without stopping running subsystems; reloads config on exit."""
+        marker_path = os.path.join(
+            tempfile.gettempdir(),
+            f"apexbos_cfg_edit_done_{os.getpid()}_{int(time.time() * 1000)}.flag",
+        )
+        try:
+            if os.path.exists(marker_path):
+                os.unlink(marker_path)
+        except OSError:
+            pass
+        self._config_editor_marker = marker_path
+        spawn_in_new_terminal(
+            "ApexBOS Config Editor",
+            "config_editor.py",
+            [self.mgr.config_path, "--done-marker", marker_path],
+        )
+        self.mgr.set_toast("Opened TUI Config Editor (running apps untouched; reloads on exit).")
+
+    def _poll_config_editor_exit(self) -> bool:
+        """Reloads configuration once the external TUI Config Editor exits, without restarting running apps."""
+        marker_path = getattr(self, "_config_editor_marker", None)
+        if not marker_path or not os.path.exists(marker_path):
+            return False
+        self._config_editor_marker = None
+        try:
+            os.unlink(marker_path)
+        except OSError:
+            pass
+        try:
+            self.mgr.reload_config()
+        except Exception:
+            pass
+        self.mgr.set_toast("Config Editor closed. Reloaded config.json (running apps unchanged).")
+        return True
 
     def _run_update_external(self):
         """Stops managed processes, launches update.py in a console, and exits Launcher."""

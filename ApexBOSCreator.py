@@ -56,7 +56,9 @@ from dispatcher_engine import (
     OPPOSITE_DIR,
     DispatcherEngine,
     format_wiu_display_name,
+    get_layout_discovery_filename,
     parse_label_font_tag,
+    validate_rr_id_csv,
     BaseElement,
     TrackSegment,
     Turnout,
@@ -85,9 +87,252 @@ CREATOR_VERSION = VERSION
 
 LOGICAL_GRID_SCALE = 16.0
 WIU_CACHE_FILE = ".wiu_address_cache.json"
+CREATOR_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+CREATOR_STATE_FILE = os.path.join(CREATOR_SCRIPT_DIR, ".apexbos_creator_state.json")
+DEFAULT_LAYOUT_FILE = "complex_layout.json"
 MAP_CACHE_DIR = ".map_tile_cache"
 FRAGS_DIR = os.path.join(os.getcwd(), "frags")
 MAX_UNDO_STEPS = 50
+
+
+def load_creator_last_layout(state_filepath: str = CREATOR_STATE_FILE) -> Optional[str]:
+    """Return the last edited layout path if remembered and still present on disk."""
+    if not state_filepath or not os.path.isfile(state_filepath):
+        return None
+    try:
+        with open(state_filepath, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    base_dir = os.path.dirname(os.path.abspath(state_filepath))
+    candidates: List[str] = []
+    raw_path = str(data.get("last_layout", "") or "").strip()
+    abs_fallback = str(data.get("last_layout_abs", "") or "").strip()
+    if raw_path:
+        if os.path.isabs(raw_path):
+            candidates.append(raw_path)
+        else:
+            if os.path.abspath(base_dir) == os.path.abspath(os.getcwd()):
+                candidates.append(raw_path)
+            candidates.append(os.path.join(base_dir, raw_path))
+            candidates.append(raw_path)
+    if abs_fallback:
+        candidates.append(abs_fallback)
+    for cand in candidates:
+        if cand and os.path.isfile(cand):
+            return cand
+    return None
+
+
+def save_creator_last_layout(layout_path: str, state_filepath: str = CREATOR_STATE_FILE) -> bool:
+    """Persist the last edited layout path so Creator reopens it on next launch."""
+    if not layout_path or not str(layout_path).strip():
+        return False
+    raw_lp = str(layout_path).strip()
+    abs_state = os.path.abspath(state_filepath)
+    base_dir = os.path.dirname(abs_state)
+    abs_layout = os.path.abspath(raw_lp)
+    if not os.path.isfile(abs_layout) and not os.path.isabs(raw_lp):
+        alt_layout = os.path.join(base_dir, raw_lp)
+        if os.path.isfile(alt_layout):
+            abs_layout = os.path.abspath(alt_layout)
+    if not os.path.isfile(abs_layout):
+        return False
+    # Never let ephemeral temp-directory test layouts overwrite the user's real state file.
+    if abs_state == os.path.abspath(CREATOR_STATE_FILE):
+        try:
+            temp_root = os.path.abspath(tempfile.gettempdir())
+            if os.path.commonpath([abs_layout, temp_root]) == temp_root:
+                return False
+        except Exception:
+            pass
+    stored_path = abs_layout
+    try:
+        if os.path.commonpath([abs_layout, base_dir]) == base_dir:
+            stored_path = os.path.relpath(abs_layout, base_dir)
+    except Exception:
+        stored_path = abs_layout
+    data: Dict[str, Any] = {}
+    if os.path.isfile(abs_state):
+        try:
+            with open(abs_state, "r", encoding="utf-8") as f:
+                loaded = json.load(f)
+            if isinstance(loaded, dict):
+                data = loaded
+        except Exception:
+            data = {}
+    data["last_layout"] = stored_path
+    data["last_layout_abs"] = abs_layout
+    try:
+        parent = os.path.dirname(abs_state)
+        if parent and not os.path.isdir(parent):
+            os.makedirs(parent, exist_ok=True)
+        with open(abs_state, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2)
+        return True
+    except Exception:
+        return False
+
+
+def resolve_creator_startup_layout(
+    cli_layout: Optional[str] = None,
+    state_filepath: str = CREATOR_STATE_FILE,
+    default_layout: str = DEFAULT_LAYOUT_FILE,
+) -> str:
+    """Resolve startup layout: explicit CLI arg -> last edited layout -> default layout."""
+    if cli_layout is not None and str(cli_layout).strip():
+        return str(cli_layout).strip()
+    last_layout = load_creator_last_layout(state_filepath=state_filepath)
+    if last_layout:
+        return last_layout
+    return default_layout
+
+
+def load_creator_editor_panel_pos(state_filepath: str = CREATOR_STATE_FILE) -> Optional[Tuple[int, int]]:
+    """Return the last user-moved (px, py) for the element settings panel, if remembered."""
+    if not state_filepath or not os.path.isfile(state_filepath):
+        return None
+    try:
+        with open(state_filepath, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    raw = data.get("editor_panel_pos")
+    if isinstance(raw, (list, tuple)) and len(raw) == 2:
+        try:
+            return (int(raw[0]), int(raw[1]))
+        except Exception:
+            return None
+    return None
+
+
+def save_creator_editor_panel_pos(
+    pos: Tuple[int, int],
+    state_filepath: str = CREATOR_STATE_FILE,
+    layout_filepath: Optional[str] = None,
+) -> bool:
+    """Persist the user-moved (px, py) for the element settings panel."""
+    if not pos or len(pos) != 2:
+        return False
+    try:
+        px, py = int(pos[0]), int(pos[1])
+    except Exception:
+        return False
+    abs_state = os.path.abspath(state_filepath)
+    # Never let ephemeral temp-directory test runs overwrite the user's real state file.
+    if abs_state == os.path.abspath(CREATOR_STATE_FILE) and layout_filepath:
+        try:
+            abs_layout = os.path.abspath(str(layout_filepath).strip())
+            temp_root = os.path.abspath(tempfile.gettempdir())
+            if os.path.commonpath([abs_layout, temp_root]) == temp_root:
+                return False
+        except Exception:
+            pass
+    data: Dict[str, Any] = {}
+    if os.path.isfile(abs_state):
+        try:
+            with open(abs_state, "r", encoding="utf-8") as f:
+                loaded = json.load(f)
+            if isinstance(loaded, dict):
+                data = loaded
+        except Exception:
+            data = {}
+    data["editor_panel_pos"] = [px, py]
+    try:
+        parent = os.path.dirname(abs_state)
+        if parent and not os.path.isdir(parent):
+            os.makedirs(parent, exist_ok=True)
+        with open(abs_state, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2)
+        return True
+    except Exception:
+        return False
+
+
+def load_creator_last_gps_view(
+    state_filepath: str = CREATOR_STATE_FILE,
+) -> Tuple[Optional[Tuple[float, float]], Optional[int]]:
+    """Return the last picked (lat, lon) and map zoom level remembered by Creator."""
+    if not state_filepath or not os.path.isfile(state_filepath):
+        return (None, None)
+    try:
+        with open(state_filepath, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception:
+        return (None, None)
+    if not isinstance(data, dict):
+        return (None, None)
+    gps_out: Optional[Tuple[float, float]] = None
+    zoom_out: Optional[int] = None
+    raw_gps = data.get("last_picked_gps")
+    if isinstance(raw_gps, (list, tuple)) and len(raw_gps) == 2:
+        try:
+            lat_v, lon_v = float(raw_gps[0]), float(raw_gps[1])
+            if -90.0 <= lat_v <= 90.0 and -180.0 <= lon_v <= 180.0:
+                gps_out = (lat_v, lon_v)
+        except Exception:
+            gps_out = None
+    raw_zoom = data.get("last_map_zoom")
+    if raw_zoom is not None:
+        try:
+            zoom_out = max(3, min(19, int(raw_zoom)))
+        except Exception:
+            zoom_out = None
+    return (gps_out, zoom_out)
+
+
+def save_creator_last_gps_view(
+    gps: Optional[Tuple[float, float]] = None,
+    zoom: Optional[int] = None,
+    state_filepath: str = CREATOR_STATE_FILE,
+    layout_filepath: Optional[str] = None,
+) -> bool:
+    """Persist the last picked GPS location and map zoom level in Creator's state file."""
+    if gps is None and zoom is None:
+        return False
+    abs_state = os.path.abspath(state_filepath)
+    if abs_state == os.path.abspath(CREATOR_STATE_FILE) and layout_filepath:
+        try:
+            abs_layout = os.path.abspath(str(layout_filepath).strip())
+            temp_root = os.path.abspath(tempfile.gettempdir())
+            if os.path.commonpath([abs_layout, temp_root]) == temp_root:
+                return False
+        except Exception:
+            pass
+    data: Dict[str, Any] = {}
+    if os.path.isfile(abs_state):
+        try:
+            with open(abs_state, "r", encoding="utf-8") as f:
+                loaded = json.load(f)
+            if isinstance(loaded, dict):
+                data = loaded
+        except Exception:
+            data = {}
+    if gps is not None and len(gps) == 2:
+        try:
+            lat_v, lon_v = float(gps[0]), float(gps[1])
+            if -90.0 <= lat_v <= 90.0 and -180.0 <= lon_v <= 180.0:
+                data["last_picked_gps"] = [round(lat_v, 6), round(lon_v, 6)]
+        except Exception:
+            pass
+    if zoom is not None:
+        try:
+            data["last_map_zoom"] = max(3, min(19, int(zoom)))
+        except Exception:
+            pass
+    try:
+        parent = os.path.dirname(abs_state)
+        if parent and not os.path.isdir(parent):
+            os.makedirs(parent, exist_ok=True)
+        with open(abs_state, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2)
+        return True
+    except Exception:
+        return False
 
 # =====================================================================
 # COLOR PALETTE
@@ -176,6 +421,7 @@ ELEMENT_TYPES = [
     "address_table",
     "train_scroller",
     "chat",
+    "emp_panel",
     "ptc_datetime",
 ]
 
@@ -194,10 +440,18 @@ SHORT_ID_PREFIX = {
     "address_table": "WL",
     "train_scroller": "TL",
     "chat": "CH",
+    "emp_panel": "EM",
     "ptc_datetime": "DT",
 }
 
-SYSTEM_LIST_TYPES = ("packet_scroller", "address_table", "train_scroller", "chat")
+SYSTEM_LIST_TYPES = ("packet_scroller", "address_table", "train_scroller", "chat", "emp_panel")
+SYSTEM_LIST_DEFAULT_SIZE = {
+    "packet_scroller": (580, 195),
+    "address_table": (450, 150),
+    "train_scroller": (430, 150),
+    "chat": (460, 220),
+    "emp_panel": (640, 210),
+}
 COMPASS_DIRS = ["E", "W", "N", "S", "NE", "NW", "SE", "SW"]
 COMPATIBLE_DIRS: Dict[str, Tuple[str, ...]] = {
     "E": ("NE", "SE"),
@@ -343,6 +597,102 @@ class WIUAddressCache:
                     self.wiu_records = data.get("wius", {})
             except Exception as exc:
                 print(f"[WARN] Could not load WIU cache '{self.cache_filepath}': {exc}")
+        # Phase 3: Automatically merge any WIU discovery JSON exported by Engine/Viewer
+        for cand_disc in (
+            os.path.join(os.getcwd(), "config", "wiu_discovery.json"),
+            os.path.join(os.getcwd(), "wiu_discovery.json"),
+        ):
+            if os.path.exists(cand_disc):
+                try:
+                    self.load_from_discovery_json(cand_disc)
+                except Exception:
+                    pass
+
+    def load_from_discovery_json(self, filepath: str) -> int:
+        """Imports discovered WIUs, correlated CTC CP addresses, and auto-classified bit offsets from wiu_discovery.json."""
+        if not filepath or not os.path.exists(filepath):
+            return 0
+        with open(filepath, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        wius_map = data.get("wius") if isinstance(data, dict) else None
+        if not isinstance(wius_map, dict):
+            return 0
+        loaded = 0
+        for raw_k, entry in wius_map.items():
+            if not isinstance(entry, dict):
+                continue
+            key = _normalize_wiu_key(entry.get("wiu_id", raw_k))
+            if not key:
+                continue
+            self._ingest_wiu_row_dict(entry)
+            rec = self.wiu_records.get(key)
+            if not isinstance(rec, dict):
+                continue
+            mb = int(entry.get("max_base_bits") or 0)
+            if mb > 0:
+                rec["max_base_bits"] = max(int(rec.get("max_base_bits", 0)), mb)
+            chs = entry.get("channels")
+            if isinstance(chs, list):
+                ex_chs = list(rec.get("channels") or [])
+                for c in chs:
+                    try:
+                        ci = int(c)
+                        if ci not in ex_chs:
+                            ex_chs.append(ci)
+                    except (ValueError, TypeError):
+                        pass
+                rec["channels"] = ex_chs
+            for fld in ("suggested_signals", "suggested_switches", "suggested_occs", "ctc_correlations"):
+                if isinstance(entry.get(fld), list) and entry.get(fld):
+                    rec[fld] = list(entry[fld])
+            if entry.get("change_count") is not None:
+                rec["change_count"] = max(int(rec.get("change_count", 0)), int(entry.get("change_count") or 0))
+            loaded += 1
+        return loaded
+
+    def get_bit_offset_suggestions(
+        self,
+        wiu_id: Any,
+        field_kind: str,
+    ) -> Tuple[List[str], str]:
+        """
+        Returns (prioritized_offset_choices, hint_tooltip) for `field_kind` in ('sig', 'sw', 'occ')
+        using discovered bit-field classifications stored in `wiu_records`.
+        """
+        key = _normalize_wiu_key(wiu_id)
+        rec = self.wiu_records.get(key) if key else None
+        max_bits = max(32, int(rec.get("max_base_bits", 32)) if isinstance(rec, dict) else 32)
+        all_offs = [str(i) for i in range(max_bits)]
+        if not isinstance(rec, dict):
+            return all_offs, ""
+
+        fld_map = {
+            "sig": ("suggested_signals", "5b signal"),
+            "sw": ("suggested_switches", "2b switch"),
+            "occ": ("suggested_occs", "1b occupancy"),
+        }
+        rec_key, kind_lbl = fld_map.get(field_kind, ("", ""))
+        sugs = rec.get(rec_key) if rec_key else None
+        if not isinstance(sugs, list) or not sugs:
+            return all_offs, ""
+
+        conf_rank = {"high": 0, "med": 1, "low": 2}
+        ranked = sorted(
+            [s for s in sugs if isinstance(s, dict) and s.get("offset") is not None],
+            key=lambda s: (conf_rank.get(str(s.get("confidence", "low")), 3), int(s["offset"])),
+        )
+        prioritized: List[str] = []
+        hint_parts: List[str] = []
+        for s in ranked:
+            off_s = str(int(s["offset"]))
+            if off_s not in prioritized:
+                prioritized.append(off_s)
+            hint_parts.append(f"{off_s}({s.get('confidence', '?')})")
+        remaining = [o for o in all_offs if o not in prioritized]
+        base_b = int(rec.get("max_base_bits") or 0)
+        b_tag = f" [{base_b}b]" if base_b > 0 else ""
+        hint = f"Discovered {kind_lbl} offsets for WIU {key}{b_tag}: {', '.join(hint_parts[:6])}"
+        return prioritized + remaining, hint
 
     def save_cache(self):
         data = {
@@ -1245,15 +1595,17 @@ class LayoutTopologyAssistant:
         for el in elements.values():
             if isinstance(el, Signal):
                 if el.wiu_id is None:
-                    issues.append(("ERROR", f"Signal '{el.id}' is missing mandatory wiu_id."))
-                if el.sig_bit_offset is None or el.sig_bit_offset < 0:
-                    issues.append(("ERROR", f"Signal '{el.id}' is missing valid sig_bit_offset."))
+                    issues.append(("WARN", f"Signal '{el.id}' has no wiu_id assigned yet (optional)."))
+                if el.sig_bit_offset is None:
+                    issues.append(("WARN", f"Signal '{el.id}' has no sig_bit_offset assigned yet (optional)."))
+                elif el.sig_bit_offset < 0:
+                    issues.append(("ERROR", f"Signal '{el.id}' has invalid negative sig_bit_offset ({el.sig_bit_offset})."))
                 if not el.protects_element or el.protects_element not in elements:
                     issues.append(("ERROR", f"Signal '{el.id}' has unset/invalid protects_element '{el.protects_element}'."))
                 if not el.rear_element or el.rear_element not in elements:
                     issues.append(("ERROR", f"Signal '{el.id}' has unset/invalid rear_element '{el.rear_element}'."))
 
-                if el.wiu_id is not None and el.sig_bit_offset is not None:
+                if el.wiu_id is not None and el.sig_bit_offset is not None and el.sig_bit_offset >= 0:
                     for b in range(el.sig_bit_offset, el.sig_bit_offset + 5):
                         key = (int(el.wiu_id), b)
                         owner_tag = f"SIG:{el.id}({el.position})"
@@ -1261,28 +1613,30 @@ class LayoutTopologyAssistant:
 
             elif isinstance(el, Turnout):
                 if el.wiu_id is None:
-                    issues.append(("ERROR", f"Turnout '{el.id}' is missing mandatory wiu_id."))
-                if el.cmd_bit_offset is None or el.cmd_bit_offset < 0:
-                    issues.append(("ERROR", f"Turnout '{el.id}' is missing mandatory cmd_bit_offset (2 switch bits)."))
+                    issues.append(("WARN", f"Turnout '{el.id}' has no wiu_id assigned yet (optional)."))
+                if el.cmd_bit_offset is None:
+                    issues.append(("WARN", f"Turnout '{el.id}' has no cmd_bit_offset assigned yet (optional)."))
+                elif el.cmd_bit_offset < 0:
+                    issues.append(("ERROR", f"Turnout '{el.id}' has invalid negative cmd_bit_offset ({el.cmd_bit_offset})."))
                 for leg_attr in ("common_neighbor", "normal_neighbor", "reverse_neighbor"):
                     leg_val = getattr(el, leg_attr, "")
                     if not leg_val or leg_val not in elements:
                         issues.append(("ERROR", f"Turnout '{el.id}' has unset/invalid {leg_attr}='{leg_val}'."))
 
-                if el.wiu_id is not None and el.cmd_bit_offset is not None:
+                if el.wiu_id is not None and el.cmd_bit_offset is not None and el.cmd_bit_offset >= 0:
                     for b in range(el.cmd_bit_offset, el.cmd_bit_offset + 2):
                         wiu_bit_owners.setdefault((int(el.wiu_id), b), []).append(f"TO_CMD:{el.id}")
 
                 if el.has_occ_bit:
                     if el.occ_bit_offset is None:
-                        issues.append(("ERROR", f"Turnout '{el.id}' has_occ_bit=True but occ_bit_offset is None."))
+                        issues.append(("WARN", f"Turnout '{el.id}' has_occ_bit=True but occ_bit_offset is unset (optional)."))
                     elif el.wiu_id is not None:
                         wiu_bit_owners.setdefault((int(el.wiu_id), int(el.occ_bit_offset)), []).append(f"TO_OCC:{el.id}")
 
             elif isinstance(el, TrackSegment):
                 if el.has_occ_bit:
                     if el.wiu_id is None or el.occ_bit_offset is None:
-                        issues.append(("ERROR", f"Track '{el.id}' has_occ_bit=True but missing wiu_id or occ_bit_offset."))
+                        issues.append(("WARN", f"Track '{el.id}' has_occ_bit=True but wiu_id or occ_bit_offset is unset (optional)."))
                     else:
                         wiu_bit_owners.setdefault((int(el.wiu_id), int(el.occ_bit_offset)), []).append(f"TK_OCC:{el.id}")
 
@@ -1789,6 +2143,11 @@ class InPlaceElementEditor:
         default_radius: float = 20.0,
         is_newly_created: bool = False,
         get_ref_gps_cb: Optional[Callable[[], Optional[Tuple[float, float]]]] = None,
+        on_applied_cb: Optional[Callable[[BaseElement], None]] = None,
+        ctc_prepopulated: bool = False,
+        initial_panel_pos: Optional[Tuple[int, int]] = None,
+        smart_pos_cb: Optional[Callable[[int, int, int, int], Tuple[int, int]]] = None,
+        get_reusable_last_gps_cb: Optional[Callable[[], Optional[Tuple[float, float]]]] = None,
     ):
         self.element = element
         self.orig_id = element.id
@@ -1804,21 +2163,31 @@ class InPlaceElementEditor:
         self.default_radius = default_radius
         self.is_newly_created = is_newly_created
         self.get_ref_gps_cb = get_ref_gps_cb
+        self.on_applied_cb = on_applied_cb
+        self.smart_pos_cb = smart_pos_cb
+        self.get_reusable_last_gps_cb = get_reusable_last_gps_cb
 
         self.fields: List[Dict[str, Any]] = []
         self.active_field_idx: int = 0
+        self._explicit_pick_field_idx: Optional[int] = None
         self.select_all_active: bool = True
         self.validation_error: str = ""
         self.field_rects: List[pygame.Rect] = []
         self.btn_rects: Dict[str, pygame.Rect] = {}
         self.suggestion_rects: List[Tuple[pygame.Rect, str]] = []
         self._ctc_user_modified: bool = False
-        self._ctc_auto_populated: bool = False
+        self._ctc_auto_populated: bool = bool(ctc_prepopulated)
 
         self.is_dragging = False
+        self.drag_moved = False
+        self.drag_start_pos = (0, 0)
         self.drag_offset = (0, 0)
-        self.px: Optional[int] = None
-        self.py: Optional[int] = None
+        if initial_panel_pos is not None:
+            self.px: Optional[int] = int(initial_panel_pos[0])
+            self.py: Optional[int] = int(initial_panel_pos[1])
+        else:
+            self.px = None
+            self.py = None
         self.panel_w = 0
         self.panel_h = 0
         self.panel_rect = pygame.Rect(0, 0, 0, 0)
@@ -1875,9 +2244,36 @@ class InPlaceElementEditor:
                 ctc_fd["val"] = ""
                 self._ctc_auto_populated = False
 
+    def _sync_bit_offsets_for_wiu(self):
+        """Phase 3: Prioritizes discovered sig/switch/occ bit offsets in Creator dropdowns for the selected WIU."""
+        wiu_fd = next((f for f in self.fields if f.get("key") == "wiu_id"), None)
+        wiu_val = wiu_fd.get("val", "").strip() if wiu_fd else ""
+        default_tips = {
+            "sig_bit_offset": "Starting bit index (0-31) for the 5-bit aspect payload.",
+            "cmd_bit_offset": "Bit index (0-31) in payload for the 2-bit switch alignment (ATCS: 01=Normal, 10=Reverse, 00=Out of corr., 11=Invalid).",
+            "occ_bit_offset": "Bit index (0-31) in the WIU payload for occupancy.",
+        }
+        kind_map = {
+            "sig_bit_offset": "sig",
+            "cmd_bit_offset": "sw",
+            "occ_bit_offset": "occ",
+        }
+        for fd in self.fields:
+            fkey = fd.get("key")
+            if fkey not in kind_map:
+                continue
+            if wiu_val and hasattr(self.wiu_cache, "get_bit_offset_suggestions"):
+                choices, hint = self.wiu_cache.get_bit_offset_suggestions(wiu_val, kind_map[fkey])
+                fd["choices"] = choices
+                fd["tooltip"] = hint if hint else default_tips[fkey]
+            else:
+                fd["choices"] = [str(i) for i in range(32)]
+                fd["tooltip"] = default_tips[fkey]
+
     def on_field_changed(self, field_key: str):
         if field_key == "wiu_id":
             self._sync_ctc_for_wiu()
+            self._sync_bit_offsets_for_wiu()
         elif field_key == "ctc_id":
             self._ctc_user_modified = True
             self._ctc_auto_populated = False
@@ -1921,11 +2317,27 @@ class InPlaceElementEditor:
             for d, nlist in el.neighbors.items():
                 for nid in nlist:
                     nbr_parts.append(f"{d}:{nid}")
+            rr_choices = []
+            try:
+                rr_path = os.path.join("config", "rrdata.json")
+                if os.path.exists(rr_path):
+                    with open(rr_path, "r", encoding="utf-8") as rf:
+                        rr_map = json.load(rf)
+                    if isinstance(rr_map, dict):
+                        rr_choices = sorted(
+                            f"{str(v).strip()}:{str(k).strip()}"
+                            for k, v in rr_map.items()
+                            if str(k).strip().isdigit() and str(v).strip() and str(v).strip().upper() != "DEFAULT"
+                        )
+            except Exception:
+                rr_choices = []
             self.fields.extend([
                 {"key": "orientation", "label": "Orientation (45° Wheel)", "val": el.orientation, "req": True, "choices": TRACK_ORIENTATIONS, "tooltip": "Visual alignment of the track (E-W, N-S, NE-SW, NW-SE)."},
                 {"key": "length_miles", "label": "Track Length (Miles)*", "val": str(el.length_miles), "req": True, "choices": ["0.25", "0.5", "0.75", "1.0", "1.5", "2.0", "3.0"], "tooltip": "Length of this segment in miles (scales the drawing)."},
-                {"key": "neighbors", "label": "Neighbors (Suggested)", "val": ", ".join(nbr_parts), "req": False, "choices": trk_choices, "tooltip": "Connected adjacent elements in format DIR:ID (e.g., E:T2, W:W1)."},
-                {"key": "parallel_track_id", "label": "Parallel Track (Suggested)", "val": el.parallel_track_id or "", "req": False, "choices": [""] + trk_choices, "tooltip": "ID of the adjacent parallel track segment (if any)."},
+                {"key": "neighbors", "label": "Neighbors [LClk]", "val": ", ".join(nbr_parts), "req": False, "choices": trk_choices, "pick_mod": (False, False), "tooltip": "Connected adjacent elements in format DIR:ID (e.g., E:T2, W:W1). Left-click element on layout to pick."},
+                {"key": "parallel_track_id", "label": "Parallel [Ctrl+LClk]", "val": el.parallel_track_id or "", "req": False, "choices": [""] + trk_choices, "pick_mod": (True, False), "tooltip": "ID of the adjacent parallel track segment (if any). Ctrl+Left-click track on layout to pick."},
+                {"key": "railroads", "label": "Railroads (RRName:ID csv)", "val": getattr(el, "railroads", "") or "", "req": False, "choices": rr_choices, "tooltip": "CSV of RailroadName:ID (e.g., UP:802, BNSF:076). Used for observed-train WIU & CTC discovery."},
+                {"key": "subdivisions", "label": "Subdivisions (Name:ID csv)", "val": getattr(el, "subdivisions", "") or "", "req": False, "choices": [], "tooltip": "CSV of SubdivName:ID or RRName:ID (e.g., YUMA:359, UP:359, BNSF:447). Matches 12-digit WIU & EMP CTC (e.g. w.up.359003.01) packets."},
                 {"key": "has_occ_bit", "label": "Has HW Occ Bit (Wheel)", "val": str(el.has_occ_bit), "req": True, "choices": ["False", "True"], "tooltip": "True if this track has a dedicated hardware occupancy bit."},
                 {"key": "wiu_id", "label": "WIU ID (if HW Occ)", "val": str(el.wiu_id or ""), "req": False, "choices": wiu_choices, "tooltip": "WIU address transmitting this track's hardware occupancy bit."},
                 {"key": "occ_bit_offset", "label": "Occ Bit Offset", "val": str(el.occ_bit_offset if el.occ_bit_offset is not None else ""), "req": False, "choices": [str(i) for i in range(32)], "tooltip": "Bit index (0-31) in the WIU payload for occupancy."},
@@ -1935,15 +2347,15 @@ class InPlaceElementEditor:
 
         elif isinstance(el, Turnout):
             self.fields.extend([
-                {"key": "wiu_id", "label": "WIU ID *", "val": str(el.wiu_id or ""), "req": True, "choices": wiu_choices, "tooltip": "WIU address transmitting switch state and occupancy."},
-                {"key": "cmd_bit_offset", "label": "Switch Bits Offset (2b)*", "val": str(el.cmd_bit_offset if el.cmd_bit_offset is not None else ""), "req": True, "choices": [str(i) for i in range(32)], "tooltip": "Bit index (0-31) in payload for the 2-bit switch alignment (ATCS: 01=Normal, 10=Reverse, 00=Out of corr., 11=Invalid)."},
+                {"key": "wiu_id", "label": "WIU ID (Optional)", "val": str(el.wiu_id or ""), "req": False, "choices": wiu_choices, "tooltip": "Optional WIU address transmitting switch state and occupancy (leave blank if unknown)."},
+                {"key": "cmd_bit_offset", "label": "Switch Bits Offset (2b)", "val": str(el.cmd_bit_offset if el.cmd_bit_offset is not None else ""), "req": False, "choices": [str(i) for i in range(32)], "tooltip": "Optional bit index (0-31) in payload for the 2-bit switch alignment (ATCS: 01=Normal, 10=Reverse, 00=Out of corr., 11=Invalid)."},
                 {"key": "orientation", "label": "Point Orientation (Wheel)", "val": el.orientation, "req": True, "choices": COMPASS_DIRS, "tooltip": "Direction the points face (where trains approach to diverge)."},
-                {"key": "common_neighbor", "label": "Common Leg (Suggested)", "val": el.common_neighbor, "req": False, "choices": trk_choices, "tooltip": "Track ID connected to the base/points end of the switch."},
-                {"key": "normal_neighbor", "label": "Normal Leg (Suggested)", "val": el.normal_neighbor, "req": False, "choices": trk_choices, "tooltip": "Track ID for the straight/default path (State 0)."},
+                {"key": "common_neighbor", "label": "Common Leg [LClk]", "val": el.common_neighbor, "req": False, "choices": trk_choices, "pick_mod": (False, False), "tooltip": "Track ID connected to the base/points end of the switch. Left-click element to pick."},
+                {"key": "normal_neighbor", "label": "Normal Leg [Ctrl+LClk]", "val": el.normal_neighbor, "req": False, "choices": trk_choices, "pick_mod": (True, False), "tooltip": "Track ID for the straight/default path (State 0). Ctrl+Left-click element to pick."},
                 {"key": "normal_dir", "label": "Normal Out Dir (Wheel)", "val": el.normal_dir, "req": True, "choices": COMPASS_DIRS, "tooltip": "Outgoing compass direction when traveling on the Normal leg."},
-                {"key": "reverse_neighbor", "label": "Reverse Leg (Suggested)", "val": el.reverse_neighbor, "req": False, "choices": trk_choices, "tooltip": "Track ID for the diverging path (State 1)."},
+                {"key": "reverse_neighbor", "label": "Reverse Leg [Shft+LClk]", "val": el.reverse_neighbor, "req": False, "choices": trk_choices, "pick_mod": (False, True), "tooltip": "Track ID for the diverging path (State 1). Shift+Left-click element to pick."},
                 {"key": "reverse_dir", "label": "Reverse Out Dir (Wheel)", "val": el.reverse_dir, "req": True, "choices": COMPASS_DIRS, "tooltip": "Outgoing compass direction when traveling on the Reverse leg."},
-                {"key": "guarded_by_signals", "label": "Guarding Signals", "val": ", ".join(el.guarded_by_signals), "req": False, "choices": sig_choices, "tooltip": "IDs of signals directly protecting this switch."},
+                {"key": "guarded_by_signals", "label": "Signals [Shft+Ctrl+LClk]", "val": ", ".join(el.guarded_by_signals), "req": False, "choices": sig_choices, "pick_mod": (True, True), "tooltip": "IDs of signals directly protecting this switch. Shift+Ctrl+Left-click signal to pick."},
                 {"key": "has_occ_bit", "label": "Has HW Occ Bit (Wheel)", "val": str(el.has_occ_bit), "req": True, "choices": ["False", "True"], "tooltip": "True if this switch has a dedicated hardware occupancy bit."},
                 {"key": "occ_bit_offset", "label": "Occ Bit Offset (1b)", "val": str(el.occ_bit_offset if el.occ_bit_offset is not None else ""), "req": False, "choices": [str(i) for i in range(32)], "tooltip": "Bit index (0-31) in the payload for hardware occupancy."},
                 {"key": "ctc_id", "label": "CTC ID (Optional)", "val": getattr(el, "ctc_id", "") or "", "req": False, "choices": [], "tooltip": 'CTC ID(s): substring, comma-separated list (e.g., up.oak, bnsf.oak), or r"regex" matched against _ctc_id_.'},
@@ -1952,12 +2364,12 @@ class InPlaceElementEditor:
 
         elif isinstance(el, Signal):
             self.fields.extend([
-                {"key": "wiu_id", "label": "WIU ID *", "val": str(el.wiu_id or ""), "req": True, "choices": wiu_choices, "tooltip": "WIU address transmitting this signal's 5-bit aspect."},
-                {"key": "sig_bit_offset", "label": "Signal Bits Offset (5b)*", "val": str(el.sig_bit_offset if el.sig_bit_offset is not None else ""), "req": True, "choices": [str(i) for i in range(32)], "tooltip": "Starting bit index (0-31) for the 5-bit aspect payload."},
+                {"key": "wiu_id", "label": "WIU ID (Optional)", "val": str(el.wiu_id or ""), "req": False, "choices": wiu_choices, "tooltip": "Optional WIU address transmitting this signal's 5-bit aspect (leave blank if unknown)."},
+                {"key": "sig_bit_offset", "label": "Signal Bits Offset (5b)", "val": str(el.sig_bit_offset if el.sig_bit_offset is not None else ""), "req": False, "choices": [str(i) for i in range(32)], "tooltip": "Optional starting bit index (0-31) for the 5-bit aspect payload (leave blank if unknown)."},
                 {"key": "position", "label": "Head Position (Wheel)*", "val": el.position, "req": True, "choices": SIGNAL_POSITIONS, "tooltip": "Physical placement on the mast (top, middle, bottom) for multi-head routing."},
                 {"key": "direction", "label": "Gov Direction (Wheel)*", "val": el.direction, "req": True, "choices": COMPASS_DIRS, "tooltip": "Direction of traffic governed by this signal head."},
-                {"key": "protects_element", "label": "Protects (Suggested)", "val": el.protects_element, "req": False, "choices": trk_choices, "tooltip": "Track or turnout immediately ahead, protected by this signal."},
-                {"key": "rear_element", "label": "Rear Track (Suggested)", "val": el.rear_element, "req": False, "choices": trk_choices, "tooltip": "Track or turnout immediately behind this signal."},
+                {"key": "protects_element", "label": "Protects [LClk]", "val": el.protects_element, "req": False, "choices": trk_choices, "pick_mod": (False, False), "tooltip": "Track or turnout immediately ahead, protected by this signal. Left-click element to pick."},
+                {"key": "rear_element", "label": "Rear Track [Ctrl+LClk]", "val": el.rear_element, "req": False, "choices": trk_choices, "pick_mod": (True, False), "tooltip": "Track or turnout immediately behind this signal. Ctrl+Left-click element to pick."},
                 {"key": "has_occ_bit", "label": "Has HW Occ Bit (Wheel)", "val": str(el.has_occ_bit), "req": True, "choices": ["False", "True"], "tooltip": "True if the signal mast tracks its own OS occupancy."},
                 {"key": "occ_bit_offset", "label": "Occ Bit Offset (1b)", "val": str(el.occ_bit_offset if el.occ_bit_offset is not None else ""), "req": False, "choices": [str(i) for i in range(32)], "tooltip": "Bit index for OS hardware occupancy."},
                 {"key": "signal_rules", "label": "Signal Rules / RR Override", "val": getattr(el, "signal_rules", "") or "", "req": False, "choices": ["<DEF>", "<BNSF>", "<UP>", "<NS>", "<CSX>"], "tooltip": "Signal table override e.g. <RRR> or 32:\"t:flashing_green,m:magenta,b:black\"."},
@@ -1966,8 +2378,14 @@ class InPlaceElementEditor:
             ])
 
         elif isinstance(el, Crossing):
+            ch_val = "" if getattr(el, "dtmf_channel", None) is None else str(el.dtmf_channel)
+            hold_val = str(int(round(float(getattr(el, "dtmf_hold_timeout_sec", 90.0) or 90.0))))
             self.fields.extend([
-                {"key": "monitored_tracks", "label": "Monitored Tracks (Sugg.)", "val": ", ".join(el.monitored_tracks), "req": False, "choices": trk_choices, "tooltip": "Track IDs that trigger the crossing gates to drop when occupied."},
+                {"key": "monitored_tracks", "label": "Monitored [LClk]", "val": ", ".join(el.monitored_tracks), "req": False, "choices": trk_choices, "pick_mod": (False, False), "tooltip": "Track IDs that trigger the crossing gates to drop when occupied. Left-click track to pick."},
+                {"key": "dtmf_activate_code", "label": "DTMF Activate (Bell)", "val": str(getattr(el, "dtmf_activate_code", "") or ""), "req": False, "choices": [], "tooltip": "160 MHz AAR VHF DTMF code(s) that activate this crossing (e.g. *123 or 1231, 1233)."},
+                {"key": "dtmf_deactivate_code", "label": "DTMF Deactivate", "val": str(getattr(el, "dtmf_deactivate_code", "") or ""), "req": False, "choices": [], "tooltip": "Optional DTMF code(s) that clear this crossing early (e.g. #123 or 1232)."},
+                {"key": "dtmf_channel", "label": "DTMF AAR Ch (Opt)", "val": ch_val, "req": False, "choices": [], "tooltip": "Optional AAR VHF channel (7-97) to match. Leave blank to accept tones on any Bell channel."},
+                {"key": "dtmf_hold_timeout_sec", "label": "DTMF Hold Sec", "val": hold_val, "req": False, "choices": ["60", "90", "120", "180"], "tooltip": "Auto-clear timeout in seconds after a DTMF activate tone if no deactivate code is heard."},
             ])
 
         elif isinstance(el, BaseRadio):
@@ -1985,15 +2403,16 @@ class InPlaceElementEditor:
             letter_choices = [chr(ord("A") + i) for i in range(26)]
             self.fields.extend([
                 {"key": "letter", "label": "Connector Letter (Wheel)*", "val": str(el.letter or "A").upper(), "req": True, "choices": letter_choices, "tooltip": "Connector letter (e.g. A, B, C) shared between previous line and next line."},
-                {"key": "connected_element", "label": "Connected Track/Turnout *", "val": str(el.connected_element or ""), "req": True, "choices": trk_choices, "tooltip": "Track or Turnout ID attached to this line-break connector."},
+                {"key": "connected_element", "label": "Connected [LClk] *", "val": str(el.connected_element or ""), "req": True, "choices": trk_choices, "pick_mod": (False, False), "tooltip": "Track or Turnout ID attached to this line-break connector. Left-click element to pick."},
                 {"key": "direction", "label": "Continue Dir (Wheel)*", "val": str(el.direction or "E").upper(), "req": True, "choices": COMPASS_DIRS, "tooltip": "Compass direction traffic continues when emerging from this connector."},
-                {"key": "paired_jump_id", "label": "Paired Jump ID (Auto)", "val": str(el.paired_jump_id or ""), "req": False, "choices": jump_choices, "tooltip": "Partner TrackJump element ID with the same connector letter on the next/previous line."},
+                {"key": "paired_jump_id", "label": "Paired Jump [Ctrl+LClk]", "val": str(el.paired_jump_id or ""), "req": False, "choices": jump_choices, "pick_mod": (True, False), "tooltip": "Partner TrackJump element ID with the same connector letter. Ctrl+Left-click jump to pick."},
             ])
 
         elif el.elem_type in SYSTEM_LIST_TYPES:
-            max_l = getattr(el, "extra_info", "") or ("12" if el.elem_type == "chat" else "10")
-            def_w = getattr(el, "width", 0) or (580 if el.elem_type == "packet_scroller" else (450 if el.elem_type == "address_table" else (460 if el.elem_type == "chat" else 430)))
-            def_h = getattr(el, "height", 0) or (195 if el.elem_type == "packet_scroller" else (220 if el.elem_type == "chat" else 150))
+            max_l = getattr(el, "extra_info", "") or ("12" if el.elem_type in ("chat", "emp_panel") else "10")
+            dw, dh = SYSTEM_LIST_DEFAULT_SIZE.get(el.elem_type, (430, 150))
+            def_w = getattr(el, "width", 0) or dw
+            def_h = getattr(el, "height", 0) or dh
             self.fields.extend([
                 {"key": "extra_info", "label": "Max List Rows (Wheel)", "val": str(max_l), "req": True, "choices": ["5", "8", "10", "12", "15", "20"], "tooltip": "Maximum number of rows/entries to display in this list."},
                 {"key": "width", "label": "Default Width px (Wheel)*", "val": str(def_w), "req": True, "choices": ["360", "430", "450", "520", "580", "650", "750", "850"], "tooltip": "Default width in pixels for this informational panel in the Viewer."},
@@ -2016,8 +2435,8 @@ class InPlaceElementEditor:
                 {"key": "gps", "label": "GPS (lat, lon)", "val": gps_str, "req": False, "choices": [], "tooltip": "Physical geographic coordinates (Latitude, Longitude)."},
             ])
 
-        self._sync_ctc_for_wiu()
-        self._sync_ctc_for_wiu(force_auto_fill=bool(self.is_newly_created and not (getattr(el, "ctc_id", "") or "").strip()))
+        self._sync_ctc_for_wiu(force_auto_fill=bool(self.is_newly_created and not self._ctc_auto_populated and not (getattr(el, "ctc_id", "") or "").strip()))
+        self._sync_bit_offsets_for_wiu()
 
     def select_field(self, idx: int):
         if idx == self.active_field_idx:
@@ -2025,6 +2444,10 @@ class InPlaceElementEditor:
         else:
             self.active_field_idx = idx
             self.select_all_active = True
+        if 0 <= idx < len(self.fields) and self.fields[idx].get("pick_mod") is not None:
+            self._explicit_pick_field_idx = idx
+        else:
+            self._explicit_pick_field_idx = None
 
     def current_field(self) -> Dict[str, Any]:
         return self.fields[self.active_field_idx]
@@ -2195,6 +2618,7 @@ class InPlaceElementEditor:
             return False
 
         el = self.element
+        old_parallel_id = getattr(el, "parallel_track_id", None) if isinstance(el, TrackSegment) else None
         try:
             x_raw = vals.get("x", str(el.x)).strip()
             y_raw = vals.get("y", str(el.y)).strip()
@@ -2262,8 +2686,11 @@ class InPlaceElementEditor:
 
             wiu_raw = vals.get("wiu_id", "")
             occ_raw = vals.get("occ_bit_offset", "")
-            if el.has_occ_bit and not force_apply and (not wiu_raw or not occ_raw):
-                self.validation_error = "Track with Has HW Occ Bit=True requires WIU ID and Occ Bit Offset!"
+            if not force_apply and wiu_raw and not wiu_raw.isdigit():
+                self.validation_error = "WIU ID must be numeric (or leave blank if unknown)."
+                return False
+            if not force_apply and occ_raw and not occ_raw.isdigit():
+                self.validation_error = "Occ Bit Offset must be a non-negative integer (or leave blank if unknown)."
                 return False
 
             el.wiu_id = int(wiu_raw) if wiu_raw.isdigit() else None
@@ -2284,18 +2711,33 @@ class InPlaceElementEditor:
                         cdir = "E"
                     parsed_nbrs.setdefault(cdir, []).append(next((k for k in self.all_elements if k.lower() == tok.lower()), tok))
             el.neighbors = parsed_nbrs
+            rr_raw = vals.get("railroads", "").strip()
+            sub_raw = vals.get("subdivisions", "").strip()
+            ok_rr, err_rr = validate_rr_id_csv(rr_raw)
+            if not ok_rr and not force_apply:
+                self.validation_error = f"Railroads: {err_rr}"
+                return False
+            ok_sub, err_sub = validate_rr_id_csv(sub_raw)
+            if not ok_sub and not force_apply:
+                self.validation_error = f"Subdivisions: {err_sub}"
+                return False
+            el.railroads = rr_raw
+            el.subdivisions = sub_raw
             el.ctc_id = vals.get("ctc_id", "").strip()
             el.ctc_rules = vals.get("ctc_rules", "").strip()
 
         elif isinstance(el, Turnout):
             wiu_raw = vals.get("wiu_id", "")
             cmd_raw = vals.get("cmd_bit_offset", "")
-            if not force_apply and (not wiu_raw.isdigit() or not cmd_raw.isdigit()):
-                self.validation_error = "Turnout requires numeric WIU ID and Switch Bits Offset (cmd_bit_offset)!"
+            if not force_apply and wiu_raw and not wiu_raw.isdigit():
+                self.validation_error = "WIU ID must be numeric (or leave blank if unknown)."
+                return False
+            if not force_apply and cmd_raw and not cmd_raw.isdigit():
+                self.validation_error = "Switch Bits Offset (cmd_bit_offset) must be numeric (or leave blank if unknown)."
                 return False
 
             el.wiu_id = int(wiu_raw) if wiu_raw.isdigit() else None
-            el.cmd_bit_offset = int(cmd_raw) if cmd_raw.isdigit() else 0
+            el.cmd_bit_offset = int(cmd_raw) if cmd_raw.isdigit() else None
             el.orientation = vals.get("orientation", "E").upper()
             el.common_neighbor = vals.get("common_neighbor", "")
             el.normal_neighbor = vals.get("normal_neighbor", "")
@@ -2305,8 +2747,8 @@ class InPlaceElementEditor:
             el.guarded_by_signals = [s.strip() for s in vals.get("guarded_by_signals", "").split(",") if s.strip()]
             el.has_occ_bit = vals.get("has_occ_bit", "False").lower() == "true"
             occ_raw = vals.get("occ_bit_offset", "")
-            if el.has_occ_bit and not force_apply and not occ_raw.isdigit():
-                self.validation_error = "Turnout with Has HW Occ Bit=True requires Occ Bit Offset!"
+            if not force_apply and occ_raw and not occ_raw.isdigit():
+                self.validation_error = "Occ Bit Offset must be numeric (or leave blank if unknown)."
                 return False
             el.occ_bit_offset = int(occ_raw) if occ_raw.isdigit() else None
             el.ctc_id = vals.get("ctc_id", "").strip()
@@ -2315,18 +2757,24 @@ class InPlaceElementEditor:
         elif isinstance(el, Signal):
             wiu_raw = vals.get("wiu_id", "")
             sig_raw = vals.get("sig_bit_offset", "")
-            if not force_apply and (not wiu_raw.isdigit() or not sig_raw.isdigit()):
-                self.validation_error = "Signal requires numeric WIU ID and 5-bit Signal Offset (sig_bit_offset)!"
+            if not force_apply and wiu_raw and not wiu_raw.isdigit():
+                self.validation_error = "WIU ID must be numeric (or leave blank if unknown)."
+                return False
+            if not force_apply and sig_raw and not sig_raw.isdigit():
+                self.validation_error = "Signal Bits Offset (sig_bit_offset) must be numeric (or leave blank if unknown)."
                 return False
 
             el.wiu_id = int(wiu_raw) if wiu_raw.isdigit() else None
-            el.sig_bit_offset = int(sig_raw) if sig_raw.isdigit() else 0
+            el.sig_bit_offset = int(sig_raw) if sig_raw.isdigit() else None
             el.position = vals.get("position", "top").lower()
             el.direction = vals.get("direction", "E").upper()
             el.protects_element = vals.get("protects_element", "")
             el.rear_element = vals.get("rear_element", "")
             el.has_occ_bit = vals.get("has_occ_bit", "False").lower() == "true"
             occ_raw = vals.get("occ_bit_offset", "")
+            if not force_apply and occ_raw and not occ_raw.isdigit():
+                self.validation_error = "Occ Bit Offset must be numeric (or leave blank if unknown)."
+                return False
             el.occ_bit_offset = int(occ_raw) if occ_raw.isdigit() else None
             el.signal_rules = vals.get("signal_rules", "").strip()
             el.ctc_id = vals.get("ctc_id", "").strip()
@@ -2335,6 +2783,25 @@ class InPlaceElementEditor:
         elif isinstance(el, Crossing):
             tracks = [t.strip() for t in vals.get("monitored_tracks", "").split(",") if t.strip()]
             el.monitored_tracks = tracks
+            el.dtmf_activate_code = vals.get("dtmf_activate_code", "").strip()
+            el.dtmf_deactivate_code = vals.get("dtmf_deactivate_code", "").strip()
+            ch_raw = str(vals.get("dtmf_channel", "") or "").strip()
+            if ch_raw:
+                if not ch_raw.isdigit() or not (7 <= int(ch_raw) <= 197):
+                    self.error_msg = "DTMF AAR Channel must be blank or 7-197."
+                    return False
+                el.dtmf_channel = int(ch_raw)
+            else:
+                el.dtmf_channel = None
+            hold_raw = str(vals.get("dtmf_hold_timeout_sec", "90") or "90").strip()
+            try:
+                hold_f = float(hold_raw)
+                if hold_f <= 0:
+                    raise ValueError("must be > 0")
+                el.dtmf_hold_timeout_sec = hold_f
+            except ValueError:
+                self.error_msg = "DTMF Hold Sec must be a positive number."
+                return False
 
         elif isinstance(el, BaseRadio):
             ch_raw = vals.get("channel", "1")
@@ -2357,11 +2824,10 @@ class InPlaceElementEditor:
                         break
 
         elif isinstance(el, DisplayElement) and el.elem_type in SYSTEM_LIST_TYPES:
-            el.extra_info = vals.get("extra_info", "12" if el.elem_type == "chat" else "10")
+            el.extra_info = vals.get("extra_info", "12" if el.elem_type in ("chat", "emp_panel") else "10")
             w_raw = vals.get("width", "")
             h_raw = vals.get("height", "")
-            def_w = 580 if el.elem_type == "packet_scroller" else (450 if el.elem_type == "address_table" else (460 if el.elem_type == "chat" else 430))
-            def_h = 195 if el.elem_type == "packet_scroller" else (220 if el.elem_type == "chat" else 150)
+            def_w, def_h = SYSTEM_LIST_DEFAULT_SIZE.get(el.elem_type, (430, 150))
             el.width = max(240, int(w_raw)) if w_raw.isdigit() else def_w
             el.height = max(80, int(h_raw)) if h_raw.isdigit() else def_h
 
@@ -2378,6 +2844,8 @@ class InPlaceElementEditor:
             el.id = new_id
             self.orig_id = new_id
 
+        self._sync_reciprocal_links(el, old_parallel_id=old_parallel_id)
+
         if el.wiu_id is not None:
             self.wiu_cache.register_wiu(
                 el.wiu_id,
@@ -2387,8 +2855,135 @@ class InPlaceElementEditor:
             )
             self.wiu_cache.save_cache()
 
+        if self.on_applied_cb and self.is_newly_created:
+            try:
+                self.on_applied_cb(el)
+            except Exception:
+                pass
         self.validation_error = ""
         return True
+
+    def get_pickable_fields(self) -> List[Tuple[int, Dict[str, Any]]]:
+        """Returns all (index, field_dict) pairs that support clicking an element on the layout."""
+        return [(idx, fd) for idx, fd in enumerate(self.fields) if fd.get("pick_mod") is not None]
+
+    def find_field_by_pick_mod(self, ctrl: bool, shift: bool) -> Optional[Tuple[int, Dict[str, Any]]]:
+        """Finds a pickable field matching a (ctrl, shift) Left-Click modifier combination."""
+        target = (bool(ctrl), bool(shift))
+        for idx, fd in enumerate(self.fields):
+            if fd.get("pick_mod") == target:
+                return (idx, fd)
+        return None
+
+    def swap_signal_protects_and_rear(self) -> Optional[Tuple[str, str]]:
+        """Quickly swaps Protects and Rear Track fields in a Signal settings panel."""
+        if not isinstance(self.element, Signal):
+            return None
+        p_fd = next((f for f in self.fields if f.get("key") == "protects_element"), None)
+        r_fd = next((f for f in self.fields if f.get("key") == "rear_element"), None)
+        if not p_fd or not r_fd:
+            return None
+        p_fd["val"], r_fd["val"] = r_fd["val"], p_fd["val"]
+        self.select_all_active = False
+        return (p_fd["val"], r_fd["val"])
+
+    def _sync_reciprocal_links(self, el: BaseElement, old_parallel_id: Optional[str] = None):
+        """
+        Ensures reciprocal topology links on counterpart elements whenever neighbors,
+        parallel tracks, turnout legs, or jump connections are specified.
+        """
+        cur_id = el.id
+        if isinstance(el, TrackSegment):
+            # 1. Parallel track counterpart symmetry
+            new_par = (el.parallel_track_id or "").strip() or None
+            if old_parallel_id and old_parallel_id != new_par:
+                prev_other = self.all_elements.get(old_parallel_id)
+                if isinstance(prev_other, TrackSegment) and prev_other.parallel_track_id == cur_id:
+                    prev_other.parallel_track_id = None
+            if new_par and new_par != cur_id:
+                par_other = self.all_elements.get(new_par)
+                if isinstance(par_other, TrackSegment):
+                    par_other.parallel_track_id = cur_id
+
+            # 2. Neighbor counterpart symmetry
+            for d_key, nlist in list((el.neighbors or {}).items()):
+                opp_dir = OPPOSITE_DIR.get(str(d_key).upper(), "")
+                for nid in list(nlist or []):
+                    if not nid or nid == cur_id:
+                        continue
+                    nbr = self.all_elements.get(nid)
+                    if isinstance(nbr, TrackSegment):
+                        rec_dir = opp_dir or LayoutTopologyAssistant.determine_relative_direction(nbr, el)
+                        if not isinstance(nbr.neighbors, dict):
+                            nbr.neighbors = {}
+                        if cur_id not in (nbr.neighbors.get(rec_dir) or []):
+                            # Clean stale direction entry for cur_id on nbr if it moved
+                            for nd in list(nbr.neighbors.keys()):
+                                if nd != rec_dir and cur_id in (nbr.neighbors.get(nd) or []):
+                                    nbr.neighbors[nd] = [x for x in nbr.neighbors[nd] if x != cur_id]
+                                    if not nbr.neighbors[nd]:
+                                        del nbr.neighbors[nd]
+                            nbr.neighbors.setdefault(rec_dir, []).append(cur_id)
+                    elif isinstance(nbr, Turnout):
+                        if cur_id not in (nbr.common_neighbor, nbr.normal_neighbor, nbr.reverse_neighbor):
+                            rec_dir = opp_dir or LayoutTopologyAssistant.determine_relative_direction(nbr, el)
+                            pt_opp = OPPOSITE_DIR.get((nbr.orientation or "E").upper(), "")
+                            if rec_dir == pt_opp:
+                                nbr.common_neighbor = cur_id
+                            elif rec_dir == (nbr.normal_dir or "").upper():
+                                nbr.normal_neighbor = cur_id
+                            elif rec_dir == (nbr.reverse_dir or "").upper():
+                                nbr.reverse_neighbor = cur_id
+                            else:
+                                for leg_attr in ("common_neighbor", "normal_neighbor", "reverse_neighbor"):
+                                    if not getattr(nbr, leg_attr, ""):
+                                        setattr(nbr, leg_attr, cur_id)
+                                        break
+                    elif isinstance(nbr, TrackJump):
+                        if not nbr.connected_element:
+                            nbr.connected_element = cur_id
+
+        elif isinstance(el, Turnout):
+            legs = [
+                ("common_neighbor", OPPOSITE_DIR.get((el.orientation or "E").upper(), "W")),
+                ("normal_neighbor", (el.normal_dir or "E").upper()),
+                ("reverse_neighbor", (el.reverse_dir or "NE").upper()),
+            ]
+            for leg_attr, leg_dir in legs:
+                nid = (getattr(el, leg_attr, "") or "").strip()
+                if not nid or nid == cur_id:
+                    continue
+                nbr = self.all_elements.get(nid)
+                if isinstance(nbr, TrackSegment):
+                    rec_dir = OPPOSITE_DIR.get(leg_dir, "") or LayoutTopologyAssistant.determine_relative_direction(nbr, el)
+                    if not isinstance(nbr.neighbors, dict):
+                        nbr.neighbors = {}
+                    if cur_id not in (nbr.neighbors.get(rec_dir) or []):
+                        nbr.neighbors.setdefault(rec_dir, []).append(cur_id)
+                elif isinstance(nbr, Turnout):
+                    if cur_id not in (nbr.common_neighbor, nbr.normal_neighbor, nbr.reverse_neighbor):
+                        rec_dir = OPPOSITE_DIR.get(leg_dir, "") or LayoutTopologyAssistant.determine_relative_direction(nbr, el)
+                        pt_opp = OPPOSITE_DIR.get((nbr.orientation or "E").upper(), "")
+                        if rec_dir == pt_opp and not nbr.common_neighbor:
+                            nbr.common_neighbor = cur_id
+                        elif rec_dir == (nbr.normal_dir or "").upper() and not nbr.normal_neighbor:
+                            nbr.normal_neighbor = cur_id
+                        elif rec_dir == (nbr.reverse_dir or "").upper() and not nbr.reverse_neighbor:
+                            nbr.reverse_neighbor = cur_id
+
+        elif isinstance(el, TrackJump):
+            if el.connected_element:
+                nbr = self.all_elements.get(el.connected_element)
+                if isinstance(nbr, TrackSegment):
+                    rec_dir = LayoutTopologyAssistant.determine_relative_direction(nbr, el)
+                    if not isinstance(nbr.neighbors, dict):
+                        nbr.neighbors = {}
+                    if cur_id not in (nbr.neighbors.get(rec_dir) or []):
+                        nbr.neighbors.setdefault(rec_dir, []).append(cur_id)
+            if el.paired_jump_id:
+                pj = self.all_elements.get(el.paired_jump_id)
+                if isinstance(pj, TrackJump) and pj.id != cur_id and not pj.paired_jump_id:
+                    pj.paired_jump_id = cur_id
 
     def _rename_element_references(self, old_id: str, new_id: str):
         if old_id in self.all_elements:
@@ -2421,7 +3016,13 @@ class InPlaceElementEditor:
                 if other.paired_jump_id == old_id:
                     other.paired_jump_id = new_id
 
-    def draw(self, screen: pygame.Surface, font_sm: pygame.font.Font, font_md: pygame.font.Font):
+    def draw(
+        self,
+        screen: pygame.Surface,
+        font_sm: pygame.font.Font,
+        font_md: pygame.font.Font,
+        held_pick_field_idx: Optional[int] = None,
+    ):
         sw, sh = screen.get_size()
         row_h = 26
         title = f"EDIT {self.element.elem_type.upper()}: {self.element.id}  (Tab/Wheel=Choices, Enter=Apply)"
@@ -2443,13 +3044,27 @@ class InPlaceElementEditor:
         hex_inner_h = max(24, len(hex_display_lines) * hex_line_h + 6)
         hex_section_h = 24 + hex_inner_h + 8
 
-        self.panel_w = min(sw - 24, max(510, self.lbl_col_w + self.box_w + 28, title_w, err_w))
+        has_gps_field = any(fd.get("key") == "gps" for fd in self.fields)
+        if isinstance(self.element, Signal):
+            min_panel_w = 576
+        elif isinstance(self.element, TrackSegment) or has_gps_field:
+            min_panel_w = 540
+        else:
+            min_panel_w = 510
+        self.panel_w = min(sw - 24, max(min_panel_w, self.lbl_col_w + self.box_w + 28, title_w, err_w))
         self.box_w = self.panel_w - self.lbl_col_w - 24
         self.panel_h = 84 + len(self.fields) * row_h + hex_section_h + (28 if self.validation_error else 0)
 
         if self.px is None or self.py is None:
-            self.px = min(max(12, self.screen_pos[0] + 30), max(12, sw - self.panel_w - 12))
-            self.py = min(max(56, self.screen_pos[1] + 15), max(56, sh - self.panel_h - 42))
+            if self.smart_pos_cb:
+                try:
+                    self.px, self.py = self.smart_pos_cb(self.panel_w, self.panel_h, sw, sh)
+                except Exception:
+                    self.px = min(max(12, self.screen_pos[0] + 30), max(12, sw - self.panel_w - 12))
+                    self.py = min(max(56, self.screen_pos[1] + 15), max(56, sh - self.panel_h - 42))
+            else:
+                self.px = min(max(12, self.screen_pos[0] + 30), max(12, sw - self.panel_w - 12))
+                self.py = min(max(56, self.screen_pos[1] + 15), max(56, sh - self.panel_h - 42))
 
         self.px = min(max(12, self.px), max(12, sw - self.panel_w - 12))
         self.py = min(max(56, self.py), max(56, sh - self.panel_h - 42))
@@ -2466,16 +3081,24 @@ class InPlaceElementEditor:
         self.field_rects.clear()
         for idx, fd in enumerate(self.fields):
             fy = self.py + 34 + idx * row_h
-            lbl_col = COLOR_EDIT_ACCENT if fd["req"] else COLOR_TEXT_DIM
+            is_pick_held = (held_pick_field_idx is not None and idx == held_pick_field_idx)
+            if is_pick_held:
+                lbl_col = (255, 225, 85)
+            elif fd["req"]:
+                lbl_col = COLOR_EDIT_ACCENT
+            elif fd.get("pick_mod") is not None:
+                lbl_col = (155, 215, 245)
+            else:
+                lbl_col = COLOR_TEXT_DIM
             screen.blit(font_sm.render(fd["label"], True, lbl_col), (self.px + 12, fy + 4))
 
             box_rect = pygame.Rect(self.px + self.lbl_col_w, fy, self.box_w, row_h - 3)
             self.field_rects.append(box_rect)
             is_act = (idx == self.active_field_idx)
-            bg_c = (36, 48, 68) if is_act else (25, 32, 44)
-            bd_c = COLOR_SELECT_RING if is_act else COLOR_HUD_BORDER
+            bg_c = (52, 48, 28) if is_pick_held else ((36, 48, 68) if is_act else (25, 32, 44))
+            bd_c = (255, 215, 65) if is_pick_held else (COLOR_SELECT_RING if is_act else COLOR_HUD_BORDER)
             pygame.draw.rect(screen, bg_c, box_rect, border_radius=4)
-            pygame.draw.rect(screen, bd_c, box_rect, 1, border_radius=4)
+            pygame.draw.rect(screen, bd_c, box_rect, 2 if is_pick_held else 1, border_radius=4)
 
             val_str = fd["val"]
             if is_act and self.select_all_active and val_str:
@@ -2519,28 +3142,56 @@ class InPlaceElementEditor:
         btn_y = box_y + hex_inner_h + 10
         self.btn_rects.clear()
         self.btn_rects["copy_hex"] = copy_rect
+        has_gps_field = any(fd.get("key") == "gps" for fd in self.fields)
+        has_last_gps = False
+        if has_gps_field and self.get_reusable_last_gps_cb:
+            try:
+                has_last_gps = self.get_reusable_last_gps_cb() is not None
+            except Exception:
+                has_last_gps = False
+        last_gps_col = (46, 118, 138) if has_last_gps else (42, 48, 60)
+        last_gps_txt_col = (255, 255, 255) if has_last_gps else (130, 140, 155)
         if isinstance(self.element, TrackSegment):
-            btns = [
-                ("apply", "Apply(Enter)", self.px + 12, 98, (35, 130, 65)),
-                ("auto_adj", "Suggest(A)", self.px + 116, 92, (45, 90, 150)),
-                ("split", "Split(X)", self.px + 214, 78, (175, 95, 30)),
-                ("gps", "GPS(G)", self.px + 298, 76, (120, 75, 165)),
-                ("cancel", "Cancel(Esc)", self.px + 380, 96, (135, 45, 45)),
+            btn_specs = [
+                ("apply", "Apply(Enter)", 94, (35, 130, 65), (255, 255, 255)),
+                ("auto_adj", "Suggest(A)", 82, (45, 90, 150), (255, 255, 255)),
+                ("split", "Split(X)", 64, (175, 95, 30), (255, 255, 255)),
+                ("gps", "GPS(G)", 60, (120, 75, 165), (255, 255, 255)),
+                ("use_last_gps", "Last GPS(L)", 92, last_gps_col, last_gps_txt_col),
+                ("cancel", "Cancel(Esc)", 88, (135, 45, 45), (255, 255, 255)),
             ]
+            gap_b = 6
+        elif isinstance(self.element, Signal):
+            btn_specs = [
+                ("apply", "Apply(Enter)", 90, (35, 130, 65), (255, 255, 255)),
+                ("auto_adj", "Suggest(A)", 78, (45, 90, 150), (255, 255, 255)),
+                ("swap_pr", "Swap P<->R", 86, (155, 95, 35), (255, 255, 255)),
+                ("gps", "Pick GPS(G)", 86, (120, 75, 165), (255, 255, 255)),
+                ("use_last_gps", "Last GPS(L)", 86, last_gps_col, last_gps_txt_col),
+                ("cancel", "Cancel(Esc)", 84, (135, 45, 45), (255, 255, 255)),
+            ]
+            gap_b = 6
         else:
-            btns = [
-                ("apply", "Apply (Enter)", self.px + 12, 115, (35, 130, 65)),
-                ("auto_adj", "Suggest (A)", self.px + 135, 110, (45, 90, 150)),
-                ("gps", "Pick GPS (G)", self.px + 253, 105, (120, 75, 165)),
-                ("cancel", "Cancel (Esc)", self.px + 366, 92, (135, 45, 45)),
+            btn_specs = [
+                ("apply", "Apply(Enter)", 96, (35, 130, 65), (255, 255, 255)),
+                ("auto_adj", "Suggest(A)", 88, (45, 90, 150), (255, 255, 255)),
             ]
-        for bkey, btxt, bx, bw, bcol in btns:
-            r = pygame.Rect(bx, btn_y, bw, 26)
+            if has_gps_field:
+                btn_specs.append(("gps", "Pick GPS(G)", 92, (120, 75, 165), (255, 255, 255)))
+                btn_specs.append(("use_last_gps", "Last GPS(L)", 92, last_gps_col, last_gps_txt_col))
+            else:
+                btn_specs.append(("gps", "Pick GPS(G)", 105, (120, 75, 165), (255, 255, 255)))
+            btn_specs.append(("cancel", "Cancel(Esc)", 92, (135, 45, 45), (255, 255, 255)))
+            gap_b = 8
+        cur_bx = self.px + 12
+        for bkey, btxt, bw, bcol, tcol in btn_specs:
+            r = pygame.Rect(cur_bx, btn_y, bw, 26)
             self.btn_rects[bkey] = r
             pygame.draw.rect(screen, bcol, r, border_radius=4)
             pygame.draw.rect(screen, COLOR_HUD_BORDER, r, 1, border_radius=4)
-            ts = font_sm.render(btxt, True, (255, 255, 255))
-            screen.blit(ts, (bx + (bw - ts.get_width()) // 2, btn_y + 6))
+            ts = font_sm.render(btxt, True, tcol)
+            screen.blit(ts, (cur_bx + (bw - ts.get_width()) // 2, btn_y + 6))
+            cur_bx += bw + gap_b
 
         if self.validation_error:
             err_surf = font_sm.render(self.validation_error, True, COLOR_ERROR_RED)
@@ -3696,10 +4347,47 @@ class BancCoverageMapModal:
 # 4. MAIN APEXBOS CREATOR STUDIO APPLICATION (v26.117.2)
 # =====================================================================
 
+class _CachedFont:
+    """Lightweight caching proxy around pygame.font.Font that memoizes render() surfaces and size()."""
+    __slots__ = ("_font", "_cache", "_size_cache", "_max_entries")
+
+    def __init__(self, font: pygame.font.Font, max_entries: int = 2048):
+        self._font = font
+        self._cache: Dict[tuple, pygame.Surface] = {}
+        self._size_cache: Dict[str, Tuple[int, int]] = {}
+        self._max_entries = max_entries
+
+    def render(self, text: str, antialias: bool, color, background=None) -> pygame.Surface:
+        col_key = color if isinstance(color, tuple) else tuple(color)
+        bg_key = (background if isinstance(background, tuple) else tuple(background)) if background is not None else None
+        key = (text, bool(antialias), col_key, bg_key)
+        surf = self._cache.get(key)
+        if surf is None:
+            if len(self._cache) >= self._max_entries:
+                del_n = self._max_entries // 2
+                for k in list(self._cache.keys())[:del_n]:
+                    del self._cache[k]
+            surf = self._font.render(text, antialias, color, background) if background is not None else self._font.render(text, antialias, color)
+            self._cache[key] = surf
+        return surf
+
+    def size(self, text: str) -> Tuple[int, int]:
+        sz = self._size_cache.get(text)
+        if sz is None:
+            if len(self._size_cache) >= self._max_entries:
+                self._size_cache.clear()
+            sz = self._font.size(text)
+            self._size_cache[text] = sz
+        return sz
+
+    def __getattr__(self, name: str):
+        return getattr(self._font, name)
+
+
 class ApexBOSCreatorApp:
     def __init__(
         self,
-        layout_filepath: str = "complex_layout.json",
+        layout_filepath: Optional[str] = None,
         db_filepath: Optional[str] = None,
         parser_files: Optional[List[str]] = None,
         default_lat: float = 33.0522,
@@ -3708,7 +4396,19 @@ class ApexBOSCreatorApp:
         map_view_radius_miles: float = 0.5,
         banc_config: Optional[str] = None,
         gps_specified: Optional[bool] = None,
+        creator_state_filepath: str = CREATOR_STATE_FILE,
+        default_layout: str = DEFAULT_LAYOUT_FILE,
+        start_splash: bool = True,
+        load_packet_cache: bool = True,
     ):
+        self._start_splash = bool(start_splash)
+        self.creator_state_filepath: str = creator_state_filepath
+        self._explicit_startup_layout: bool = bool(layout_filepath is not None and str(layout_filepath).strip())
+        layout_filepath = resolve_creator_startup_layout(
+            cli_layout=layout_filepath,
+            state_filepath=self.creator_state_filepath,
+            default_layout=default_layout or DEFAULT_LAYOUT_FILE,
+        )
         pygame.init()
         pygame.display.set_caption(f"ApexBOSCreator {CREATOR_VERSION} - Railroad Layout Studio (Copyright by AB - MIT License)")
         self.width = 1600
@@ -3716,14 +4416,17 @@ class ApexBOSCreatorApp:
         self.screen = pygame.display.set_mode((self.width, self.height), pygame.RESIZABLE)
         self.clock = pygame.time.Clock()
 
-        self.font_sm_thin = pygame.font.SysFont("Consolas,DejaVu Sans Mono,monospace", 11)
-        self.font_sm = pygame.font.SysFont("Consolas,DejaVu Sans Mono,monospace", 12)
-        self.font_sm_bold = pygame.font.SysFont("Consolas,DejaVu Sans Mono,monospace", 12, bold=True)
-        self.font_md = pygame.font.SysFont("Consolas,DejaVu Sans Mono,monospace", 14, bold=True)
-        self.font_lg = pygame.font.SysFont("Consolas,DejaVu Sans Mono,monospace", 18, bold=True)
-        self.font_xl = pygame.font.SysFont("Consolas,DejaVu Sans Mono,monospace", 24, bold=True)
-        self.font_splash_thanks = pygame.font.SysFont("Consolas,DejaVu Sans Mono,monospace", 15, bold=False)
-        self._elem_label_font_cache: Dict[Tuple[int, bool], pygame.font.Font] = {}
+        self.font_sm_thin = _CachedFont(pygame.font.SysFont("Consolas,DejaVu Sans Mono,monospace", 11))
+        self.font_sm = _CachedFont(pygame.font.SysFont("Consolas,DejaVu Sans Mono,monospace", 12))
+        self.font_sm_bold = _CachedFont(pygame.font.SysFont("Consolas,DejaVu Sans Mono,monospace", 12, bold=True))
+        self.font_md = _CachedFont(pygame.font.SysFont("Consolas,DejaVu Sans Mono,monospace", 14, bold=True))
+        self.font_lg = _CachedFont(pygame.font.SysFont("Consolas,DejaVu Sans Mono,monospace", 18, bold=True))
+        self.font_xl = _CachedFont(pygame.font.SysFont("Consolas,DejaVu Sans Mono,monospace", 24, bold=True))
+        self.font_splash_thanks = _CachedFont(pygame.font.SysFont("Consolas,DejaVu Sans Mono,monospace", 15, bold=False))
+        self._elem_label_font_cache: Dict[Tuple[int, bool], Any] = {}
+        self._grid_cache_key: Optional[tuple] = None
+        self._grid_cache_surf: Optional[pygame.Surface] = None
+        self._hud_bar_cache: Dict[tuple, pygame.Surface] = {}
 
         self.last_selected_gps: Tuple[float, float] = (default_lat, default_lon)
         self.gps_specified: bool = (
@@ -3739,8 +4442,9 @@ class ApexBOSCreatorApp:
         )
         self.default_radius: float = default_radius
         self.map_view_radius_miles: float = float(map_view_radius_miles)
-        self.last_map_picked_gps: Optional[Tuple[float, float]] = None
-        self.last_map_zoom: int = 15
+        saved_gps_pos, saved_map_zoom = load_creator_last_gps_view(self.creator_state_filepath)
+        self.last_map_picked_gps: Optional[Tuple[float, float]] = saved_gps_pos
+        self.last_map_zoom: int = saved_map_zoom if saved_map_zoom is not None else 15
 
         # Raw Packet Log playback state
         self.playback_packets: List[dict] = []
@@ -3762,19 +4466,26 @@ class ApexBOSCreatorApp:
         self.gps_picker_modal: Optional[InteractiveGPSMapModal] = None
         self.frag_picker_modal: Optional[FragmentPickerModal] = None
         self.banc_coverage_modal: Optional[BancCoverageMapModal] = None
-        if not banc_config:
+        if banc_config is None:
             if os.path.exists("config.json"):
                 banc_config = "config.json"
             elif os.path.exists(os.path.join("config", "config.json")):
                 banc_config = os.path.join("config", "config.json")
-        self.banc_config_path: Optional[str] = banc_config
-        self.banc_client: Optional[mosfet_client.BancClient] = mosfet_client.create_banc_client_from_config(banc_config, prefer_section="creator")
+        self.banc_config_path: Optional[str] = banc_config or None
+        self.banc_client: Optional[mosfet_client.BancClient] = (
+            None
+            if banc_config == ""
+            else mosfet_client.create_banc_client_from_config(banc_config, prefer_section="creator")
+        )
         self.last_saved_frag_name: Optional[str] = None
-        self._draw_startup_splash("Initializing DispatcherEngine & loading layout configuration. Please wait...", progress=0.05)
+        if self._start_splash:
+            self._draw_startup_splash("Initializing DispatcherEngine & loading layout configuration. Please wait...", progress=0.05)
 
         cfg = {
             "parsers": parser_files or (["ptc_status_parser.json"] if os.path.exists("ptc_status_parser.json") else []),
             "start_layout_server": False,
+            "load_packet_cache": bool(load_packet_cache),
+            "save_packet_cache": bool(load_packet_cache),
         }
         self.engine = DispatcherEngine(config=cfg, layout_filepath=layout_filepath)
         self.layout_filepath = layout_filepath
@@ -3784,18 +4495,21 @@ class ApexBOSCreatorApp:
             for el in self.engine.elements.values():
                 if el.gps:
                     self.last_selected_gps = (float(el.gps[0]), float(el.gps[1]))
+            self._record_last_edited_layout(layout_filepath)
 
         self.wiu_cache = WIUAddressCache(load_existing_cache=not bool(db_filepath))
         self.banc_wius_loaded: bool = False
         self.banc_wius_count: int = 0
 
         if db_filepath:
-            self._draw_startup_splash(f"Reading WIUs from 'wius' table in '{db_filepath}'. Please wait...", progress=0.25)
+            if self._start_splash:
+                self._draw_startup_splash(f"Reading WIUs from 'wius' table in '{db_filepath}'. Please wait...", progress=0.25)
             loaded_wius = self.wiu_cache.load_from_wius_table(
                 db_filepath,
-                progress_cb=lambda msg: self._draw_startup_splash(msg, progress=0.75),
+                progress_cb=(lambda msg: self._draw_startup_splash(msg, progress=0.75)) if self._start_splash else None,
             )
-            time.sleep(0.15)
+            if self._start_splash:
+                time.sleep(0.15)
             self.status_toast = f"Loaded {loaded_wius} WIUs from 'wius' table in '{db_filepath}' ({len(self.wiu_cache.wiu_records)} WIUs cached)"
         else:
             t_prep_start = time.time()
@@ -3804,13 +4518,14 @@ class ApexBOSCreatorApp:
 
             if self._is_banc_connection_configured():
                 banc_attempted = True
-                self._draw_startup_splash(
-                    "Loading WIUs from Banc Cloud 'wius' table. Please wait...",
-                    progress=0.25,
-                )
+                if self._start_splash:
+                    self._draw_startup_splash(
+                        "Loading WIUs from Banc Cloud 'wius' table. Please wait...",
+                        progress=0.25,
+                    )
                 banc_loaded_from_cloud = self.wiu_cache.load_from_banc(
                     self.banc_client,
-                    progress_cb=lambda msg: self._draw_startup_splash(msg, progress=0.75),
+                    progress_cb=(lambda msg: self._draw_startup_splash(msg, progress=0.75)) if self._start_splash else None,
                     timeout=3.0,
                     replace_existing=True,
                 )
@@ -3818,7 +4533,8 @@ class ApexBOSCreatorApp:
             if banc_loaded_from_cloud > 0:
                 self.banc_wius_loaded = True
                 self.banc_wius_count = banc_loaded_from_cloud
-                time.sleep(0.15)
+                if self._start_splash:
+                    time.sleep(0.15)
                 self.status_toast = (
                     f"Loaded {banc_loaded_from_cloud} WIUs from Banc Cloud 'wius' table "
                     f"({len(self.wiu_cache.wiu_records)} WIUs cached)"
@@ -3834,18 +4550,19 @@ class ApexBOSCreatorApp:
                             gps=getattr(el, "gps", None),
                             ctc_addresses=getattr(el, "ctc_id", ""),
                         )
-                elapsed_prep = time.time() - t_prep_start
-                remaining_splash = max(0.0, 5.0 - elapsed_prep)
-                steps = 50
-                for step_i in range(1, steps + 1):
-                    frac = step_i / float(steps)
-                    self._draw_startup_splash(
-                        f"Loaded '{layout_filepath}' ({len(self.engine.elements)} elements). Preparing studio... ({int(frac * 100)}%)",
-                        progress=frac,
-                    )
-                    if remaining_splash > 0.0:
-                        time.sleep(remaining_splash / steps)
-                time.sleep(0.25 if remaining_splash > 0.0 else 0.05)
+                if self._start_splash:
+                    elapsed_prep = time.time() - t_prep_start
+                    remaining_splash = max(0.0, 5.0 - elapsed_prep)
+                    steps = 50
+                    for step_i in range(1, steps + 1):
+                        frac = step_i / float(steps)
+                        self._draw_startup_splash(
+                            f"Loaded '{layout_filepath}' ({len(self.engine.elements)} elements). Preparing studio... ({int(frac * 100)}%)",
+                            progress=frac,
+                        )
+                        if remaining_splash > 0.0:
+                            time.sleep(remaining_splash / steps)
+                    time.sleep(0.25 if remaining_splash > 0.0 else 0.05)
                 if banc_attempted and banc_loaded_from_cloud == 0:
                     self.status_toast = (
                         f"Loaded '{layout_filepath}' ({len(self.engine.elements)} elements, "
@@ -3865,6 +4582,13 @@ class ApexBOSCreatorApp:
         self.zoom: float = 1.0
         self.min_zoom: float = 0.35 / 20.0  # 20x more zoom out capability (0.0175)
         self.last_placed_element_id: Optional[str] = None
+        self.last_added_defaults: Dict[str, Any] = {
+            "has_added": False,
+            "wiu_id": None,
+            "railroads": "",
+            "subdivisions": "",
+            "ctc_id": "",
+        }
         self.last_estimate_beyond_zoom: bool = False
         self.last_estimate_dist_miles: float = 0.0
         self.max_zoom: float = 4.0
@@ -3888,6 +4612,9 @@ class ApexBOSCreatorApp:
         self.confirm_load_modal: bool = False
         self.load_modal_buttons: Dict[str, pygame.Rect] = {}
         self.pending_load_target: Optional[Any] = None
+        self.confirm_discovery_modal: bool = False
+        self.discovery_modal_buttons: Dict[str, pygame.Rect] = {}
+        self.pending_discovery_offer: Optional[Dict[str, Any]] = None
 
         self.active_tool: str = "select"
         self.selected_ids: Set[str] = set()
@@ -3916,12 +4643,15 @@ class ApexBOSCreatorApp:
         self.last_click_id: Optional[str] = None
 
         self.inplace_editor: Optional[InPlaceElementEditor] = None
+        self.last_editor_panel_pos: Optional[Tuple[int, int]] = load_creator_editor_panel_pos(self.creator_state_filepath)
         self.file_prompt_mode: Optional[str] = None
         self.file_prompt_buffer: str = ""
         self.file_prompt_suggestions: List[str] = []
         self.file_prompt_selected_idx: int = -1
         self.file_prompt_suggestion_rects: List[Tuple[pygame.Rect, str]] = []
         self._last_suggest_mode: Optional[Any] = None
+        self._file_prompt_last_click_cand: Optional[str] = None
+        self._file_prompt_last_click_ts: float = 0.0
 
         self.verification_issues: List[Tuple[str, str]] = []
         self.show_verification_panel: bool = False
@@ -3947,6 +4677,8 @@ class ApexBOSCreatorApp:
         self._last_engine_eval_ts: float = 0.0
 
         self.crank_engine()
+        if layout_filepath and os.path.exists(layout_filepath):
+            self._check_and_offer_layout_discovery(layout_filepath)
 
     def _is_banc_connection_configured(self) -> bool:
         """Returns True if Banc client configuration and client parameters are configured and valid."""
@@ -4062,16 +4794,24 @@ class ApexBOSCreatorApp:
         step_world = LOGICAL_GRID_SCALE * self.zoom
         if step_world < 8:
             return
-        start_x = int(self.cam_x % step_world)
-        start_y = int(self.cam_y % step_world)
-        for x in range(start_x, self.width, max(1, int(step_world))):
-            lx = round((x - self.cam_x) / step_world)
-            col = COLOR_GRID_MAJOR if (lx % 5 == 0) else COLOR_GRID_MINOR
-            pygame.draw.line(self.screen, col, (x, 0), (x, self.height), 1)
-        for y in range(start_y, self.height, max(1, int(step_world))):
-            ly = round((y - self.cam_y) / step_world)
-            col = COLOR_GRID_MAJOR if (ly % 5 == 0) else COLOR_GRID_MINOR
-            pygame.draw.line(self.screen, col, (0, y), (self.width, y), 1)
+        gkey = (self.width, self.height, int(self.cam_x), int(self.cam_y), round(self.zoom, 4))
+        if getattr(self, "_grid_cache_key", None) != gkey or getattr(self, "_grid_cache_surf", None) is None:
+            gsurf = pygame.Surface((self.width, self.height))
+            gsurf.fill(COLOR_BG)
+            start_x = int(self.cam_x % step_world)
+            start_y = int(self.cam_y % step_world)
+            step_i = max(1, int(step_world))
+            for x in range(start_x, self.width, step_i):
+                lx = round((x - self.cam_x) / step_world)
+                col = COLOR_GRID_MAJOR if (lx % 5 == 0) else COLOR_GRID_MINOR
+                pygame.draw.line(gsurf, col, (x, 0), (x, self.height), 1)
+            for y in range(start_y, self.height, step_i):
+                ly = round((y - self.cam_y) / step_world)
+                col = COLOR_GRID_MAJOR if (ly % 5 == 0) else COLOR_GRID_MINOR
+                pygame.draw.line(gsurf, col, (0, y), (self.width, y), 1)
+            self._grid_cache_key = gkey
+            self._grid_cache_surf = gsurf
+        self.screen.blit(self._grid_cache_surf, (0, 0))
 
     def _capture_snapshot(self) -> dict:
         return {
@@ -4095,7 +4835,7 @@ class ApexBOSCreatorApp:
             "track": TrackSegment, "turnout": Turnout, "signal": Signal, "crossing": Crossing,
             "base": BaseRadio, "track_jump": TrackJump, "ptc_datetime": PTCDateTime,
             "date_time": PTCDateTime, "datetime": PTCDateTime, "packet_scroller": DisplayElement,
-            "address_table": DisplayElement, "train_scroller": DisplayElement, "chat": DisplayElement,
+            "address_table": DisplayElement, "train_scroller": DisplayElement, "chat": DisplayElement, "emp_panel": DisplayElement,
             "station": DisplayElement, "bridge": DisplayElement, "diamond": DisplayElement, "label": DisplayElement,
         }
         for item in copy.deepcopy(elements_list):
@@ -4150,23 +4890,24 @@ class ApexBOSCreatorApp:
         return f"{pref}{idx}"
 
     def logical_to_screen(self, lx: float, ly: float) -> Tuple[int, int]:
-        wx = lx * LOGICAL_GRID_SCALE
-        wy = ly * LOGICAL_GRID_SCALE
-        return int(wx * self.zoom + self.cam_x), int(wy * self.zoom + self.cam_y)
+        s = LOGICAL_GRID_SCALE * self.zoom
+        return int(lx * s + self.cam_x), int(ly * s + self.cam_y)
 
     def screen_to_logical(self, sx: int, sy: int) -> Tuple[float, float]:
         wx = (sx - self.cam_x) / self.zoom
         wy = (sy - self.cam_y) / self.zoom
         return wx / LOGICAL_GRID_SCALE, wy / LOGICAL_GRID_SCALE
 
-    def _get_adjusted_font(self, base_size: int, font_delta: int = 0, bold: bool = False) -> pygame.font.Font:
+    def _get_adjusted_font(self, base_size: int, font_delta: int = 0, bold: bool = False):
         """Returns a cached font whose pixel size is adjusted by `font_delta` relative to `base_size`."""
         sz = max(5, min(72, int(base_size) + int(font_delta)))
         key = (sz, bool(bold))
         if not hasattr(self, "_elem_label_font_cache"):
             self._elem_label_font_cache = {}
         if key not in self._elem_label_font_cache:
-            self._elem_label_font_cache[key] = pygame.font.SysFont("Consolas,DejaVu Sans Mono,monospace", sz, bold=bold)
+            self._elem_label_font_cache[key] = _CachedFont(
+                pygame.font.SysFont("Consolas,DejaVu Sans Mono,monospace", sz, bold=bold)
+            )
         return self._elem_label_font_cache[key]
 
     def _get_element_label_font(self, bold: bool = False, font_delta: int = 0) -> pygame.font.Font:
@@ -4245,23 +4986,66 @@ class ApexBOSCreatorApp:
             return mg
         return None
 
+    def _reset_last_added_defaults(self):
+        self.last_added_defaults = {
+            "has_added": False,
+            "wiu_id": None,
+            "railroads": "",
+            "subdivisions": "",
+            "ctc_id": "",
+        }
+
+    def _remember_last_added_defaults(self, el: BaseElement):
+        """Remembers WIU ID, Railroads, Subdivisions, and CTC ID from the last added layout element."""
+        if not el or getattr(el, "elem_type", "") in SYSTEM_LIST_TYPES:
+            return
+        d = self.last_added_defaults
+        d["has_added"] = True
+        wid = getattr(el, "wiu_id", None)
+        if wid is not None:
+            try:
+                d["wiu_id"] = int(wid)
+            except (ValueError, TypeError):
+                pass
+        if isinstance(el, TrackSegment):
+            rr_s = str(getattr(el, "railroads", "") or "").strip()
+            sub_s = str(getattr(el, "subdivisions", "") or "").strip()
+            if rr_s:
+                d["railroads"] = rr_s
+            if sub_s:
+                d["subdivisions"] = sub_s
+        ctc_s = str(getattr(el, "ctc_id", "") or "").strip()
+        if ctc_s:
+            d["ctc_id"] = ctc_s
+
     def create_element_at(self, elem_type: str, lx: int, ly: int, screen_pos: Tuple[int, int], initial_gps: Optional[Tuple[float, float]] = None, auto_connect: bool = True):
         self.push_undo_state()
         new_id = self._generate_unique_id(elem_type)
-        ref_gps = _parse_wiu_gps(initial_gps) or self.get_active_ref_gps()
-        sugg_list = self.wiu_cache.get_suggestion_list(self.engine.elements, ref_gps=ref_gps)
-        suggested_wiu = 12201
-        for s_w in sugg_list:
-            if re.fullmatch(r"-?\d+", str(s_w).strip()):
-                suggested_wiu = int(s_w)
-                break
+
+        # Auto-fill WIU ID, RR, Subdivision, and CTC ID ONLY from the last added layout element
+        # (if applicable and known). If no element has been added yet, leave these fields blank.
+        has_added = bool(self.last_added_defaults.get("has_added"))
+        def_wiu = self.last_added_defaults.get("wiu_id") if has_added else None
+        def_rr = (self.last_added_defaults.get("railroads") or "") if has_added else ""
+        def_sub = (self.last_added_defaults.get("subdivisions") or "") if has_added else ""
+        def_ctc = (self.last_added_defaults.get("ctc_id") or "") if has_added else ""
 
         if elem_type == "track":
-            el = TrackSegment(id=new_id, elem_type="track", x=lx, y=ly, label="", orientation="E-W", length_miles=0.5)
+            el = TrackSegment(
+                id=new_id, elem_type="track", x=lx, y=ly, label="",
+                orientation="E-W", length_miles=0.5,
+                wiu_id=def_wiu, railroads=def_rr, subdivisions=def_sub, ctc_id=def_ctc,
+            )
         elif elem_type == "turnout":
-            el = Turnout(id=new_id, elem_type="turnout", x=lx, y=ly, label="", wiu_id=suggested_wiu, cmd_bit_offset=0)
+            el = Turnout(
+                id=new_id, elem_type="turnout", x=lx, y=ly, label="",
+                wiu_id=def_wiu, cmd_bit_offset=None, ctc_id=def_ctc,
+            )
         elif elem_type == "signal":
-            el = Signal(id=new_id, elem_type="signal", x=lx, y=ly, label="", wiu_id=suggested_wiu, sig_bit_offset=0, position="top", direction="E")
+            el = Signal(
+                id=new_id, elem_type="signal", x=lx, y=ly, label="",
+                wiu_id=def_wiu, sig_bit_offset=None, position="top", direction="E", ctc_id=def_ctc,
+            )
             el._signal_val = 24; el._raw_aspect_str = "green"; el._lamp_aspect = "green"
         elif elem_type == "crossing":
             el = Crossing(id=new_id, elem_type="crossing", x=lx, y=ly, label="")
@@ -4293,12 +5077,11 @@ class ApexBOSCreatorApp:
             if partner_jump:
                 partner_jump.paired_jump_id = new_id
         elif elem_type in SYSTEM_LIST_TYPES:
-            def_w = 580 if elem_type == "packet_scroller" else (450 if elem_type == "address_table" else (460 if elem_type == "chat" else 430))
-            def_h = 195 if elem_type == "packet_scroller" else (220 if elem_type == "chat" else 150)
-            def_rows = "12" if elem_type == "chat" else "10"
+            def_w, def_h = SYSTEM_LIST_DEFAULT_SIZE.get(elem_type, (430, 150))
+            def_rows = "12" if elem_type in ("chat", "emp_panel") else "10"
             el = DisplayElement(id=new_id, elem_type=elem_type, x=lx, y=ly, label="", extra_info=def_rows, width=def_w, height=def_h)
         elif elem_type == "ptc_datetime":
-            el = PTCDateTime(id=new_id, elem_type="ptc_datetime", x=lx, y=ly, label="PTC Clock", width=240, height=50)
+            el = PTCDateTime(id=new_id, elem_type="ptc_datetime", x=lx, y=ly, label="PTC Clock", width=240, height=50, wiu_id=def_wiu)
         else:
             el = DisplayElement(id=new_id, elem_type=elem_type, x=lx, y=ly, label="")
 
@@ -4315,21 +5098,322 @@ class ApexBOSCreatorApp:
         self._clear_canvas_interaction_state()
         self._editor_open_snapshot = None
         self.selected_ids = {new_id}
-        self.inplace_editor = InPlaceElementEditor(
-            element=el, screen_pos=screen_pos, all_elements=self.engine.elements,
-            wiu_cache=self.wiu_cache, get_last_gps_cb=lambda: self.last_selected_gps,
-            set_last_gps_cb=self._update_last_selected_gps, default_radius=self.default_radius,
+        self._open_inplace_editor(
+            element=el,
+            screen_pos=screen_pos,
             is_newly_created=True,
-            get_ref_gps_cb=lambda el_ref=el: self.get_active_ref_gps(el_ref),
+            on_applied_cb=self._remember_last_added_defaults,
+            ctc_prepopulated=bool(def_ctc),
         )
         self.status_toast = f"Placed {elem_type} '{new_id}' at ({lx}, {ly})."
 
-    def _update_last_selected_gps(self, gps_pair: Tuple[float, float]):
-        self.last_selected_gps = (float(gps_pair[0]), float(gps_pair[1]))
-        parsed_g = _parse_wiu_gps(gps_pair)
+    def _record_editor_panel_pos(self, px: int, py: int):
+        """Remembers and persists where the user last dragged the element settings panel."""
+        sw, sh = self.screen.get_size() if getattr(self, "screen", None) else (self.width, self.height)
+        ed = getattr(self, "inplace_editor", None)
+        pw = getattr(ed, "panel_w", 0) or 520
+        ph = getattr(ed, "panel_h", 0) or 360
+        min_y = max(56, getattr(self, "hud_bar_height", 50) + 6)
+        cx = min(max(12, int(px)), max(12, sw - pw - 12))
+        cy = min(max(min_y, int(py)), max(min_y, sh - ph - 42))
+        self.last_editor_panel_pos = (cx, cy)
+        save_creator_editor_panel_pos(
+            self.last_editor_panel_pos,
+            state_filepath=getattr(self, "creator_state_filepath", CREATOR_STATE_FILE),
+            layout_filepath=getattr(self, "layout_filepath", None),
+        )
+
+    @staticmethod
+    def _pointable_elem_types_for(edited_el: BaseElement) -> set:
+        if isinstance(edited_el, TrackSegment):
+            return {"track", "turnout", "track_jump"}
+        if isinstance(edited_el, Turnout):
+            return {"track", "turnout", "signal", "track_jump"}
+        if isinstance(edited_el, Signal):
+            return {"track", "turnout"}
+        if isinstance(edited_el, Crossing):
+            return {"track"}
+        if isinstance(edited_el, TrackJump):
+            return {"track", "turnout", "track_jump"}
+        return {"track", "turnout", "signal", "crossing", "track_jump"}
+
+    @staticmethod
+    def _referenced_elem_ids_for(edited_el: BaseElement) -> set:
+        refs = set()
+        if isinstance(edited_el, TrackSegment):
+            for nlist in (getattr(edited_el, "neighbors", None) or {}).values():
+                refs.update(nlist or [])
+            if getattr(edited_el, "parallel_track_id", ""):
+                refs.add(edited_el.parallel_track_id)
+        elif isinstance(edited_el, Turnout):
+            for attr in ("common_neighbor", "normal_neighbor", "reverse_neighbor"):
+                v = getattr(edited_el, attr, "")
+                if v:
+                    refs.add(v)
+            refs.update(getattr(edited_el, "guarded_by_signals", None) or [])
+        elif isinstance(edited_el, Signal):
+            for attr in ("protects_element", "rear_element"):
+                v = getattr(edited_el, attr, "")
+                if v:
+                    refs.add(v)
+        elif isinstance(edited_el, Crossing):
+            refs.update(getattr(edited_el, "monitored_tracks", None) or [])
+        elif isinstance(edited_el, TrackJump):
+            for attr in ("connected_element", "paired_jump_id"):
+                v = getattr(edited_el, attr, "")
+                if v:
+                    refs.add(v)
+        return refs
+
+    def _element_screen_sample_rects(self, el: BaseElement) -> List[pygame.Rect]:
+        """Returns screen-space sample rects representing an element's clickable footprint."""
+        if isinstance(el, TrackSegment) or getattr(el, "elem_type", "") == "track":
+            p0, p1 = LayoutTopologyAssistant.get_track_endpoints_logical(el)
+            s0 = self.logical_to_screen(p0[0], p0[1])
+            s1 = self.logical_to_screen(p1[0], p1[1])
+            rad = 16
+            rects: List[pygame.Rect] = []
+            for t in (0.0, 0.25, 0.5, 0.75, 1.0):
+                rx = int(round(s0[0] + (s1[0] - s0[0]) * t))
+                ry = int(round(s0[1] + (s1[1] - s0[1]) * t))
+                rects.append(pygame.Rect(rx - rad, ry - rad, rad * 2, rad * 2))
+            return rects
+        ex, ey = self.logical_to_screen(float(el.x), float(el.y))
+        rad = 20
+        return [pygame.Rect(int(ex) - rad, int(ey) - rad, rad * 2, rad * 2)]
+
+    def _compute_smart_editor_panel_pos(
+        self,
+        el: BaseElement,
+        screen_pos: Tuple[int, int],
+        panel_w: int,
+        panel_h: int,
+        sw: int,
+        sh: int,
+    ) -> Tuple[int, int]:
+        """
+        Positions the element settings panel close to `el` while avoiding covering `el`
+        and potential layout elements that may be clicked/pointed during setup.
+        """
+        min_x = 12
+        max_x = max(12, sw - panel_w - 12)
+        min_y = max(56, getattr(self, "hud_bar_height", 50) + 6)
+        max_y = max(min_y, sh - panel_h - 42)
+        viewport = pygame.Rect(0, min_y - 20, sw, max(1, sh - (min_y - 20)))
+
+        # Anchor bounding box around the edited element
+        edited_rects = self._element_screen_sample_rects(el)
+        el_rect = edited_rects[0].copy()
+        for r in edited_rects[1:]:
+            el_rect.union_ip(r)
+        if not viewport.colliderect(el_rect):
+            el_rect = pygame.Rect(int(screen_pos[0]) - 20, int(screen_pos[1]) - 20, 40, 40)
+        ecx, ecy = el_rect.centerx, el_rect.centery
+
+        pointable_types = self._pointable_elem_types_for(el)
+        referenced_ids = self._referenced_elem_ids_for(el)
+
+        # Build weighted screen obstacles
+        obstacles: List[Tuple[List[pygame.Rect], float]] = []
+        obstacles.append((edited_rects, 15.0))
+        for oid, other in self.engine.elements.items():
+            if oid == el.id:
+                continue
+            et = getattr(other, "elem_type", "")
+            if et in SYSTEM_LIST_TYPES or et in ("ptc_datetime", "date_time", "datetime"):
+                continue
+            o_rects = self._element_screen_sample_rects(other)
+            if not any(viewport.colliderect(r) for r in o_rects):
+                continue
+            # Shortest distance from other element to edited element center
+            odist = min(math.hypot(r.centerx - ecx, r.centery - ecy) for r in o_rects)
+            if oid in referenced_ids:
+                weight = 9.0
+            elif et in pointable_types:
+                if odist <= 360.0:
+                    weight = 8.0
+                elif odist <= 650.0:
+                    weight = 5.5
+                else:
+                    weight = 3.5
+            else:
+                weight = 1.5
+            obstacles.append((o_rects, weight))
+
+        # Generate candidate top-left positions: near edited element first, plus coarse screen grid
+        raw_candidates: List[Tuple[int, int]] = []
+        for gap in (24, 56, 110):
+            # Cardinal centered
+            raw_candidates.append((ecx - panel_w // 2, el_rect.bottom + gap))
+            raw_candidates.append((ecx - panel_w // 2, el_rect.top - gap - panel_h))
+            raw_candidates.append((el_rect.right + gap, ecy - panel_h // 2))
+            raw_candidates.append((el_rect.left - gap - panel_w, ecy - panel_h // 2))
+            # Aligned edges above / below
+            raw_candidates.append((el_rect.left, el_rect.bottom + gap))
+            raw_candidates.append((el_rect.right - panel_w, el_rect.bottom + gap))
+            raw_candidates.append((el_rect.left, el_rect.top - gap - panel_h))
+            raw_candidates.append((el_rect.right - panel_w, el_rect.top - gap - panel_h))
+            # Diagonal corners
+            raw_candidates.append((el_rect.right + gap, el_rect.bottom + gap))
+            raw_candidates.append((el_rect.left - gap - panel_w, el_rect.bottom + gap))
+            raw_candidates.append((el_rect.right + gap, el_rect.top - gap - panel_h))
+            raw_candidates.append((el_rect.left - gap - panel_w, el_rect.top - gap - panel_h))
+
+        # Tight-hug candidates just outside the nearby pointable cluster (within 360px)
+        cluster_rect = el_rect.copy()
+        for o_rects, weight in obstacles[1:]:
+            if weight >= 5.0:
+                for r in o_rects:
+                    if math.hypot(r.centerx - ecx, r.centery - ecy) <= 360.0:
+                        cluster_rect.union_ip(r)
+        for gap in (20, 44):
+            raw_candidates.append((ecx - panel_w // 2, cluster_rect.bottom + gap))
+            raw_candidates.append((ecx - panel_w // 2, cluster_rect.top - gap - panel_h))
+            raw_candidates.append((cluster_rect.right + gap, ecy - panel_h // 2))
+            raw_candidates.append((cluster_rect.left - gap - panel_w, ecy - panel_h // 2))
+
+        # Coarse fallback grid across the viewport in case immediate neighborhood is dense
+        gx_steps = 5
+        gy_steps = 4
+        for ix in range(gx_steps):
+            cx = min_x + int((max_x - min_x) * (ix / max(1, gx_steps - 1)))
+            for iy in range(gy_steps):
+                cy = min_y + int((max_y - min_y) * (iy / max(1, gy_steps - 1)))
+                raw_candidates.append((cx, cy))
+
+        # Clamp and deduplicate candidates
+        seen = set()
+        candidates: List[Tuple[int, int]] = []
+        for cx, cy in raw_candidates:
+            ccx = min(max(min_x, int(cx)), max_x)
+            ccy = min(max(min_y, int(cy)), max_y)
+            key = (ccx // 4, ccy // 4)
+            if key not in seen:
+                seen.add(key)
+                candidates.append((ccx, ccy))
+
+        best_pos = (
+            min(max(min_x, int(screen_pos[0]) + 30), max_x),
+            min(max(min_y, int(screen_pos[1]) + 15), max_y),
+        )
+        best_score = float("inf")
+        for cx, cy in candidates:
+            cand_rect = pygame.Rect(cx, cy, panel_w, panel_h)
+            overlap_score = 0.0
+            for o_rects, weight in obstacles:
+                hits = 0
+                for r in o_rects:
+                    if cand_rect.colliderect(r):
+                        hits += 1
+                if hits > 0:
+                    frac = hits / float(len(o_rects))
+                    overlap_score += weight * (1.0 + 2.0 * frac)
+                    if hits == len(o_rects):
+                        overlap_score += weight * 3.0
+            dx = max(0, cand_rect.left - ecx, ecx - cand_rect.right)
+            dy = max(0, cand_rect.top - ecy, ecy - cand_rect.bottom)
+            edge_dist = math.hypot(dx, dy)
+            center_dist = math.hypot(cand_rect.centerx - ecx, cand_rect.centery - ecy)
+            score = overlap_score + (edge_dist / 80.0) + (center_dist / 800.0)
+            if score < best_score:
+                best_score = score
+                best_pos = (cx, cy)
+        return best_pos
+
+    def _open_inplace_editor(
+        self,
+        element: BaseElement,
+        screen_pos: Tuple[int, int],
+        is_newly_created: bool = False,
+        on_applied_cb: Optional[Callable[[BaseElement], None]] = None,
+        ctc_prepopulated: bool = False,
+    ):
+        self.inplace_editor = InPlaceElementEditor(
+            element=element,
+            screen_pos=screen_pos,
+            all_elements=self.engine.elements,
+            wiu_cache=self.wiu_cache,
+            get_last_gps_cb=lambda: self.last_selected_gps,
+            set_last_gps_cb=self._update_last_selected_gps,
+            default_radius=self.default_radius,
+            is_newly_created=is_newly_created,
+            get_ref_gps_cb=lambda el_ref=element: self.get_active_ref_gps(el_ref),
+            on_applied_cb=on_applied_cb,
+            ctc_prepopulated=ctc_prepopulated,
+            initial_panel_pos=getattr(self, "last_editor_panel_pos", None),
+            smart_pos_cb=lambda pw, ph, sw, sh, el_ref=element, sp=screen_pos: self._compute_smart_editor_panel_pos(
+                el_ref, sp, pw, ph, sw, sh
+            ),
+            get_reusable_last_gps_cb=self._get_reusable_last_gps,
+        )
+
+    def _get_reusable_last_gps(self) -> Optional[Tuple[float, float]]:
+        """Returns the last picked/entered GPS suitable for 1-click 'Use Last GPS', or None if unknown."""
+        for cand in (
+            getattr(self, "last_map_picked_gps", None),
+            getattr(self, "specified_gps", None) if getattr(self, "gps_specified", False) else None,
+        ):
+            parsed = _parse_wiu_gps(cand)
+            if parsed is not None:
+                return parsed
+        last_sel = _parse_wiu_gps(getattr(self, "last_selected_gps", None))
+        if last_sel is not None and last_sel != (33.0522, -110.2400):
+            return last_sel
+        return None
+
+    def _record_last_gps_pick(
+        self,
+        lat: float,
+        lon: float,
+        zoom: Optional[int] = None,
+    ):
+        """Remembers and persists the last picked GPS coordinate and map zoom level."""
+        parsed_g = _parse_wiu_gps((lat, lon))
         if parsed_g is not None:
+            self.last_map_picked_gps = parsed_g
+            self.last_selected_gps = parsed_g
             self.specified_gps = parsed_g
             self.gps_specified = True
+        if zoom is not None:
+            try:
+                self.last_map_zoom = max(3, min(19, int(zoom)))
+            except Exception:
+                pass
+        save_creator_last_gps_view(
+            gps=self.last_map_picked_gps,
+            zoom=self.last_map_zoom,
+            state_filepath=getattr(self, "creator_state_filepath", CREATOR_STATE_FILE),
+            layout_filepath=getattr(self, "layout_filepath", None),
+        )
+
+    def _apply_last_gps_to_editor(self) -> bool:
+        """Applies the last picked GPS coordinate directly to the active element settings panel."""
+        if not self.inplace_editor:
+            return False
+        last_gps = self._get_reusable_last_gps()
+        if last_gps is None:
+            msg = "No previous GPS recorded yet. Pick a GPS on the map first."
+            self.inplace_editor.validation_error = msg
+            self.status_toast = msg
+            return False
+        lat_v, lon_v = last_gps
+        self.inplace_editor.apply_picked_gps(lat_v, lon_v)
+        self.status_toast = f"Applied last GPS ({lat_v:.6f}, {lon_v:.6f}) to '{self.inplace_editor.element.id}'."
+        return True
+
+    def _update_last_selected_gps(self, gps_pair: Tuple[float, float]):
+        parsed_g = _parse_wiu_gps(gps_pair)
+        if parsed_g is not None:
+            self.last_selected_gps = parsed_g
+            self.last_map_picked_gps = parsed_g
+            self.specified_gps = parsed_g
+            self.gps_specified = True
+            save_creator_last_gps_view(
+                gps=self.last_map_picked_gps,
+                zoom=getattr(self, "last_map_zoom", None),
+                state_filepath=getattr(self, "creator_state_filepath", CREATOR_STATE_FILE),
+                layout_filepath=getattr(self, "layout_filepath", None),
+            )
 
     def _clear_canvas_interaction_state(self):
         """Resets all transient canvas drag/selection/pan state so modal open/close never moves elements."""
@@ -4622,8 +5706,10 @@ class ApexBOSCreatorApp:
         self.dirty = False
         self.crank_engine()
         self.center_view_on_layout()
+        self._record_last_edited_layout(local_filepath)
         self.status_toast = f"Loaded Banc layout '{layout_name}' as local file '{local_filepath}'."
         self.banc_coverage_modal = None
+        self._check_and_offer_layout_discovery(local_filepath)
 
     def upload_current_to_banc(self, layout_name: Optional[str] = None):
         if not getattr(self, "banc_client", None):
@@ -4678,7 +5764,7 @@ class ApexBOSCreatorApp:
                 "date_time": PTCDateTime, "datetime": PTCDateTime,
                 "station": DisplayElement, "label": DisplayElement, "bridge": DisplayElement,
                 "diamond": DisplayElement, "packet_scroller": DisplayElement,
-                "address_table": DisplayElement, "train_scroller": DisplayElement, "chat": DisplayElement,
+                "address_table": DisplayElement, "train_scroller": DisplayElement, "chat": DisplayElement, "emp_panel": DisplayElement,
             }
 
             new_ids = []
@@ -4743,6 +5829,7 @@ class ApexBOSCreatorApp:
         self.dragging_selection = False
         self.inplace_editor = None
         self.last_saved_frag_name = None
+        self._reset_last_added_defaults()
         self._monotonic_counters = {etype: 1 for etype in ELEMENT_TYPES}
         self.cam_x = self.width / 2.0
         self.cam_y = self.height / 2.0
@@ -4808,9 +5895,351 @@ class ApexBOSCreatorApp:
             self.dirty = False
             self.crank_engine()
             self.center_view_on_layout()
+            self._record_last_edited_layout(target_path)
             self.status_toast = f"Loaded layout '{target_path}'."
+            self._check_and_offer_layout_discovery(target_path)
         else:
             self.status_toast = f"[ERROR] File '{target_path}' does not exist."
+
+    def find_discovery_file_for_layout(self, layout_filepath: Optional[str]) -> Optional[str]:
+        """
+        Locates a layout-tied `<layout_stem>_wiu_discovery.json` file for `layout_filepath`
+        (checking the layout's folder, layouts/, config/, and CWD), or a legacy `wiu_discovery.json`
+        in the layout's folder only when its `layout_filename` matches this layout.
+        """
+        if not layout_filepath:
+            return None
+        layout_abs = os.path.abspath(layout_filepath)
+        layout_dir = os.path.dirname(layout_abs)
+        layout_base = os.path.basename(layout_abs)
+        disc_fname = get_layout_discovery_filename(layout_base)
+
+        candidates: List[str] = []
+        if disc_fname != "wiu_discovery.json":
+            for d in (
+                layout_dir,
+                os.path.join(os.getcwd(), "layouts"),
+                os.path.join(os.getcwd(), "config"),
+                os.getcwd(),
+            ):
+                if d:
+                    p = os.path.join(d, disc_fname)
+                    if p not in candidates:
+                        candidates.append(p)
+        for cand in candidates:
+            if os.path.isfile(cand):
+                return cand
+
+        # Legacy fallback: generic wiu_discovery.json in the layout's folder ONLY if layout_filename matches
+        legacy = os.path.join(layout_dir, "wiu_discovery.json") if layout_dir else ""
+        if legacy and os.path.isfile(legacy):
+            try:
+                with open(legacy, "r", encoding="utf-8") as f:
+                    d = json.load(f)
+                if isinstance(d, dict) and str(d.get("layout_filename") or "").strip().lower() == layout_base.lower():
+                    return legacy
+            except Exception:
+                pass
+        return None
+
+    def plan_discovery_incorporation(self, discovery_data: dict) -> List[dict]:
+        """
+        Inspects `discovery_data` (exported by Engine/Viewer) against the currently loaded
+        layout elements and builds a non-destructive list of proposed updates (filling empty
+        WIU IDs, bit offsets, CTC IDs, and inferred Railroads/Subdivisions).
+        """
+        if not isinstance(discovery_data, dict):
+            return []
+        wius_map = discovery_data.get("wius") if isinstance(discovery_data.get("wius"), dict) else {}
+        elements = self.engine.elements or {}
+        proposed: Dict[Tuple[str, str], dict] = {}  # (elem_id, field) -> change dict
+        planned_wiu_by_elem: Dict[str, int] = {}
+        locked_gt_keys: set = set()
+
+        def _propose(el: BaseElement, field: str, new_val: Any, reason: str, force_ground_truth: bool = False):
+            key = (el.id, field)
+            if key in proposed or not hasattr(el, field):
+                return
+            if not force_ground_truth and key in locked_gt_keys:
+                return
+            cur_val = getattr(el, field, None)
+            if force_ground_truth:
+                if field in ("wiu_id", "sig_bit_offset", "occ_bit_offset", "cmd_bit_offset"):
+                    if new_val is None or cur_val == new_val:
+                        return
+                elif field in ("ctc_id", "ctc_rules", "railroads", "subdivisions"):
+                    if not str(new_val or "").strip() or str(cur_val or "").strip() == str(new_val).strip():
+                        return
+            else:
+                if field in ("wiu_id", "sig_bit_offset", "occ_bit_offset", "cmd_bit_offset"):
+                    if cur_val is not None:
+                        return
+                elif field in ("ctc_id", "railroads", "subdivisions"):
+                    if str(cur_val or "").strip():
+                        return
+            proposed[key] = {
+                "elem_id": el.id,
+                "elem_type": el.elem_type,
+                "field": field,
+                "old_val": cur_val,
+                "new_val": new_val,
+                "reason": reason,
+                "ground_truth": bool(force_ground_truth),
+            }
+            if field == "wiu_id" and new_val is not None:
+                planned_wiu_by_elem[el.id] = int(new_val)
+
+        def _best_offset(wiu_entry: dict, list_key: str) -> Optional[int]:
+            sugs = wiu_entry.get(list_key)
+            if not isinstance(sugs, list) or not sugs:
+                return None
+            conf_rank = {"high": 0, "med": 1, "low": 2}
+            valid = [s for s in sugs if isinstance(s, dict) and s.get("offset") is not None and str(s.get("confidence", "low")) in ("high", "med")]
+            if not valid:
+                return None
+            valid.sort(key=lambda s: (conf_rank.get(str(s.get("confidence", "low")), 3), int(s["offset"])))
+            return int(valid[0]["offset"])
+
+        def _best_ctc(wiu_entry: dict) -> str:
+            corrs = wiu_entry.get("ctc_correlations")
+            if isinstance(corrs, list) and corrs:
+                top = corrs[0]
+                if isinstance(top, dict) and top.get("ctc_id") and str(top.get("confidence", "low")) in ("high", "med"):
+                    return str(top["ctc_id"]).strip()
+            return ""
+
+        # 0. Confirmed Ground Truth (user-applied bindings in Viewer — highest priority, survives signal deletion!)
+        for ce in (discovery_data.get("confirmed_elements") or ()):
+            if not isinstance(ce, dict):
+                continue
+            ceid = str(ce.get("elem_id") or "").strip()
+            el = elements.get(ceid)
+            if el is None:
+                continue
+            applied_flds = ce.get("applied_fields")
+            if isinstance(applied_flds, list) and applied_flds:
+                flds_to_check = [str(f) for f in applied_flds]
+            else:
+                flds_to_check = ["wiu_id", "sig_bit_offset", "occ_bit_offset", "cmd_bit_offset", "ctc_id", "ctc_rules", "railroads", "subdivisions"]
+            for fld in flds_to_check:
+                if fld not in ("wiu_id", "sig_bit_offset", "occ_bit_offset", "cmd_bit_offset", "ctc_id", "ctc_rules", "railroads", "subdivisions"):
+                    continue
+                if not hasattr(el, fld):
+                    continue
+                val = ce.get(fld)
+                if fld in ("wiu_id", "sig_bit_offset", "occ_bit_offset", "cmd_bit_offset"):
+                    if val is None or val == "":
+                        continue
+                    try:
+                        val = int(val)
+                    except (ValueError, TypeError):
+                        continue
+                else:
+                    val = str(val or "").strip()
+                    if not val:
+                        continue
+                locked_gt_keys.add((el.id, fld))
+                if fld == "wiu_id":
+                    planned_wiu_by_elem[el.id] = int(val)
+                _propose(el, fld, val, "confirmed ground truth", force_ground_truth=True)
+
+        # 1. Observed signals (standalone + train-attached) -> Signal wiu_id + sig_bit_offset
+        all_obs_sigs: List[dict] = []
+        for srec in (discovery_data.get("observed_signals") or ()):
+            if isinstance(srec, dict):
+                all_obs_sigs.append(srec)
+        for ot in (discovery_data.get("observed_trains") or ()):
+            if isinstance(ot, dict):
+                for srec in (ot.get("observed_signals") or ()):
+                    if isinstance(srec, dict):
+                        all_obs_sigs.append(srec)
+        for srec in all_obs_sigs:
+            sid = str(srec.get("signal_id") or "").strip()
+            el = elements.get(sid)
+            if not isinstance(el, Signal):
+                continue
+            cands = srec.get("wiu_candidates") or []
+            if not cands or not isinstance(cands[0], dict):
+                continue
+            top_c = cands[0]
+            conf = str(top_c.get("confidence") or "low")
+            if conf not in ("high", "med") and not (int(top_c.get("matched") or 0) == int(top_c.get("total") or -1) and float(top_c.get("score") or 0.0) >= 75.0):
+                continue
+            if top_c.get("wiu_id") is not None:
+                wid_i = int(top_c["wiu_id"])
+                _propose(el, "wiu_id", wid_i, f"observed signal ({conf})")
+                if top_c.get("sig_bit_offset") is not None:
+                    _propose(el, "sig_bit_offset", int(top_c["sig_bit_offset"]), f"observed signal ({conf})")
+                w_ent = wius_map.get(str(wid_i))
+                if isinstance(w_ent, dict):
+                    ctc_top = _best_ctc(w_ent)
+                    if ctc_top:
+                        _propose(el, "ctc_id", ctc_top, "WIU-CTC correlation")
+
+        # 2. Observed train discovered WIUs, CTCs, and inferred Railroads/Subdivisions
+        for ot in (discovery_data.get("observed_trains") or ()):
+            if not isinstance(ot, dict):
+                continue
+            for dw in (ot.get("discovered_wius") or ()):
+                if not isinstance(dw, dict):
+                    continue
+                if dw.get("line_likelihood") == "background" or dw.get("attribution") == "ambiguous":
+                    continue
+                ceid = str(dw.get("candidate_elem") or dw.get("mapped_elem") or "").strip()
+                el = elements.get(ceid)
+                if not isinstance(el, (TrackSegment, Turnout)) or dw.get("wiu_id") is None:
+                    continue
+                wid_i = int(dw["wiu_id"])
+                _propose(el, "wiu_id", wid_i, f"observed train {ot.get('name', '')}".strip())
+                w_ent = wius_map.get(str(wid_i))
+                if isinstance(w_ent, dict):
+                    if isinstance(el, TrackSegment):
+                        occ_o = _best_offset(w_ent, "suggested_occs")
+                        if occ_o is not None:
+                            _propose(el, "occ_bit_offset", occ_o, "auto 1b occupancy")
+                    elif isinstance(el, Turnout):
+                        sw_o = _best_offset(w_ent, "suggested_switches")
+                        if sw_o is not None:
+                            _propose(el, "cmd_bit_offset", sw_o, "auto 2b switch")
+                    ctc_top = _best_ctc(w_ent)
+                    if ctc_top:
+                        _propose(el, "ctc_id", ctc_top, "WIU-CTC correlation")
+
+            for dc in (ot.get("discovered_ctcs") or ()):
+                if not isinstance(dc, dict):
+                    continue
+                if dc.get("line_likelihood") == "background" or dc.get("attribution") == "ambiguous":
+                    continue
+                ceid = str(dc.get("candidate_elem") or dc.get("mapped_elem") or "").strip()
+                el = elements.get(ceid)
+                cid_s = str(dc.get("ctc_id") or "").strip()
+                if isinstance(el, (TrackSegment, Turnout, Signal)) and cid_s:
+                    _propose(el, "ctc_id", cid_s, f"observed train {ot.get('name', '')}".strip())
+
+            inf_rr = str(ot.get("inferred_railroads") or "").strip()
+            inf_sub = str(ot.get("inferred_subdivisions") or "").strip()
+            if inf_rr or inf_sub:
+                for ceid in (ot.get("corridor_elements") or ()):
+                    el = elements.get(str(ceid))
+                    if isinstance(el, (TrackSegment, Turnout)):
+                        if inf_rr:
+                            _propose(el, "railroads", inf_rr, "inferred railroad")
+                        if inf_sub:
+                            _propose(el, "subdivisions", inf_sub, "inferred subdivision")
+
+        # 3. Elements already mapped to a WIU (or newly proposed above) missing bit offsets or CTC ID
+        for eid, el in elements.items():
+            eff_wid = el.wiu_id if getattr(el, "wiu_id", None) is not None else planned_wiu_by_elem.get(eid)
+            if eff_wid is None:
+                continue
+            w_ent = wius_map.get(str(int(eff_wid)))
+            if not isinstance(w_ent, dict):
+                continue
+            if isinstance(el, Signal) and el.sig_bit_offset is None:
+                sig_o = _best_offset(w_ent, "suggested_signals")
+                if sig_o is not None:
+                    _propose(el, "sig_bit_offset", sig_o, "auto 5b signal")
+            elif isinstance(el, Turnout) and el.cmd_bit_offset is None:
+                sw_o = _best_offset(w_ent, "suggested_switches")
+                if sw_o is not None:
+                    _propose(el, "cmd_bit_offset", sw_o, "auto 2b switch")
+            elif isinstance(el, TrackSegment) and el.occ_bit_offset is None:
+                occ_o = _best_offset(w_ent, "suggested_occs")
+                if occ_o is not None:
+                    _propose(el, "occ_bit_offset", occ_o, "auto 1b occupancy")
+            if isinstance(el, (TrackSegment, Turnout, Signal)) and not str(getattr(el, "ctc_id", "") or "").strip():
+                ctc_top = _best_ctc(w_ent)
+                if ctc_top:
+                    _propose(el, "ctc_id", ctc_top, "WIU-CTC correlation")
+
+        return list(proposed.values())
+
+    def _check_and_offer_layout_discovery(self, layout_filepath: Optional[str]) -> bool:
+        """
+        Checks for a layout-tied WIU discovery JSON when a layout is opened and prompts the user
+        to confirm incorporating discovered WIUs, bit offsets, and CTC IDs into the layout.
+        """
+        disc_path = self.find_discovery_file_for_layout(layout_filepath)
+        if not disc_path:
+            return False
+        try:
+            with open(disc_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except Exception:
+            return False
+        if not isinstance(data, dict):
+            return False
+
+        changes = self.plan_discovery_incorporation(data)
+        wiu_cnt = len(data.get("wius") or {}) if isinstance(data.get("wius"), dict) else 0
+        ctc_cnt = len(data.get("ctc_stations") or {}) if isinstance(data.get("ctc_stations"), dict) else 0
+        conf_cnt = len(data.get("confirmed_elements") or ()) if isinstance(data.get("confirmed_elements"), list) else 0
+        if not changes and wiu_cnt == 0 and ctc_cnt == 0 and conf_cnt == 0:
+            return False
+
+        self.pending_discovery_offer = {
+            "filepath": disc_path,
+            "filename": os.path.basename(disc_path),
+            "exported_at": str(data.get("exported_at") or ""),
+            "wiu_count": wiu_cnt,
+            "ctc_count": ctc_cnt,
+            "confirmed_count": conf_cnt,
+            "changes": changes,
+        }
+        self.confirm_discovery_modal = True
+        return True
+
+    def confirm_incorporate_discovery(self) -> int:
+        """Incorporates the pending layout discovery file into the current layout & WIU cache (undoable via Ctrl+Z)."""
+        offer = getattr(self, "pending_discovery_offer", None)
+        self.confirm_discovery_modal = False
+        self.pending_discovery_offer = None
+        if not isinstance(offer, dict):
+            return 0
+
+        disc_path = offer.get("filepath") or ""
+        changes = list(offer.get("changes") or [])
+        applied_cnt = 0
+        if changes:
+            self.push_undo_state(f"Incorporate discovery ({os.path.basename(disc_path)})")
+            for ch in changes:
+                el = self.engine.elements.get(ch["elem_id"])
+                if el is None:
+                    continue
+                fld = ch["field"]
+                val = ch["new_val"]
+                if hasattr(el, fld):
+                    setattr(el, fld, val)
+                    if fld == "occ_bit_offset" and hasattr(el, "has_occ_bit"):
+                        el.has_occ_bit = (val is not None)
+                    applied_cnt += 1
+            if applied_cnt > 0:
+                self.dirty = True
+                self.crank_engine()
+
+        loaded_wius = 0
+        if disc_path and os.path.isfile(disc_path) and hasattr(self, "wiu_cache"):
+            try:
+                loaded_wius = self.wiu_cache.load_from_discovery_json(disc_path)
+            except Exception:
+                pass
+
+        fname = offer.get("filename") or os.path.basename(disc_path)
+        if applied_cnt > 0:
+            self.status_toast = (
+                f"Incorporated {applied_cnt} layout update(s) & {loaded_wius} WIU(s) from '{fname}' (Ctrl+Z to undo)."
+            )
+        else:
+            self.status_toast = f"Merged {loaded_wius} discovered WIU(s) from '{fname}' into suggestion cache."
+        return applied_cnt
+
+    def dismiss_discovery_offer(self):
+        """Declines incorporating the discovered layout file without modifying the layout."""
+        offer = getattr(self, "pending_discovery_offer", None)
+        self.confirm_discovery_modal = False
+        self.pending_discovery_offer = None
+        if isinstance(offer, dict):
+            self.status_toast = f"Skipped incorporating '{offer.get('filename', 'wiu_discovery.json')}'."
 
     def _handle_save_and_load(self):
         """Save pending changes and then proceed with loading layout."""
@@ -4965,6 +6394,14 @@ class ApexBOSCreatorApp:
         except Exception as exc:
             self.status_toast = f"[ERROR] Failed to import ATCS '{filepath}': {exc}"
 
+    def _record_last_edited_layout(self, filepath: Optional[str] = None):
+        path = filepath if filepath is not None else getattr(self, "layout_filepath", "")
+        if path:
+            save_creator_last_layout(
+                path,
+                state_filepath=getattr(self, "creator_state_filepath", CREATOR_STATE_FILE),
+            )
+
     def save_current_layout(self, filepath: Optional[str] = None):
         target = filepath or self.layout_filepath
         if not target:
@@ -4974,6 +6411,7 @@ class ApexBOSCreatorApp:
         self.layout_filepath = target
         self.engine.save_layout(target)
         self.dirty = False
+        self._record_last_edited_layout(target)
         self.status_toast = f"Saved layout to '{target}'."
 
     def toggle_physical_state_on_element(self, el: BaseElement):
@@ -5061,22 +6499,24 @@ class ApexBOSCreatorApp:
 
     def _dispatch_broadcast(self, state: dict):
         """Asynchronously dispatches state broadcast to prevent freezing the Pygame GUI event loop."""
+        if not hasattr(self, "_broadcast_queue"):
+            self._broadcast_queue = queue.Queue(maxsize=2)
         if not getattr(self, "_broadcast_worker_started", False):
             self._broadcast_worker_started = True
             def _worker():
                 while True:
+                    got = False
                     try:
                         st = self._broadcast_queue.get()
+                        got = True
                         self.engine.broadcast_state(st)
                     except Exception:
                         pass
                     finally:
-                        self._broadcast_queue.task_done()
+                        if got:
+                            self._broadcast_queue.task_done()
             t = threading.Thread(target=_worker, daemon=True, name="CreatorBroadcastWorker")
             t.start()
-
-        if not hasattr(self, "_broadcast_queue"):
-            self._broadcast_queue = queue.Queue(maxsize=2)
 
         try:
             self._broadcast_queue.put_nowait(state)
@@ -5279,8 +6719,9 @@ class ApexBOSCreatorApp:
             et = el.elem_type
             if et in SYSTEM_LIST_TYPES:
                 px, py = self.logical_to_screen(el.x, el.y)
-                pw = getattr(el, "width", 0) or (580 if et == "packet_scroller" else (450 if et == "address_table" else (460 if et == "chat" else 430)))
-                ph = getattr(el, "height", 0) or (195 if et == "packet_scroller" else (220 if et == "chat" else 150))
+                dw, dh = SYSTEM_LIST_DEFAULT_SIZE.get(et, (430, 150))
+                pw = getattr(el, "width", 0) or dw
+                ph = getattr(el, "height", 0) or dh
                 rect = pygame.Rect(px, py, int(pw * self.zoom), int(ph * self.zoom))
                 if rect.collidepoint(sx, sy): return eid
                 continue
@@ -5489,8 +6930,16 @@ class ApexBOSCreatorApp:
 
     def _close_gps_modal(self):
         if self.gps_picker_modal:
-            self.last_map_picked_gps = (self.gps_picker_modal.picked_lat, self.gps_picker_modal.picked_lon)
-            self.last_map_zoom = self.gps_picker_modal.zoom
+            gm = self.gps_picker_modal
+            self.last_map_zoom = max(3, min(19, int(gm.zoom)))
+            if getattr(self, "last_map_picked_gps", None) is None:
+                self.last_map_picked_gps = (gm.picked_lat, gm.picked_lon)
+            save_creator_last_gps_view(
+                gps=self.last_map_picked_gps,
+                zoom=self.last_map_zoom,
+                state_filepath=getattr(self, "creator_state_filepath", CREATOR_STATE_FILE),
+                layout_filepath=getattr(self, "layout_filepath", None),
+            )
             self.gps_picker_modal = None
 
     def open_big_map(self):
@@ -5524,14 +6973,8 @@ class ApexBOSCreatorApp:
 
     def _create_element_from_big_map(self, elem_type: str, lat: float, lon: float):
         """Creates a new layout element from Big Map coordinates, estimates its grid position, and opens its editor with GPS filled."""
-        if self.gps_picker_modal:
-            self.last_map_zoom = self.gps_picker_modal.zoom
-        self.last_map_picked_gps = (lat, lon)
-        self.last_selected_gps = (lat, lon)
-        parsed_g = _parse_wiu_gps((lat, lon))
-        if parsed_g is not None:
-            self.specified_gps = parsed_g
-            self.gps_specified = True
+        picked_zoom = self.gps_picker_modal.zoom if self.gps_picker_modal else None
+        self._record_last_gps_pick(lat, lon, zoom=picked_zoom)
         self.gps_picker_modal = None
         est_lx, est_ly, (sx, sy) = self.estimate_position_from_gps(lat, lon)
         is_beyond = getattr(self, "last_estimate_beyond_zoom", False)
@@ -5556,7 +6999,11 @@ class ApexBOSCreatorApp:
     def _open_gps_picker_for_editor(self):
         if not self.inplace_editor:
             return
-        lat, lon = self.inplace_editor.get_initial_gps()
+        if getattr(self, "last_map_picked_gps", None) is not None:
+            lat, lon = self.last_map_picked_gps
+        else:
+            lat, lon = self.inplace_editor.get_initial_gps()
+        start_zoom = max(3, min(19, int(getattr(self, "last_map_zoom", 15) or 15)))
         self.gps_picker_modal = InteractiveGPSMapModal(
             tile_mgr=self.tile_map_mgr,
             start_lat=lat,
@@ -5564,7 +7011,7 @@ class ApexBOSCreatorApp:
             all_elements=self.engine.elements,
             on_pick_cb=self.inplace_editor.apply_picked_gps,
             mode="pick",
-            zoom=13,
+            zoom=start_zoom,
         )
 
     def handle_events(self) -> bool:
@@ -5578,7 +7025,7 @@ class ApexBOSCreatorApp:
                 self.screen = pygame.display.set_mode((self.width, self.height), pygame.RESIZABLE)
             elif event.type == pygame.MOUSEWHEEL:
                 mx, my = pygame.mouse.get_pos()
-                if self.confirm_exit_modal or self.confirm_new_modal or self.confirm_load_modal: continue
+                if self.confirm_exit_modal or self.confirm_new_modal or self.confirm_load_modal or getattr(self, "confirm_discovery_modal", False): continue
                 if self.banc_coverage_modal:
                     if hasattr(self.banc_coverage_modal, "handle_scroll"):
                         self.banc_coverage_modal.handle_scroll(event.y, mx, my)
@@ -5637,6 +7084,11 @@ class ApexBOSCreatorApp:
                     elif event.key in (pygame.K_ESCAPE, pygame.K_n):
                         self.confirm_load_modal = False
                         self.pending_load_target = None
+                elif getattr(self, "confirm_discovery_modal", False):
+                    if event.key in (pygame.K_y, pygame.K_RETURN, pygame.K_KP_ENTER):
+                        self.confirm_incorporate_discovery()
+                    elif event.key in (pygame.K_ESCAPE, pygame.K_n):
+                        self.dismiss_discovery_offer()
                 elif self.banc_coverage_modal:
                     self.banc_coverage_modal.handle_key_down(event)
                 elif self.frag_picker_modal:
@@ -5654,8 +7106,10 @@ class ApexBOSCreatorApp:
                             if not self.gps_picker_modal.show_element_selector:
                                 self.gps_picker_modal.show_element_selector = True
                         else:
-                            if self.gps_picker_modal.on_pick_cb:
-                                self.gps_picker_modal.on_pick_cb(self.gps_picker_modal.picked_lat, self.gps_picker_modal.picked_lon)
+                            gm = self.gps_picker_modal
+                            self._record_last_gps_pick(gm.picked_lat, gm.picked_lon, zoom=gm.zoom)
+                            if gm.on_pick_cb:
+                                gm.on_pick_cb(gm.picked_lat, gm.picked_lon)
                             self.gps_picker_modal = None
                     elif not self.gps_picker_modal.show_element_selector:
                         if event.key in (pygame.K_MINUS, pygame.K_KP_MINUS, pygame.K_LEFTBRACKET):
@@ -5733,6 +7187,15 @@ class ApexBOSCreatorApp:
                                 self.confirm_load_modal = False
                                 self.pending_load_target = None
                     continue
+                if getattr(self, "confirm_discovery_modal", False) and event.button == 1:
+                    mx, my = event.pos
+                    for bkey, r in getattr(self, "discovery_modal_buttons", {}).items():
+                        if r.collidepoint(mx, my):
+                            if bkey == "incorporate":
+                                self.confirm_incorporate_discovery()
+                            elif bkey == "skip":
+                                self.dismiss_discovery_offer()
+                    continue
                 self._handle_mouse_down(event)
             elif event.type == pygame.KEYUP:
                 if event.key in (pygame.K_LEFT, pygame.K_RIGHT, pygame.K_UP, pygame.K_DOWN, pygame.K_LSHIFT, pygame.K_RSHIFT):
@@ -5751,6 +7214,7 @@ class ApexBOSCreatorApp:
 
         if (not self.inplace_editor and not self.file_prompt_mode and not self.confirm_exit_modal
                 and not self.confirm_new_modal and not self.confirm_load_modal
+                and not getattr(self, "confirm_discovery_modal", False)
                 and not self.frag_picker_modal and not self.banc_coverage_modal
                 and not self.gps_picker_modal and not self.train_assign_active):
             keys = pygame.key.get_pressed()
@@ -5776,6 +7240,8 @@ class ApexBOSCreatorApp:
         self.file_prompt_mode = mode
         self.file_prompt_buffer = default_buffer
         self.file_prompt_selected_idx = -1
+        self._file_prompt_last_click_cand = None
+        self._file_prompt_last_click_ts = 0.0
         self._update_file_prompt_suggestions()
 
     def _update_file_prompt_suggestions(self):
@@ -5986,15 +7452,80 @@ class ApexBOSCreatorApp:
         if self.file_prompt_selected_idx >= len(self.file_prompt_suggestions):
             self.file_prompt_selected_idx = -1
 
+    def _submit_file_prompt(self):
+        """Executes the active file prompt action for the current buffer."""
+        target_path = self.file_prompt_buffer.strip()
+        if target_path and (target_path.endswith("/") or target_path.endswith("\\")):
+            self.file_prompt_selected_idx = -1
+            self._update_file_prompt_suggestions()
+            return
+        mode = self.file_prompt_mode
+        if mode == "save_as" and not target_path:
+            # Force the user to specify a filename rather than silently dismissing or saving empty
+            self.status_toast = "Please enter a filename to save (Esc to cancel)."
+            return
+        self.file_prompt_mode = None
+        self.file_prompt_suggestions = []
+        self.file_prompt_selected_idx = -1
+        self._file_prompt_last_click_cand = None
+        self._file_prompt_last_click_ts = 0.0
+        if target_path:
+            if mode == "save_as":
+                self.save_current_layout(target_path)
+                post_act = getattr(self, "pending_post_save_action", None)
+                if post_act == "new_layout":
+                    self.pending_post_save_action = None
+                    self.new_layout(force=True)
+                elif isinstance(post_act, tuple) and post_act[0] == "load":
+                    self.pending_post_save_action = None
+                    self._proceed_with_load_layout(post_act[1])
+            elif mode == "save_frag":
+                self.save_fragment(target_path)
+            elif mode == "load":
+                self.request_load_layout(target_path)
+            elif mode == "import_itcvl":
+                self.import_itcvl_layout(target_path)
+            elif mode == "import_atcs":
+                self.import_atcs_layout(target_path)
+            elif mode == "merge":
+                self.merge_layout_from_file(target_path)
+            elif mode == "load_log":
+                self.load_raw_packet_log(target_path)
+            elif mode == "set_map_radius":
+                try:
+                    val = float(target_path)
+                    if val > 0:
+                        self.set_map_view_radius(val)
+                    else:
+                        self.status_toast = "[ERROR] Map radius must be positive."
+                except ValueError:
+                    self.status_toast = f"[ERROR] Invalid number for map radius: '{target_path}'"
+
     def _handle_file_prompt_mouse_down(self, pos: Tuple[int, int]) -> bool:
-        """Handles mouse clicks on the file prompt suggested completion list."""
+        """Handles mouse clicks (and double-click immediate apply on files) on the file prompt suggestions."""
         mx, my = pos
         for r, cand in getattr(self, "file_prompt_suggestion_rects", []):
             if r.collidepoint(mx, my):
+                now = time.time()
+                is_dir = cand.endswith("/") or cand.endswith("\\")
+                is_dbl = (
+                    not is_dir
+                    and cand == getattr(self, "_file_prompt_last_click_cand", None)
+                    and (now - float(getattr(self, "_file_prompt_last_click_ts", 0.0))) <= 0.4
+                )
                 self.file_prompt_buffer = cand
-                if cand.endswith("/") or cand.endswith("\\"):
+                if is_dbl:
+                    self._file_prompt_last_click_cand = None
+                    self._file_prompt_last_click_ts = 0.0
+                    self._submit_file_prompt()
+                    return True
+                if is_dir:
+                    self._file_prompt_last_click_cand = None
+                    self._file_prompt_last_click_ts = 0.0
                     self.file_prompt_selected_idx = -1
                 else:
+                    self._file_prompt_last_click_cand = cand
+                    self._file_prompt_last_click_ts = now
                     try:
                         self.file_prompt_selected_idx = self.file_prompt_suggestions.index(cand)
                     except ValueError:
@@ -6029,51 +7560,13 @@ class ApexBOSCreatorApp:
                 self.file_prompt_buffer = self.file_prompt_suggestions[self.file_prompt_selected_idx]
             return
         elif event.key in (pygame.K_RETURN, pygame.K_KP_ENTER):
-            target_path = self.file_prompt_buffer.strip()
-            if target_path and (target_path.endswith("/") or target_path.endswith("\\")):
-                self.file_prompt_selected_idx = -1
-                self._update_file_prompt_suggestions()
-                return
-            mode = self.file_prompt_mode
-            if mode == "save_as" and not target_path:
-                # Force the user to specify a filename rather than silently dismissing or saving empty
-                self.status_toast = "Please enter a filename to save (Esc to cancel)."
-                return
-            self.file_prompt_mode = None
-            self.file_prompt_suggestions = []
-            self.file_prompt_selected_idx = -1
-            if target_path:
-                if mode == "save_as":
-                    self.save_current_layout(target_path)
-                    post_act = getattr(self, "pending_post_save_action", None)
-                    if post_act == "new_layout":
-                        self.pending_post_save_action = None
-                        self.new_layout(force=True)
-                    elif isinstance(post_act, tuple) and post_act[0] == "load":
-                        self.pending_post_save_action = None
-                        self._proceed_with_load_layout(post_act[1])
-                elif mode == "save_frag": self.save_fragment(target_path)
-                elif mode == "load":
-                    self.request_load_layout(target_path)
-                elif mode == "import_itcvl":
-                    self.import_itcvl_layout(target_path)
-                elif mode == "import_atcs":
-                    self.import_atcs_layout(target_path)
-                elif mode == "merge": self.merge_layout_from_file(target_path)
-                elif mode == "load_log": self.load_raw_packet_log(target_path)
-                elif mode == "set_map_radius":
-                    try:
-                        val = float(target_path)
-                        if val > 0:
-                            self.set_map_view_radius(val)
-                        else:
-                            self.status_toast = "[ERROR] Map radius must be positive."
-                    except ValueError:
-                        self.status_toast = f"[ERROR] Invalid number for map radius: '{target_path}'"
+            self._submit_file_prompt()
         elif event.key == pygame.K_ESCAPE:
             self.file_prompt_mode = None
             self.file_prompt_suggestions = []
             self.file_prompt_selected_idx = -1
+            self._file_prompt_last_click_cand = None
+            self._file_prompt_last_click_ts = 0.0
             self.pending_post_save_action = None
             self.status_toast = "File operation cancelled."
         elif event.key == pygame.K_BACKSPACE:
@@ -6563,7 +8056,87 @@ class ApexBOSCreatorApp:
         self.status_toast = f"Rotated track '{names}' to {last_orient} (45° increment)."
         return True
 
-    def _handle_element_picked_for_editor(self, hit_id: str):
+    @staticmethod
+    def _get_current_pick_modifiers(
+        ctrl: Optional[bool] = None,
+        shift: Optional[bool] = None,
+    ) -> Tuple[bool, bool]:
+        """Returns (ctrl_held, shift_held) from explicit overrides or live pygame modifier state."""
+        if ctrl is not None and shift is not None:
+            return (bool(ctrl), bool(shift))
+        live_ctrl = False
+        live_shift = False
+        try:
+            mods = pygame.key.get_mods()
+            live_ctrl = bool(mods & pygame.KMOD_CTRL)
+            live_shift = bool(mods & pygame.KMOD_SHIFT)
+        except Exception:
+            pass
+        if not live_ctrl or not live_shift:
+            try:
+                pressed = pygame.key.get_pressed()
+                live_ctrl = live_ctrl or bool(pressed[pygame.K_LCTRL] or pressed[pygame.K_RCTRL])
+                live_shift = live_shift or bool(pressed[pygame.K_LSHIFT] or pressed[pygame.K_RSHIFT])
+            except Exception:
+                pass
+        return (
+            bool(ctrl) if ctrl is not None else live_ctrl,
+            bool(shift) if shift is not None else live_shift,
+        )
+
+    def _get_held_pick_field(
+        self,
+        ed: InPlaceElementEditor,
+        ctrl: Optional[bool] = None,
+        shift: Optional[bool] = None,
+    ) -> Optional[Tuple[int, Dict[str, Any]]]:
+        """Returns (field_idx, field_dict) when Ctrl and/or Shift modifier is held for a pickable field."""
+        if not ed:
+            return None
+        c_held, s_held = self._get_current_pick_modifiers(ctrl=ctrl, shift=shift)
+        if not c_held and not s_held:
+            return None
+        return ed.find_field_by_pick_mod(c_held, s_held)
+
+    def _resolve_editor_pick_target_field(
+        self,
+        ed: InPlaceElementEditor,
+        ctrl: Optional[bool] = None,
+        shift: Optional[bool] = None,
+    ) -> Optional[Tuple[int, Dict[str, Any]]]:
+        """
+        Determines which field receives a left-clicked layout element:
+          1. If Ctrl and/or Shift is held, use the field mapped to (ctrl, shift).
+          2. If no modifier is held and the user explicitly selected a pickable field in the panel, use it.
+          3. Otherwise use the plain Left-Click field (ctrl=False, shift=False) / first pickable field.
+        """
+        if not ed:
+            return None
+        c_held, s_held = self._get_current_pick_modifiers(ctrl=ctrl, shift=shift)
+        if c_held or s_held:
+            mod_hit = ed.find_field_by_pick_mod(c_held, s_held)
+            if mod_hit is not None:
+                return mod_hit
+        else:
+            exp_idx = getattr(ed, "_explicit_pick_field_idx", None)
+            if exp_idx is not None and exp_idx == ed.active_field_idx and 0 <= exp_idx < len(ed.fields):
+                fd = ed.fields[exp_idx]
+                if fd.get("pick_mod") is not None:
+                    return (exp_idx, fd)
+        plain_hit = ed.find_field_by_pick_mod(False, False)
+        if plain_hit is not None:
+            return plain_hit
+        pickables = ed.get_pickable_fields()
+        if pickables:
+            return pickables[0]
+        return None
+
+    def _handle_element_picked_for_editor(
+        self,
+        hit_id: str,
+        ctrl: Optional[bool] = None,
+        shift: Optional[bool] = None,
+    ):
         """Handles selecting a layout element with the mouse while filling out an element form."""
         if not self.inplace_editor:
             return
@@ -6575,17 +8148,28 @@ class ApexBOSCreatorApp:
         if not pointed_el:
             return
 
+        c_held, s_held = self._get_current_pick_modifiers(ctrl=ctrl, shift=shift)
+        if c_held or s_held:
+            # Using a modifier click resets any prior explicit field focus so subsequent plain LClick
+            # returns cleanly to the default LClick field (Neighbors / Protects / Common Leg).
+            ed._explicit_pick_field_idx = None
+
         rel_dir = LayoutTopologyAssistant.determine_relative_direction(edited_el, pointed_el)
-        cur_field = ed.current_field()
+        target = self._resolve_editor_pick_target_field(ed, ctrl=c_held, shift=s_held)
+        if target is None:
+            cur_field = ed.current_field()
+            if hit_id in cur_field.get("choices", []):
+                cur_field["val"] = hit_id
+                ed.select_all_active = False
+                self.status_toast = f"Set {cur_field['label']} = '{hit_id}'."
+            return
+
+        target_idx, cur_field = target
+        ed.active_field_idx = target_idx
         fld_key = cur_field.get("key")
 
-        # 1. TrackSegment: Set neighbors field with DIR:ID parallel to orientation
-        if fld_key == "neighbors" or (isinstance(edited_el, TrackSegment) and fld_key not in ("parallel_track_id",)):
-            nbr_idx = next((i for i, f in enumerate(ed.fields) if f["key"] == "neighbors"), None)
-            if nbr_idx is not None:
-                ed.active_field_idx = nbr_idx
-                cur_field = ed.fields[nbr_idx]
-
+        # 1. TrackSegment neighbors (DIR:ID CSV)
+        if fld_key == "neighbors":
             existing_str = cur_field["val"]
             tokens = [t.strip() for t in existing_str.split(",") if t.strip()]
             new_token = f"{rel_dir}:{hit_id}"
@@ -6607,87 +8191,23 @@ class ApexBOSCreatorApp:
 
             cur_field["val"] = ", ".join(new_tokens)
             ed.select_all_active = False
-            self.status_toast = f"Set neighbor '{new_token}' for '{edited_el.id}'."
+            self.status_toast = f"Set {cur_field['label']} -> '{new_token}' for '{edited_el.id}'."
             return
 
-        # 2. Turnout leg fields
-        if isinstance(edited_el, Turnout):
-            if fld_key in ("common_neighbor", "normal_neighbor", "reverse_neighbor"):
-                cur_field["val"] = hit_id
-                ed.select_all_active = False
-                self.status_toast = f"Set {cur_field['label']} = '{hit_id}'."
-                return
-            elif fld_key == "guarded_by_signals":
-                items = [x.strip() for x in cur_field["val"].split(",") if x.strip()]
-                if hit_id not in items:
-                    items.append(hit_id)
-                cur_field["val"] = ", ".join(items)
-                ed.select_all_active = False
-                self.status_toast = f"Added '{hit_id}' to guarded signals."
-                return
-            else:
-                pt_dir = edited_el.orientation or "E"
-                opp_dir = OPPOSITE_DIR.get(pt_dir, "")
-                if rel_dir == opp_dir:
-                    target_key = "common_neighbor"
-                elif rel_dir == edited_el.normal_dir:
-                    target_key = "normal_neighbor"
-                elif rel_dir == edited_el.reverse_dir:
-                    target_key = "reverse_neighbor"
-                else:
-                    target_key = next((k for k in ("common_neighbor", "normal_neighbor", "reverse_neighbor")
-                                       if not getattr(edited_el, k, "")), "normal_neighbor")
-
-                for i, f in enumerate(ed.fields):
-                    if f["key"] == target_key:
-                        ed.active_field_idx = i
-                        f["val"] = hit_id
-                        ed.select_all_active = False
-                        self.status_toast = f"Set {f['label']} = '{hit_id}' ({rel_dir})."
-                        break
-                return
-
-        # 3. Signal fields
-        if isinstance(edited_el, Signal):
-            if fld_key in ("protects_element", "rear_element"):
-                cur_field["val"] = hit_id
-                ed.select_all_active = False
-                self.status_toast = f"Set {cur_field['label']} = '{hit_id}'."
-                return
-            else:
-                sig_dir = getattr(edited_el, "direction", "E")
-                target_key = "protects_element" if rel_dir == sig_dir else "rear_element"
-                for i, f in enumerate(ed.fields):
-                    if f["key"] == target_key:
-                        ed.active_field_idx = i
-                        f["val"] = hit_id
-                        ed.select_all_active = False
-                        self.status_toast = f"Set {f['label']} = '{hit_id}' ({rel_dir})."
-                        break
-                return
-
-        # 4. Other single element reference fields
-        if fld_key in ("parallel_track_id", "connected_element", "paired_jump_id"):
-            cur_field["val"] = hit_id
-            ed.select_all_active = False
-            self.status_toast = f"Set {cur_field['label']} = '{hit_id}'."
-            return
-
-        # 5. Multi-element list fields (e.g. Crossing monitored_tracks)
-        if fld_key == "monitored_tracks":
+        # 2. Multi-element list fields (guarded_by_signals, monitored_tracks)
+        if fld_key in ("guarded_by_signals", "monitored_tracks"):
             items = [x.strip() for x in cur_field["val"].split(",") if x.strip()]
             if hit_id not in items:
                 items.append(hit_id)
             cur_field["val"] = ", ".join(items)
             ed.select_all_active = False
-            self.status_toast = f"Added '{hit_id}' to monitored tracks."
+            self.status_toast = f"Added '{hit_id}' to {cur_field['label']}."
             return
 
-        # 6. Default fallback for choice fields containing element IDs
-        if hit_id in cur_field.get("choices", []):
-            cur_field["val"] = hit_id
-            ed.select_all_active = False
-            self.status_toast = f"Set {cur_field['label']} = '{hit_id}'."
+        # 3. Single-element reference fields (parallel_track_id, Turnout legs, Signal protects/rear, TrackJump links)
+        cur_field["val"] = hit_id
+        ed.select_all_active = False
+        self.status_toast = f"Set {cur_field['label']} = '{hit_id}'."
     def _clip_set(self, text: str):
         self.wiu_clipboard = text
         try:
@@ -6789,18 +8309,25 @@ class ApexBOSCreatorApp:
                 delta = -1 if (event.mod & pygame.KMOD_SHIFT) else 1
                 ed.active_field_idx = (ed.active_field_idx + delta) % len(ed.fields)
                 ed.select_all_active = True
+                ed._explicit_pick_field_idx = ed.active_field_idx if ed.current_field().get("pick_mod") is not None else None
             return
         if event.key == pygame.K_DOWN:
             ed.active_field_idx = (ed.active_field_idx + 1) % len(ed.fields)
             ed.select_all_active = True
+            ed._explicit_pick_field_idx = ed.active_field_idx if ed.current_field().get("pick_mod") is not None else None
             return
         if event.key == pygame.K_UP:
             ed.active_field_idx = (ed.active_field_idx - 1) % len(ed.fields)
             ed.select_all_active = True
+            ed._explicit_pick_field_idx = ed.active_field_idx if ed.current_field().get("pick_mod") is not None else None
             return
 
         if (event.mod & pygame.KMOD_CTRL) and event.key == pygame.K_g:
             self._open_gps_picker_for_editor()
+            return
+
+        if (event.mod & pygame.KMOD_CTRL) and event.key == pygame.K_l:
+            self._apply_last_gps_to_editor()
             return
 
         if (event.mod & pygame.KMOD_CTRL) and event.key == pygame.K_c:
@@ -6881,16 +8408,10 @@ class ApexBOSCreatorApp:
                 self.push_undo_state()
                 self.selected_ids = {sel_id}
                 sx, sy = self.logical_to_screen(float(el.x), float(el.y))
-                self.inplace_editor = InPlaceElementEditor(
+                self._open_inplace_editor(
                     element=el,
                     screen_pos=(int(sx), int(sy)),
-                    all_elements=self.engine.elements,
-                    wiu_cache=self.wiu_cache,
-                    get_last_gps_cb=lambda: self.last_selected_gps,
-                    set_last_gps_cb=self._update_last_selected_gps,
-                    default_radius=self.default_radius,
                     is_newly_created=False,
-                    get_ref_gps_cb=lambda el_ref=el: self.get_active_ref_gps(el_ref),
                 )
                 self.status_toast = f"Opened editor for '{sel_id}'."
         elif event.key == pygame.K_TAB:
@@ -7014,6 +8535,7 @@ class ApexBOSCreatorApp:
                         elif bkey == "define_element":
                             gm.show_element_selector = True
                         elif bkey == "apply":
+                            self._record_last_gps_pick(gm.picked_lat, gm.picked_lon, zoom=gm.zoom)
                             if gm.on_pick_cb:
                                 gm.on_pick_cb(gm.picked_lat, gm.picked_lon)
                             self.gps_picker_modal = None
@@ -7035,6 +8557,7 @@ class ApexBOSCreatorApp:
             elif event.button == 3 and gm.map_rect.collidepoint(mx, my):
                 lat_v, lon_v = gm.screen_to_latlon(mx, my)
                 gm.picked_lat, gm.picked_lon = lat_v, lon_v
+                self._record_last_gps_pick(lat_v, lon_v, zoom=gm.zoom)
                 if gm.mode == "pick" and gm.on_pick_cb:
                     gm.on_pick_cb(lat_v, lon_v)
                 self.status_toast = f"Picked GPS ({lat_v:.6f}, {lon_v:.6f})."
@@ -7067,6 +8590,13 @@ class ApexBOSCreatorApp:
                         self.inplace_editor._build_fields_from_element()
                     elif bkey == "gps":
                         self._open_gps_picker_for_editor()
+                    elif bkey == "use_last_gps":
+                        self._apply_last_gps_to_editor()
+                    elif bkey == "swap_pr":
+                        swapped = self.inplace_editor.swap_signal_protects_and_rear()
+                        if swapped is not None:
+                            new_p, new_r = swapped
+                            self.status_toast = f"Swapped Signal '{self.inplace_editor.element.id}': Protects='{new_p or '-'}', Rear='{new_r or '-'}'."
                     elif bkey == "cancel":
                         self._cancel_inplace_editor()
                     elif bkey == "split":
@@ -7087,6 +8617,8 @@ class ApexBOSCreatorApp:
             
             if getattr(self.inplace_editor, 'panel_rect', None) and self.inplace_editor.panel_rect.collidepoint(mx, my):
                 self.inplace_editor.is_dragging = True
+                self.inplace_editor.drag_moved = False
+                self.inplace_editor.drag_start_pos = (self.inplace_editor.px, self.inplace_editor.py)
                 self.inplace_editor.drag_offset = (self.inplace_editor.px - mx, self.inplace_editor.py - my)
                 return
 
@@ -7204,16 +8736,10 @@ class ApexBOSCreatorApp:
                     self._editor_open_snapshot = self._capture_snapshot()
                     self.push_undo_state()
                     self.selected_ids = {trk_id}
-                    self.inplace_editor = InPlaceElementEditor(
+                    self._open_inplace_editor(
                         element=el,
                         screen_pos=(mx, my),
-                        all_elements=self.engine.elements,
-                        wiu_cache=self.wiu_cache,
-                        get_last_gps_cb=lambda: self.last_selected_gps,
-                        set_last_gps_cb=self._update_last_selected_gps,
-                        default_radius=self.default_radius,
                         is_newly_created=False,
-                        get_ref_gps_cb=lambda el_ref=el: self.get_active_ref_gps(el_ref),
                     )
                     self.status_toast = f"Opened editor for '{trk_id}'."
                     self.last_click_time = 0.0
@@ -7241,16 +8767,10 @@ class ApexBOSCreatorApp:
                     self._editor_open_snapshot = self._capture_snapshot()
                     self.push_undo_state()
                     self.selected_ids = {hit_id}
-                    self.inplace_editor = InPlaceElementEditor(
+                    self._open_inplace_editor(
                         element=el,
                         screen_pos=(mx, my),
-                        all_elements=self.engine.elements,
-                        wiu_cache=self.wiu_cache,
-                        get_last_gps_cb=lambda: self.last_selected_gps,
-                        set_last_gps_cb=self._update_last_selected_gps,
-                        default_radius=self.default_radius,
                         is_newly_created=False,
-                        get_ref_gps_cb=lambda el_ref=el: self.get_active_ref_gps(el_ref),
                     )
                     self.status_toast = f"Opened editor for '{hit_id}'."
                     self.last_click_time = 0.0
@@ -7295,6 +8815,7 @@ class ApexBOSCreatorApp:
                 if gm.map_rect.collidepoint(event.pos):
                     lat_v, lon_v = gm.screen_to_latlon(event.pos[0], event.pos[1])
                     gm.picked_lat, gm.picked_lon = lat_v, lon_v
+                    self._record_last_gps_pick(lat_v, lon_v, zoom=gm.zoom)
                     if gm.mode == "pick" and gm.on_pick_cb:
                         gm.on_pick_cb(lat_v, lon_v)
                     self.status_toast = f"Picked GPS ({lat_v:.6f}, {lon_v:.6f})."
@@ -7303,6 +8824,9 @@ class ApexBOSCreatorApp:
             if self.inplace_editor:
                 if getattr(self.inplace_editor, 'is_dragging', False):
                     self.inplace_editor.is_dragging = False
+                    if getattr(self.inplace_editor, 'drag_moved', False):
+                        self._record_editor_panel_pos(self.inplace_editor.px, self.inplace_editor.py)
+                        self.inplace_editor.drag_moved = False
                 self._clear_canvas_interaction_state()
                 return
 
@@ -7360,8 +8884,13 @@ class ApexBOSCreatorApp:
         mx, my = event.pos
         if self.inplace_editor:
             if getattr(self.inplace_editor, 'is_dragging', False):
-                self.inplace_editor.px = mx + self.inplace_editor.drag_offset[0]
-                self.inplace_editor.py = my + self.inplace_editor.drag_offset[1]
+                new_px = mx + self.inplace_editor.drag_offset[0]
+                new_py = my + self.inplace_editor.drag_offset[1]
+                self.inplace_editor.px = new_px
+                self.inplace_editor.py = new_py
+                sx0, sy0 = getattr(self.inplace_editor, 'drag_start_pos', (new_px, new_py))
+                if abs(new_px - sx0) > 2 or abs(new_py - sy0) > 2:
+                    self.inplace_editor.drag_moved = True
             return
 
         if self.dragging_track_end:
@@ -8083,8 +9612,8 @@ class ApexBOSCreatorApp:
 
             elif etype == "bridge":
                 w, h = max(18, int(24 * self.zoom)), max(10, int(14 * self.zoom))
-                pygame.draw.line(self.screen, COLOR_LANDMARK, (sx - w // 2, sy - h // 2, (sx + w // 2), sy - h // 2), 2)
-                pygame.draw.line(self.screen, COLOR_LANDMARK, (sx - w // 2, sy + h // 2, (sx + w // 2), sy + h // 2), 2)
+                pygame.draw.line(self.screen, COLOR_LANDMARK, (sx - w // 2, sy - h // 2), (sx + w // 2, sy - h // 2), 2)
+                pygame.draw.line(self.screen, COLOR_LANDMARK, (sx - w // 2, sy + h // 2), (sx + w // 2, sy + h // 2), 2)
 
                 if show_elem_labels or (is_sel and self.show_labels):
                     b_surf = self._render_cached_text(el_font_sm, disp_tag, COLOR_TEXT_DIM)
@@ -8290,6 +9819,8 @@ class ApexBOSCreatorApp:
                                 src_badge, base_src_col, base_col = "HOT/EOT", (255, 105, 180), (255, 195, 225)
                             elif src == "DPU":
                                 src_badge, base_src_col, base_col = "DPU", (255, 165, 65), (255, 215, 155)
+                            elif src == "PTC Loco":
+                                src_badge, base_src_col, base_col = "PTC Loco", (155, 175, 255), (210, 225, 255)
                             elif src == "EMP":
                                 src_badge, base_src_col, base_col = "EMP", (185, 135, 255), (220, 195, 255)
                             else:
@@ -8360,6 +9891,29 @@ class ApexBOSCreatorApp:
                     panel.blit(self.font_sm.render("Type message or @<identity>... (B/I/U/Color)", True, (110, 130, 155)), (16, inp_y + 4))
                     pygame.draw.rect(panel, (35, 110, 85), (w - 56, inp_y, 46, inp_h), border_radius=4)
                     panel.blit(self.font_sm_bold.render("Send", True, (255, 255, 255)), (w - 48, inp_y + 4))
+                    self.screen.blit(panel, (sx, sy))
+                elif etype == "emp_panel":
+                    def_w = el.get("width") or 640
+                    def_h = el.get("height") or 210
+                    w, h = max(360, int(def_w * self.zoom)), max(120, int(def_h * self.zoom))
+                    panel = pygame.Surface((w, h), pygame.SRCALPHA)
+                    panel.fill(COLOR_HUD_BG)
+                    bd_col = COLOR_SELECT_RING if eid in self.selected_ids else COLOR_HUD_BORDER
+                    pygame.draw.rect(panel, bd_col, (0, 0, w, h), 2, border_radius=6)
+                    hdr = f"[EMP TRACKER] {disp_tag} (Rows: {el.get('extra_info') or 12} | {def_w}x{def_h}px)"
+                    panel.blit(self.font_md.render(hdr, True, (90, 225, 255)), (10, 8))
+                    panel.blit(self.font_sm.render("MSG   FROM -> TO                   INFO                        RSSI   CNT", True, (150, 175, 210)), (10, 30))
+                    pygame.draw.line(panel, (55, 75, 105), (10, 46), (w - 10, 46), 1)
+                    sample_rows = [
+                        ("E1071 b.up.bo -> l.up.3321          ENFORCE / BRAKE             -68dB  2", (255, 72, 72)),
+                        ("E1030 l.up.3321 -> b.up.bo          CONSIST 6800T 85c            -71dB  4", (55, 225, 240)),
+                        ("E1041 b.up.bo -> l.up.3321          BULLETIN Form B              -74dB  1", (95, 170, 255)),
+                    ]
+                    ry_off = 52
+                    for txt, col in sample_rows:
+                        if ry_off + 18 < h:
+                            panel.blit(self.font_sm.render(txt, True, col), (10, ry_off))
+                            ry_off += 18
                     self.screen.blit(panel, (sx, sy))
                 else:
                     def_w = el.get("width") or (580 if etype == "packet_scroller" else 450)
@@ -8526,6 +10080,7 @@ class ApexBOSCreatorApp:
                 ("tool_address_table", "+WIUList"),
                 ("tool_train_scroller", "+TrnBoard"),
                 ("tool_chat", "+Chat"),
+                ("tool_emp_panel", "+EMP"),
                 ("tool_ptc_datetime", "+PTC-Clock"),
             ],
             # Group 4: Edit & Clipboard
@@ -8626,7 +10181,7 @@ class ApexBOSCreatorApp:
                     is_log_on = getattr(self.engine, "raw_packet_logging", False)
                     flash_log = (int(time.time() * 2) % 2) == 0
                     bg = (195, 35, 35) if (is_log_on and flash_log) else ((120, 25, 25) if is_log_on else (45, 52, 68))
-                elif bkey in ("tool_packet_scroller", "tool_address_table", "tool_train_scroller", "tool_chat"):
+                elif bkey in ("tool_packet_scroller", "tool_address_table", "tool_train_scroller", "tool_chat", "tool_emp_panel"):
                     bg = (70, 52, 115)
                 elif bkey in ("toggle_labels", "toggle_elem_attrs", "toggle_inferred", "toggle_infer_logic"):
                     bg = (45, 105, 155) if (
@@ -8665,9 +10220,15 @@ class ApexBOSCreatorApp:
         bar_h = pad_top + num_rows * btn_h + (num_rows - 1) * row_gap + pad_bottom
         self.hud_bar_height = bar_h
 
-        hud = pygame.Surface((self.width, bar_h), pygame.SRCALPHA)
-        hud.fill((18, 22, 32, 244))
-        pygame.draw.line(hud, COLOR_HUD_BORDER, (0, bar_h - 1), (self.width, bar_h - 1), 2)
+        hud_k = ("hud", self.width, bar_h)
+        hud = self._hud_bar_cache.get(hud_k)
+        if hud is None:
+            if len(self._hud_bar_cache) > 16:
+                self._hud_bar_cache.clear()
+            hud = pygame.Surface((self.width, bar_h), pygame.SRCALPHA)
+            hud.fill((18, 22, 32, 244))
+            pygame.draw.line(hud, COLOR_HUD_BORDER, (0, bar_h - 1), (self.width, bar_h - 1), 2)
+            self._hud_bar_cache[hud_k] = hud
         self.screen.blit(hud, (0, 0))
 
         for sep_x, sep_y in separators:
@@ -8800,6 +10361,72 @@ class ApexBOSCreatorApp:
                 ts = self.font_sm_bold.render(btxt, True, (255, 255, 255))
                 self.screen.blit(ts, (bx + (bw - ts.get_width()) // 2, my_pos + 104))
 
+        if getattr(self, "confirm_discovery_modal", False) and isinstance(getattr(self, "pending_discovery_offer", None), dict):
+            offer = self.pending_discovery_offer
+            changes = list(offer.get("changes") or [])
+            # Group preview lines by element so multi-field updates read compactly (ground-truth items first!)
+            grouped_lines: List[Tuple[str, bool]] = []
+            by_elem: Dict[str, List[str]] = {}
+            gt_elems: set = set()
+            for ch in changes:
+                by_elem.setdefault(ch["elem_id"], []).append(f"{ch['field']}={ch['new_val']}")
+                if ch.get("ground_truth"):
+                    gt_elems.add(ch["elem_id"])
+            for eid_g in sorted(by_elem.keys(), key=lambda k: (0 if k in gt_elems else 1, k)):
+                tag = "[CONFIRMED] " if eid_g in gt_elems else ""
+                grouped_lines.append((f"  {tag}{eid_g}: " + ", ".join(by_elem[eid_g]), eid_g in gt_elems))
+            max_preview = 6
+            shown_lines = grouped_lines[:max_preview]
+            extra_cnt = max(0, len(grouped_lines) - max_preview)
+
+            mw = 640
+            mh = 165 + len(shown_lines) * 18 + (18 if extra_cnt > 0 else 0)
+            mx_pos = (self.width - mw) // 2
+            my_pos = (self.height - mh) // 2
+            msurf = pygame.Surface((mw, mh), pygame.SRCALPHA)
+            msurf.fill((18, 25, 38, 252))
+            pygame.draw.rect(msurf, (70, 220, 255), (0, 0, mw, mh), 2, border_radius=8)
+            self.screen.blit(msurf, (mx_pos, my_pos))
+
+            t1 = self.font_lg.render("WIU / CTC DISCOVERY FILE FOUND", True, (90, 235, 255))
+            disc_fn = str(offer.get("filename") or "wiu_discovery.json")
+            exp_at = str(offer.get("exported_at") or "")
+            sub1 = f"Found '{disc_fn}'" + (f" (exported {exp_at})" if exp_at else "")
+            w_cnt = int(offer.get("wiu_count") or 0)
+            c_cnt = int(offer.get("ctc_count") or 0)
+            gt_cnt = len(gt_elems)
+            gt_tag = f" ({gt_cnt} confirmed ground-truth)" if gt_cnt > 0 else ""
+            sub2 = (
+                f"Contains {w_cnt} WIU(s), {c_cnt} CTC(s) | {len(changes)} update(s){gt_tag} ready:"
+                if changes
+                else f"Contains {w_cnt} WIU(s), {c_cnt} CTC(s) — merge into suggestion cache for this layout?"
+            )
+            self.screen.blit(t1, (mx_pos + (mw - t1.get_width()) // 2, my_pos + 14))
+            self.screen.blit(self.font_sm_bold.render(sub1[:82], True, COLOR_TEXT), (mx_pos + 20, my_pos + 46))
+            self.screen.blit(self.font_sm.render(sub2[:86], True, (175, 215, 240)), (mx_pos + 20, my_pos + 66))
+
+            cur_y = my_pos + 88
+            for ln, is_gt in shown_lines:
+                l_col = (255, 225, 95) if is_gt else (165, 245, 200)
+                self.screen.blit((self.font_sm_bold if is_gt else self.font_sm).render(ln[:84], True, l_col), (mx_pos + 20, cur_y))
+                cur_y += 18
+            if extra_cnt > 0:
+                self.screen.blit(self.font_sm.render(f"  ... and {extra_cnt} more element(s)", True, COLOR_TEXT_DIM), (mx_pos + 20, cur_y))
+
+            btn_y = my_pos + mh - 50
+            self.discovery_modal_buttons.clear()
+            dbtns = [
+                ("incorporate", "Incorporate into Layout (Y / Enter)", mx_pos + 70, 290, (35, 135, 72)),
+                ("skip", "Skip (N / Esc)", mx_pos + 385, 165, (65, 78, 98)),
+            ]
+            for bkey, btxt, bx, bw, bcol in dbtns:
+                r = pygame.Rect(bx, btn_y, bw, 34)
+                self.discovery_modal_buttons[bkey] = r
+                pygame.draw.rect(self.screen, bcol, r, border_radius=5)
+                pygame.draw.rect(self.screen, COLOR_HUD_BORDER, r, 1, border_radius=5)
+                ts = self.font_sm_bold.render(btxt, True, (255, 255, 255))
+                self.screen.blit(ts, (bx + (bw - ts.get_width()) // 2, btn_y + 10))
+
         footer_h = 34
 
         # Sync autocompletion suggestions if mode changed
@@ -8826,7 +10453,7 @@ class ApexBOSCreatorApp:
             pygame.draw.rect(pop_surf, COLOR_EDIT_ACCENT, (0, 0, pop_w, pop_h), 1, border_radius=6)
             self.screen.blit(pop_surf, (pop_x, pop_y))
 
-            hdr_lbl = self.font_sm.render("SUGGESTIONS  (Tab = Complete,  \u2191\u2193 = Select,  Click to choose)", True, (130, 175, 220))
+            hdr_lbl = self.font_sm.render("SUGGESTIONS  (Tab = Complete,  \u2191\u2193 = Select,  Click = Choose,  Dbl-Click / Enter = Apply)", True, (130, 175, 220))
             self.screen.blit(hdr_lbl, (pop_x + 10, pop_y + 4))
             pygame.draw.line(self.screen, (40, 65, 95), (pop_x + 6, pop_y + hdr_h), (pop_x + pop_w - 6, pop_y + hdr_h), 1)
 
@@ -8857,9 +10484,15 @@ class ApexBOSCreatorApp:
                 item_surf = self.font_sm.render(cand, True, txt_color)
                 self.screen.blit(item_surf, (r.x + 60, r.y + 3))
 
-        foot = pygame.Surface((self.width, footer_h), pygame.SRCALPHA)
-        foot.fill((18, 22, 32, 240))
-        pygame.draw.line(foot, COLOR_HUD_BORDER, (0, 0), (self.width, 0), 1)
+        foot_k = ("foot", self.width, footer_h)
+        foot = self._hud_bar_cache.get(foot_k)
+        if foot is None:
+            if len(self._hud_bar_cache) > 16:
+                self._hud_bar_cache.clear()
+            foot = pygame.Surface((self.width, footer_h), pygame.SRCALPHA)
+            foot.fill((18, 22, 32, 240))
+            pygame.draw.line(foot, COLOR_HUD_BORDER, (0, 0), (self.width, 0), 1)
+            self._hud_bar_cache[foot_k] = foot
         self.screen.blit(foot, (0, self.height - footer_h))
 
         if self.file_prompt_mode:
@@ -8958,7 +10591,8 @@ class ApexBOSCreatorApp:
         if not (pygame.key.get_mods() & pygame.KMOD_SHIFT):
             return
         if (self.frag_picker_modal or self.gps_picker_modal or self.inplace_editor or 
-            self.confirm_exit_modal or self.confirm_new_modal or self.confirm_load_modal or 
+            self.confirm_exit_modal or self.confirm_new_modal or self.confirm_load_modal or
+            getattr(self, "confirm_discovery_modal", False) or
             self.file_prompt_mode or getattr(self, "banc_coverage_modal", None)):
             return
         if (getattr(self, 'box_selecting', False) or 
@@ -9192,7 +10826,7 @@ class ApexBOSCreatorApp:
         self.screen.blit(overlay_surf, (0, 0))
 
     def _draw_element_hover_tooltip(self):
-        if self.frag_picker_modal or self.gps_picker_modal or self.inplace_editor or self.confirm_exit_modal or self.confirm_new_modal or self.confirm_load_modal or self.file_prompt_mode:
+        if self.frag_picker_modal or self.gps_picker_modal or self.inplace_editor or self.confirm_exit_modal or self.confirm_new_modal or self.confirm_load_modal or getattr(self, "confirm_discovery_modal", False) or self.file_prompt_mode:
             return
         if getattr(self, 'box_selecting', False) or getattr(self, 'dragging_selection', False) or (getattr(self, 'dragging_track_end', None) is not None):
             return
@@ -9235,6 +10869,16 @@ class ApexBOSCreatorApp:
         tip_surf.blit(txt_surf, (pad_x, pad_y))
         self.screen.blit(tip_surf, (bx, by))
 
+    def shutdown(self):
+        """Stops Creator's internal DispatcherEngine and cleans up resources."""
+        if getattr(self, "engine", None) is not None:
+            try:
+                self.engine.shutdown()
+            except Exception:
+                pass
+
+    close = shutdown
+
     def run(self):
         running = True
         try:
@@ -9273,7 +10917,13 @@ class ApexBOSCreatorApp:
                 self.draw_layout_state(state, flash_on)
 
                 if self.inplace_editor:
-                    self.inplace_editor.draw(self.screen, self.font_sm, self.font_md)
+                    held_pk = self._get_held_pick_field(self.inplace_editor)
+                    self.inplace_editor.draw(
+                        self.screen,
+                        self.font_sm,
+                        self.font_md,
+                        held_pick_field_idx=(held_pk[0] if held_pk is not None else None),
+                    )
                     # Visual pointer & badge when hovering over layout elements while editing
                     mx_h, my_h = pygame.mouse.get_pos()
                     p_rect = getattr(self.inplace_editor, 'panel_rect', None)
@@ -9287,8 +10937,15 @@ class ApexBOSCreatorApp:
                                 r_dir = LayoutTopologyAssistant.determine_relative_direction(self.inplace_editor.element, hov_el)
                                 pygame.draw.line(self.screen, COLOR_SELECT_RING, (esx, esy), (hsx, hsy), 2)
                                 pygame.draw.circle(self.screen, COLOR_EDIT_ACCENT, (hsx, hsy), 7, 2)
-                                is_trk = isinstance(self.inplace_editor.element, TrackSegment)
-                                tip_txt = f"Click to pick: {r_dir}:{hov_id}" if is_trk else f"Click to pick: {hov_id} ({r_dir})"
+                                target_pk = self._resolve_editor_pick_target_field(self.inplace_editor)
+                                if target_pk is not None:
+                                    t_fd = target_pk[1]
+                                    if t_fd.get("key") == "neighbors":
+                                        tip_txt = f"Click -> {t_fd['label']}: {r_dir}:{hov_id}"
+                                    else:
+                                        tip_txt = f"Click -> {t_fd['label']}: {hov_id}"
+                                else:
+                                    tip_txt = f"Click to pick: {hov_id} ({r_dir})"
                                 t_surf = self.font_sm_bold.render(tip_txt, True, (255, 255, 255))
                                 t_bg = pygame.Rect(mx_h + 14, my_h + 14, t_surf.get_width() + 8, t_surf.get_height() + 4)
                                 pygame.draw.rect(self.screen, (24, 34, 48), t_bg, border_radius=3)
@@ -9311,13 +10968,23 @@ class ApexBOSCreatorApp:
                 pygame.display.flip()
                 self.clock.tick(60)
         finally:
+            self._record_last_edited_layout()
             self.wiu_cache.save_cache()
             pygame.quit()
 
 
 def main():
     ap = argparse.ArgumentParser(description=f"ApexBOSCreator ({CREATOR_VERSION}) - Railroad Layout Studio")
-    ap.add_argument("--layout", default="complex_layout.json", help="Layout JSON file to edit or create")
+    ap.add_argument(
+        "--layout",
+        default=None,
+        help="Explicit layout JSON file to edit or create (overrides last edited layout)",
+    )
+    ap.add_argument(
+        "--default-layout",
+        default=DEFAULT_LAYOUT_FILE,
+        help=f"Fallback layout JSON file when no last edited layout is remembered (default: {DEFAULT_LAYOUT_FILE})",
+    )
     ap.add_argument("--db", default=None, help="Optional SQLite3 DB file whose 'wius' table provides suggested WIUs")
     ap.add_argument("--parsers", nargs="*", default=None, help="Optional list of PacketParser JSON rule filenames")
     ap.add_argument("--lat", type=float, default=None, help="Initial latitude for GPS proximity sorting and gps_selector.py")
@@ -9347,6 +11014,7 @@ def main():
         map_view_radius_miles=args.map_radius,
         banc_config=banc_config_path,
         gps_specified=gps_specified,
+        default_layout=args.default_layout,
     )
     app.run()
 

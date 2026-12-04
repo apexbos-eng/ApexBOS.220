@@ -5,7 +5,7 @@
 
 **ApexBOSFred** ([ApexBOSFred.py](ApexBOSFred.py)) is a standalone, clean-room Python/NumPy Software-Defined Radio (SDR) demodulator and decoder for North American railroad **End-of-Train (EOT / "FRED", `457.9375 MHz`)** and **Head-of-Train (HOT, `452.9375 MHz`)** telemetry governed by **AAR Standard S-9152**.
 
-Designed to run on a dedicated SDR alongside [ApexBOSGrabber](GRABBER_README.md) (220 MHz PTC) and [ApexBOSLatch](LATCH_README.md) (900 MHz ATCS), `ApexBOSFred` decodes live rear-end brake pipe pressure, motion state, marker light, battery health, and arming/emergency status, publishing them directly into **ApexBOSFlux**, **Dispatcher Engine**, the **Layout Packet Scroller**, **ApexBOSSpy**, and **ApexBOSChroma**.
+Designed to run on a dedicated SDR alongside [ApexBOSGrabber](GRABBER_README.md) (220 MHz PTC), [ApexBOSLatch](LATCH_README.md) (900 MHz ATCS), and [ApexBOSVox](VOX_README.md) (160 MHz AAR VHF Voice + DTMF), `ApexBOSFred` decodes live rear-end brake pipe pressure, motion state, marker light, battery health, and arming/emergency status, publishing them directly into **ApexBOSFlux**, **Dispatcher Engine**, the **Layout Packet Scroller**, **ApexBOSSpy**, and **ApexBOSChroma** (`v26.1205.10`, Python 3.6+ compatible).
 
 ---
 

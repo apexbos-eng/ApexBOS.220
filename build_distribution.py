@@ -44,6 +44,7 @@ CORE_SCRIPTS = [
     "ApexBOSGrabber.py",
     "ApexBOSLatch.py",
     "ApexBOSFred.py",
+    "ApexBOSVox.py",
     "ApexBOSScanner.py",
     "ApexBOSChroma.py",
     "ApexBOSFlux.py",
@@ -58,6 +59,7 @@ CORE_SCRIPTS = [
     "mosfet_auth.py",
     "parse_packets.py",
     "train_logic.py",
+    "emp_panel.py",
     "emp_decoder.py",
     "emp_phy.py",
     "itcvl_converter.py",
@@ -74,6 +76,7 @@ LAUNCHER_FILES = [
     "setup.command",
     "setup.sh",
     "setup_wizard.py",
+    "config_editor.py",
     "ApexBOSLauncher.py",
     "update.py",
     "uninstall.py",
@@ -117,6 +120,8 @@ PARSER_RULE_FILES = [
     "config/x06_rules.json",
     "config/x04_rules.json",
     "config/ctc_rules.json",
+    "config/emp_rules.json",
+    "config/loco_rules.json",
     "config/x70_rules.json",
     "config/dpu_rules.json",
 ]
@@ -156,6 +161,8 @@ EXCLUDED_EXACT_FILES = {
     "gps_selector.py",
     "signals_220.json",
     "emp_c_demod.py",
+    "emp.json",
+    "config/emp.json",
     "whitelist.txt",
     "config.json",
     "MosFET.json",
@@ -177,6 +184,7 @@ ALLOWED_NEW_DIST_FILES = {
     "ApexBOSChroma.py",
     "ApexBOSLatch.py",
     "ApexBOSFred.py",
+    "ApexBOSVox.py",
     "SCANNER_README.md",
     "CHROMA_README.md",
     "LATCH_README.md",
@@ -194,6 +202,8 @@ ALLOWED_NEW_DIST_FILES = {
     "PRIVACY.md",
     "atcs_converter.py",
     "rf_localizer.py",
+    "emp_panel.py",
+    "config_editor.py",
 }
 
 GENERATED_DIST_FILES = {
@@ -341,9 +351,22 @@ def build_distribution_zip(
             zf.writestr(zinfo, data)
             manifest_files[fname.replace("\\", "/")] = hashlib.sha256(data).hexdigest()
 
-        # 2. Generate clean config.defaults.json (no secrets)
+        # 2. Generate clean config.defaults.json (no secrets) with emp_rules.json configured in parsers
+        tpl_cfg = config_loader.generate_template_config()
+        if isinstance(tpl_cfg.get("engine"), dict):
+            merged_eng_parsers, _ = config_loader.merge_rule_list(
+                tpl_cfg["engine"].get("parsers"),
+                config_loader.DEFAULT_ENGINE_PARSERS,
+            )
+            tpl_cfg["engine"]["parsers"] = merged_eng_parsers
+        if isinstance(tpl_cfg.get("spy"), dict):
+            merged_spy_rules, _ = config_loader.merge_rule_list(
+                tpl_cfg["spy"].get("rules"),
+                config_loader.DEFAULT_SPY_RULES,
+            )
+            tpl_cfg["spy"]["rules"] = merged_spy_rules
         defaults_bytes = (
-            json.dumps(config_loader.generate_template_config(), indent=2) + "\n"
+            json.dumps(tpl_cfg, indent=2) + "\n"
         ).encode("utf-8")
         defaults_arc = f"{folder_prefix}/{config_loader.CONFIG_DEFAULTS_FILENAME}".replace("\\", "/")
         dinfo = zipfile.ZipInfo(defaults_arc)
@@ -438,6 +461,9 @@ def verify_distribution_zip(zip_path: str) -> bool:
             "ApexBOSCreator.py",
             "ApexBOSBanc.py",
             "ApexBOSSpy.py",
+            "parse_packets.py",
+            "train_logic.py",
+            "emp_panel.py",
             "PackFIG.py",
         ]
         for req in required_files:
@@ -456,21 +482,30 @@ def verify_distribution_zip(zip_path: str) -> bool:
             "config/x06_rules.json",
             "config/x04_rules.json",
             "config/ctc_rules.json",
+            "config/emp_rules.json",
+            "config/loco_rules.json",
             "config/x70_rules.json",
             "config/dpu_rules.json",
         ]
         # Also verify every parser/rule referenced by config.defaults.json exists under config/
-        try:
-            with open(os.path.join(extracted_dir, config_loader.CONFIG_DEFAULTS_FILENAME), "r", encoding="utf-8") as df:
-                tpl_defaults = json.load(df) or {}
-            for r in (tpl_defaults.get("engine", {}).get("parsers", []) + tpl_defaults.get("spy", {}).get("rules", [])):
-                rb = os.path.basename(str(r).replace("\\", "/").strip())
-                if rb:
-                    rel_r = f"config/{rb}"
-                    if rel_r not in required_config_files:
-                        required_config_files.append(rel_r)
-        except Exception:
-            pass
+        # and emp_rules.json is configured in canonical order (ctc_rules < emp_rules < loco_rules < x70_rules)
+        with open(os.path.join(extracted_dir, config_loader.CONFIG_DEFAULTS_FILENAME), "r", encoding="utf-8") as df:
+            tpl_defaults = json.load(df) or {}
+        eng_parsers = tpl_defaults.get("engine", {}).get("parsers", [])
+        spy_rules = tpl_defaults.get("spy", {}).get("rules", [])
+        for sec_label, plist in (("engine.parsers", eng_parsers), ("spy.rules", spy_rules)):
+            norm_list = [os.path.basename(str(r).replace("\\", "/").strip()) for r in plist if str(r).strip()]
+            for req_rule in ("ctc_rules.json", "emp_rules.json", "loco_rules.json", "x70_rules.json"):
+                if req_rule not in norm_list:
+                    raise ValueError(f"Missing required parser '{req_rule}' in config.defaults.json {sec_label}")
+            if not (norm_list.index("ctc_rules.json") < norm_list.index("emp_rules.json") < norm_list.index("loco_rules.json") < norm_list.index("x70_rules.json")):
+                raise ValueError(f"Invalid parser ordering for emp_rules.json in config.defaults.json {sec_label}: {norm_list}")
+        for r in (eng_parsers + spy_rules):
+            rb = os.path.basename(str(r).replace("\\", "/").strip())
+            if rb:
+                rel_r = f"config/{rb}"
+                if rel_r not in required_config_files:
+                    required_config_files.append(rel_r)
         for req in required_config_files:
             p = os.path.join(extracted_dir, req)
             if not os.path.isfile(p):

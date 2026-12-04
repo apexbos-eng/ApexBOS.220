@@ -26,6 +26,7 @@ The software interfaces with software-defined radio (SDR) hardware (e.g., RTL-SD
 - Originate from publicly transmitting trackside and locomotive radio transceivers.
 - Are processed locally in volatile system memory (RAM) for demodulation, bit synchronization, and protocol decoding.
 - Contain equipment status telemetry (e.g., signal aspects, switch positions, mileposts, locomotive IDs); they do not contain personal identifying information of software users.
+- **EMP Message Censorship & Crew Privacy (`emp_panel.py`):** While non-private Class D EMP equipment telemetry can be viewed when an **EMP Panel** is added to a layout, all private, authentication, crew-testing, and employee-personal EMP message IDs are permanently blocked and stripped (cannot be enabled by configuration) before reaching raw logs, packet cache, scroller, or displays. In addition, foreman, EIC, crew, and TAT recipient names appearing inside public track bulletins are automatically censored (`(name withheld)`), and optional user-maintained `config/emp.json` lookup tables remain strictly local and are excluded from distribution builds.
 
 ### 2.2 Local Configuration & State Files
 The software generates and maintains local configuration files strictly on your host machine:

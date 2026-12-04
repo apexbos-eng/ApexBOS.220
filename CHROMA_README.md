@@ -3,9 +3,9 @@
 > [!IMPORTANT]
 > **Disclaimer & Intended Use**: **ApexBOS is NOT a real Positive Train Control (PTC) system and is not affiliated with any railroad or government agency.** ApexBOS is an experimental reference tool designed for amateur train enthusiasts and radio telemetry hobbyists. It attempts to visualize and decode 220 MHz, 450 MHz, and 900 MHz digital telemetry packets to facilitate hobbyist research and observe SDR reception quality. It must never be used for train movement control, safety-critical railway operations, or commercial dispatching.
 
-**ApexBOSChroma** ([ApexBOSChroma.py](ApexBOSChroma.py)) is a real-time, Pygame-powered FFT spectrum analyzer and scrolling waterfall tailored specifically to North American railway telemetry bands—**ITC 220 MHz PTC (Channels 97–176)**, **900 MHz ATCS (`935`/`896 MHz`)**, and **450 MHz EOT/HOT/DPU/RLC (`457`/`452 MHz`)**.
+**ApexBOSChroma** ([ApexBOSChroma.py](ApexBOSChroma.py)) is a real-time, Pygame-powered FFT spectrum analyzer and scrolling waterfall tailored specifically to North American railway telemetry bands—**ITC 220 MHz PTC (Channels 97–176)**, **900 MHz ATCS (`935`/`896 MHz`)**, **450 MHz EOT/HOT/DPU/RLC (`457`/`452 MHz`)**, and **160 MHz AAR VHF Voice & DTMF Crossings (`bell` / `ApexBOSVox`, Ch 007–097)**.
 
-Designed in the spirit of GQRX and SDR#, Chroma runs directly **alongside [ApexBOSGrabber](GRABBER_README.md), [ApexBOSLatch](LATCH_README.md), or [ApexBOSFred](FRED_README.md) from the same SDR** (RTL-SDR, SDRplay RSP1B/1A/dx/duo, or SoapySDR) without diminishing demodulation sensitivity or packets/min—while also supporting **Standalone Direct SDR** operation across all 3 bands and an offline **`--mock`** demonstration mode.
+Designed in the spirit of GQRX and SDR#, Chroma runs directly **alongside [ApexBOSGrabber](GRABBER_README.md), [ApexBOSLatch](LATCH_README.md), [ApexBOSFred](FRED_README.md), or `ApexBOSVox` from the same SDR** (RTL-SDR, SDRplay RSP1B/1A/dx/duo, or SoapySDR) without diminishing demodulation sensitivity or packets/min—while also supporting **Standalone Direct SDR** operation across all 4 bands and an offline **`--mock`** demonstration mode.
 
 ![ApexBOSChroma Main Screen](images/Chroma/ChromaMainScreen.png)
 
@@ -169,22 +169,23 @@ python ApexBOSChroma.py
 python ApexBOSChroma.py --wideband
 ```
 
-### 3. Standalone Direct SDR Mode (No Grabber Required — All 3 Bands)
+### 3. Standalone Direct SDR Mode (No Grabber Required — All 4 Bands)
 ```bash
 python ApexBOSChroma.py --standalone
-# Or launch directly on ATCS 935/896 MHz or FRED 457/452 MHz:
+# Or launch directly on ATCS 935/896 MHz, FRED 457/452 MHz, or AAR 160 MHz VHF (BELL/VOX):
 python ApexBOSChroma.py --standalone --band atcs
 python ApexBOSChroma.py --standalone --band atcs_mcp
 python ApexBOSChroma.py --standalone --band fred
 python ApexBOSChroma.py --standalone --band fred452
+python ApexBOSChroma.py --standalone --band bell
 ```
-Opens your configured SDR directly (supporting RTL-SDR via `pyrtlsdr` / `rtl_tcp` / `rtl_sdr` pipe, **SDRplay RSP1B/RSP1A/RSPdx/RSPduo** via `rsp_tcp` standard 8-bit or `-E` 16-bit `CS16`, and **SoapySDR** `CS16` devices via `config.json`'s `grabber.sdr_mode`) and supports live spectrum & waterfall monitoring across **all 3 bands** via the **`Band:`** toolbar button (or `--band`): **PTC 220 MHz**, **ATCS 935 MHz (BCP)**, **ATCS 896 MHz (MCP)**, **FRED 457 MHz (EOT + DPU Ch 3–4)**, and **FRED 452 MHz (HOT + DPU Ch 1–2 + RLC Ch 1–5)**. Both 8-bit (`u8`) and 16-bit signed (`s16`) IQ streams from Grabber or Standalone mode are decoded with calibrated dBFS scaling and ADC clipping detection.
+Opens your configured SDR directly (supporting RTL-SDR via `pyrtlsdr` / `rtl_tcp` / `rtl_sdr` pipe, **SDRplay RSP1B/RSP1A/RSPdx/RSPduo** via `rsp_tcp` standard 8-bit or `-E` 16-bit `CS16`, and **SoapySDR** `CS16` devices via `config.json`'s `grabber.sdr_mode`) and supports live spectrum & waterfall monitoring across **all 4 bands** via the **`Band:`** toolbar button (or `--band`): **PTC 220 MHz**, **ATCS 935 MHz (BCP)**, **ATCS 896 MHz (MCP)**, **FRED 457 MHz (EOT + DPU Ch 3–4)**, **FRED 452 MHz (HOT + DPU Ch 1–2 + RLC Ch 1–5)**, and **BELL/VOX 160 MHz (AAR VHF Ch 007–097 Voice & DTMF)**. Both 8-bit (`u8`) and 16-bit signed (`s16`) IQ streams from Grabber or Standalone mode are decoded with calibrated dBFS scaling and ADC clipping detection.
 
 ### 4. Offline Mock PTC Mode (No Hardware Needed)
 ```bash
 python ApexBOSChroma.py --mock
 ```
-Generates realistic synthetic 220 MHz PTC bursts, live PPM/gain response, and enriched packet blips for offline testing, UI demos, and layout verification.
+Generates realistic synthetic bursts and enriched packet blips across PTC, ATCS, FRED, and AAR 160 MHz BELL/VOX bands (no SDR required).
 
 ---
 
@@ -193,12 +194,12 @@ Generates realistic synthetic 220 MHz PTC bursts, live PPM/gain response, and en
 | Flag | Default | Description |
 | :--- | :---: | :--- |
 | `--config PATH` | `config.json` | Path to unified ApexBOS `config.json` (loads channels, PPM, gain, bias-T, and worker ZMQ ports). |
-| `--chroma-port PORT` | `18099` | Grabber `XPUB` IQ tap port on `127.0.0.1`. |
-| `--ctrl-port PORT` | `18098` | Grabber `REP` control bridge port on `127.0.0.1`. |
+| `--chroma-port PORT` | `18099` | Grabber `XPUB` IQ tap port on `127.0.0.1` (`18299` Latch, `18399` Fred, `18499` Vox). |
+| `--ctrl-port PORT` | `18098` | Grabber `REP` control bridge port on `127.0.0.1` (`18298` Latch, `18398` Fred, `18498` Vox). |
 | `--wideband` | `False` | Automatically expand Grabber to `2.304 MS/s` wideband (Ch 97–176) upon connecting. |
-| `--standalone` | `False` | Open the SDR directly without attaching to Grabber/Latch/Fred. |
-| `--band BAND` | `ptc` | Active RF band profile: `ptc` (220 MHz), `atcs` (935 MHz BCP), `atcs_mcp` (896 MHz MCP), `fred` (457 MHz EOT/DPU3–4), or `fred452` (452 MHz HOT/DPU1–2/RLC1–5). |
-| `--mock` | `False` | Run with synthetic bursts and packet blips across all 3 bands (no SDR required). |
+| `--standalone` | `False` | Open the SDR directly without attaching to Grabber/Latch/Fred/Vox. |
+| `--band BAND` | `ptc` | Active RF band profile: `ptc` (220 MHz), `atcs` (935 MHz BCP), `atcs_mcp` (896 MHz MCP), `fred` (457 MHz EOT/DPU3–4), `fred452` (452 MHz HOT/DPU1–2/RLC1–5), or `bell` (160 MHz AAR VHF Vox). |
+| `--mock` | `False` | Run with synthetic bursts and packet blips across all 4 bands (no SDR required). |
 | `--width PX` | `1280` | Initial resizable window width in pixels. |
 | `--height PX` | `760` | Initial resizable window height in pixels. |
 

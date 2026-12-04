@@ -27,6 +27,7 @@ SOFTWARE.
 
 import os
 import sys
+import atexit
 import json
 import time
 import struct
@@ -57,6 +58,17 @@ if not hasattr(asyncio, "create_task"):
     asyncio.create_task = asyncio.ensure_future
 
 if not hasattr(asyncio, "run") or getattr(asyncio.run, "_is_compat", False):
+    def _compat_cancel_pending(target_loop):
+        try:
+            all_t = asyncio.Task.all_tasks(loop=target_loop) if hasattr(asyncio, "Task") else ()
+            pending = [t for t in all_t if not t.done()]
+            for t in pending:
+                t.cancel()
+            if pending:
+                target_loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+        except Exception:
+            pass
+
     def _compat_asyncio_run(coro):
         try:
             loop = asyncio.get_event_loop()
@@ -68,13 +80,52 @@ if not hasattr(asyncio, "run") or getattr(asyncio.run, "_is_compat", False):
                 asyncio.set_event_loop(new_loop)
                 return new_loop.run_until_complete(coro)
             finally:
+                _compat_cancel_pending(new_loop)
                 try:
                     new_loop.close()
                 finally:
                     asyncio.set_event_loop(loop if (loop is not None and not loop.is_closed()) else None)
-        return loop.run_until_complete(coro)
+        try:
+            return loop.run_until_complete(coro)
+        finally:
+            _compat_cancel_pending(loop)
     _compat_asyncio_run._is_compat = True
     asyncio.run = _compat_asyncio_run
+
+if not hasattr(asyncio, "all_tasks") and hasattr(asyncio, "Task") and hasattr(asyncio.Task, "all_tasks"):
+    asyncio.all_tasks = lambda loop=None: {t for t in asyncio.Task.all_tasks(loop=loop) if not t.done()}
+
+_async_srv_cls = getattr(asyncio, "Server", None) or (getattr(asyncio, "base_events", None) and getattr(asyncio.base_events, "Server", None))
+if _async_srv_cls is not None:
+    if not hasattr(_async_srv_cls, "wait_closed"):
+        async def _compat_srv_wait_closed(self):
+            await asyncio.sleep(0)
+        _async_srv_cls.wait_closed = _compat_srv_wait_closed
+    if not hasattr(_async_srv_cls, "serve_forever"):
+        async def _compat_srv_serve_forever(self):
+            loop = getattr(self, "_loop", None) or asyncio.get_event_loop()
+            fut = loop.create_future()
+            try:
+                await fut
+            except asyncio.CancelledError:
+                self.close()
+                await self.wait_closed()
+        _async_srv_cls.serve_forever = _compat_srv_serve_forever
+    if not hasattr(_async_srv_cls, "__aenter__"):
+        async def _compat_srv_aenter(self):
+            return self
+        _async_srv_cls.__aenter__ = _compat_srv_aenter
+    if not hasattr(_async_srv_cls, "__aexit__"):
+        async def _compat_srv_aexit(self, *exc):
+            self.close()
+            await self.wait_closed()
+        _async_srv_cls.__aexit__ = _compat_srv_aexit
+
+_async_sw_cls = getattr(asyncio, "StreamWriter", None) or (getattr(asyncio, "streams", None) and getattr(asyncio.streams, "StreamWriter", None))
+if _async_sw_cls is not None and not hasattr(_async_sw_cls, "wait_closed"):
+    async def _compat_sw_wait_closed(self):
+        await asyncio.sleep(0)
+    _async_sw_cls.wait_closed = _compat_sw_wait_closed
 
 import zmq
 import zmq.asyncio
@@ -249,6 +300,18 @@ class StatsManager:
         
         # Controls
         self.upload_paused = False
+        self.quit_requested = False
+        self._shutdown_event = None
+
+    def request_shutdown(self):
+        """Signals main/console loops to terminate cleanly."""
+        self.quit_requested = True
+        ev = getattr(self, "_shutdown_event", None)
+        if ev is not None:
+            try:
+                ev.set()
+            except Exception:
+                pass
 
     def toggle_upload_pause(self):
         """Toggles upload paused state and updates burst buffer stats accordingly."""
@@ -336,7 +399,7 @@ class StatsManager:
         lines.append(f"  {C_BOLD}Buffer Queue:{C_RESET}     {C_CYAN}{buf_val}{C_RESET}")
         
         lines.append("")
-        lines.append(f"{BG_BANNER}  [Press 'P' to Pause/Resume Uploads]  {C_RESET}")
+        lines.append(f"{BG_BANNER}  [Press 'P' to Pause/Resume Uploads | 'Q' to Quit]  {C_RESET}")
         lines.append(f"  {C_BOLD}{C_YELLOW}Command > {C_RESET}{current_buffer}")
         return "\r\n".join(lines) + "\r\n"
 
@@ -348,6 +411,24 @@ class StatsManager:
 PKT_PROTO_PTC = 0
 PKT_PROTO_ATCS = 1
 PKT_PROTO_FRED = 2  # EOT / HOT / DPU / RLC
+PKT_PROTO_BELL = 3  # 160 MHz AAR VHF DTMF Grade Crossing / Wayside Tones
+
+# Pre-compiled hot-path regexes for high-throughput ZMQ packet ingestion
+_RE_B3_SANITIZE = re.compile(r"[^A-Za-z0-9_-]")
+_RE_NON_HEX = re.compile(r"[^0-9a-fA-F]")
+_RE_RSSI = re.compile(r"RSSI[:=\s]*(-?\d+(?:\.\d+)?)", re.IGNORECASE)
+_RE_COMMA_RSSI = re.compile(r"^[0-9a-fA-F]+\s*,\s*(-?\d+(?:\.\d+)?)")
+_RE_CHANNEL = re.compile(r"(?:CH|Channel)[:=\s]*(\d+)", re.IGNORECASE)
+_RE_LEADING_HEX = re.compile(r"^([0-9a-fA-F]{4,})")
+_HEX_ASCII_FIRST_BYTES = frozenset(b"0123456789abcdefABCDEF \t\r\n")
+
+
+def _endpoint_to_default_channel(endpoint: str) -> int:
+    try:
+        port = int(endpoint.rsplit(":", 1)[-1])
+        return port - 20000 if 20000 <= port < 21000 else (port - 18000 if 18000 <= port < 19000 else 0)
+    except Exception:
+        return 0
 
 
 def classify_packet_protocol(
@@ -361,13 +442,16 @@ def classify_packet_protocol(
     - PTC (legacy/default): (0, '"NA"', hex_data, data_bytes) — 100% unchanged!
     - ATCS (b'A{...}'):     (1, 'ATCS', data_bytes.hex().upper(), canonical_bytes)
     - FRED (b'E{...}'):     (2, 'EOT'|'HOT'|'DPU'|'RLC'|'FRED', data_bytes.hex().upper(), canonical_bytes)
+    - BELL (b'B{...}'):     (3, 'BELL', data_bytes.hex().upper(), canonical_bytes)
     """
-    raw = bytes(data_bytes) if isinstance(data_bytes, (bytes, bytearray)) else b""
-    if len(raw) > 2 and raw[:2] in (b"A{", b"E{"):
-        is_atcs = raw[:1] == b"A"
-        b2_code = PKT_PROTO_ATCS if is_atcs else PKT_PROTO_FRED
-        b3_tag = "ATCS" if is_atcs else "FRED"
-        inner_hex = str(hex_data or "").strip().upper()
+    raw = data_bytes if isinstance(data_bytes, bytes) else (bytes(data_bytes) if isinstance(data_bytes, bytearray) else b"")
+    if len(raw) > 2 and raw[1] == 0x7B and raw[0] in (0x41, 0x45, 0x42):  # b"A{", b"E{", b"B{"
+        b0 = raw[0]
+        is_atcs = b0 == 0x41
+        is_bell = b0 == 0x42
+        b2_code = PKT_PROTO_ATCS if is_atcs else (PKT_PROTO_BELL if is_bell else PKT_PROTO_FRED)
+        b3_tag = "ATCS" if is_atcs else ("BELL" if is_bell else "FRED")
+        inner_hex = hex_data.strip().upper() if isinstance(hex_data, str) else str(hex_data or "").strip().upper()
         try:
             env = json.loads(raw[1:].decode("utf-8"))
             if isinstance(env, dict):
@@ -378,6 +462,9 @@ def classify_packet_protocol(
                 elif proto in ("EOT", "HOT", "DPU", "RLC", "FRED"):
                     b2_code = PKT_PROTO_FRED
                     b3_tag = proto
+                elif proto in ("BELL", "DTMF"):
+                    b2_code = PKT_PROTO_BELL
+                    b3_tag = "BELL"
                 if env.get("hex"):
                     inner_hex = str(env["hex"]).strip().upper()
                 if not channel and env.get("channel"):
@@ -388,15 +475,18 @@ def classify_packet_protocol(
         except Exception:
             pass
         # Sanitize b3_tag so CSV splitting on ',' is always safe
-        b3_tag = re.sub(r"[^A-Za-z0-9_-]", "", b3_tag) or ("ATCS" if b2_code == PKT_PROTO_ATCS else "FRED")
+        _def_tag = "ATCS" if b2_code == PKT_PROTO_ATCS else ("BELL" if b2_code == PKT_PROTO_BELL else "FRED")
+        b3_tag = _RE_B3_SANITIZE.sub("", b3_tag) or _def_tag
         banc_hex = raw.hex().upper()
         basis = f"{b2_code}:{b3_tag}:{int(channel or 0)}:{inner_hex or banc_hex}".encode("ascii", errors="ignore")
         return b2_code, b3_tag, banc_hex, basis
 
-    return PKT_PROTO_PTC, '"NA"', str(hex_data or "").strip().upper(), raw
+    return PKT_PROTO_PTC, '"NA"', (hex_data.strip().upper() if isinstance(hex_data, str) else str(hex_data or "").strip().upper()), raw
 
 
-def parse_incoming_zmq_packet(frames: List[bytes]) -> Tuple[Optional[bytes], str, Optional[float], Optional[int]]:
+def parse_incoming_zmq_packet(
+    frames: List[bytes], include_hex: bool = True
+) -> Tuple[Optional[bytes], str, Optional[float], Optional[int]]:
     """
     Parses incoming ZeroMQ frames from Grabber or other external sources.
     Returns:
@@ -417,11 +507,17 @@ def parse_incoming_zmq_packet(frames: List[bytes]) -> Tuple[Optional[bytes], str
     hex_data = ""
     rssi = None
     channel = None
+    n_frames = len(frames)
 
     # 1. Scan frames for metadata JSON, RSSI tags, channel hint, or explicit hex
-    for frame in frames:
+    for idx, frame in enumerate(frames):
         if not frame:
             continue
+        # Fast-path: in Grabber multipart frames, frame 0 is binary payload (b'I'..., b'A{...', b'E{...', b'B{...')
+        if idx == 0 and n_frames > 1:
+            fb0 = frame[0]
+            if fb0 == 0x49 or (len(frame) > 2 and frame[1] == 0x7B and fb0 in (0x41, 0x45, 0x42)):
+                continue
 
         try:
             text = frame.decode("utf-8", errors="ignore").strip()
@@ -432,7 +528,7 @@ def parse_incoming_zmq_packet(frames: List[bytes]) -> Tuple[Optional[bytes], str
             continue
 
         # Check for JSON object
-        if text.startswith("{") and text.endswith("}"):
+        if text[0] == "{" and text[-1] == "}":
             try:
                 meta = json.loads(text)
                 if rssi is None:
@@ -447,7 +543,7 @@ def parse_incoming_zmq_packet(frames: List[bytes]) -> Tuple[Optional[bytes], str
                         pass
                 if not hex_data and ("hex" in meta or "raw_hex" in meta):
                     h = str(meta.get("hex") or meta.get("raw_hex")).strip()
-                    clean_h = re.sub(r"[^0-9a-fA-F]", "", h)
+                    clean_h = _RE_NON_HEX.sub("", h)
                     if clean_h and len(clean_h) % 2 == 0:
                         hex_data = clean_h.upper()
                         if data_bytes is None:
@@ -459,24 +555,26 @@ def parse_incoming_zmq_packet(frames: List[bytes]) -> Tuple[Optional[bytes], str
             except Exception:
                 pass
 
-        # Check for RSSI patterns in text
+        # Check for RSSI patterns in text (guarded by cheap char test)
         if rssi is None:
-            m_rssi = re.search(r'RSSI[:=\s]*(-?\d+(?:\.\d+)?)', text, re.IGNORECASE)
-            if m_rssi:
-                try:
-                    rssi = float(m_rssi.group(1))
-                except ValueError:
-                    pass
-            elif re.match(r'^[0-9a-fA-F]+\s*,\s*(-?\d+(?:\.\d+)?)', text):
-                m_comma = re.match(r'^[0-9a-fA-F]+\s*,\s*(-?\d+(?:\.\d+)?)', text)
-                try:
-                    rssi = float(m_comma.group(1))
-                except ValueError:
-                    pass
+            if "r" in text or "R" in text:
+                m_rssi = _RE_RSSI.search(text)
+                if m_rssi:
+                    try:
+                        rssi = float(m_rssi.group(1))
+                    except ValueError:
+                        pass
+            if rssi is None and "," in text:
+                m_comma = _RE_COMMA_RSSI.match(text)
+                if m_comma:
+                    try:
+                        rssi = float(m_comma.group(1))
+                    except ValueError:
+                        pass
 
-        # Check for Channel hint in text
-        if channel is None:
-            m_ch = re.search(r'(?:CH|Channel)[:=\s]*(\d+)', text, re.IGNORECASE)
+        # Check for Channel hint in text (guarded by cheap char test)
+        if channel is None and ("c" in text or "C" in text):
+            m_ch = _RE_CHANNEL.search(text)
             if m_ch:
                 try:
                     channel = int(m_ch.group(1))
@@ -486,30 +584,35 @@ def parse_incoming_zmq_packet(frames: List[bytes]) -> Tuple[Optional[bytes], str
     # 2. Extract binary payload and hex representation
     first_frame = frames[0]
 
-    # Check if first frame is an ASCII hex string (e.g. from an external decoder)
+    # Check if first frame is an ASCII hex string (skip decode+regex immediately for binary b'I'/b'A{'/b'E{'/b'B{' frames)
     is_pure_ascii_hex = False
-    try:
-        first_text = first_frame.decode("ascii", errors="strict").strip()
-        hex_match = re.search(r'^([0-9a-fA-F]{4,})', first_text)
-        if hex_match:
-            cand_hex = hex_match.group(1)
-            rest = first_text[len(cand_hex):].strip()
-            if not rest or rest.upper().startswith("RSSI") or rest.startswith(","):
-                is_pure_ascii_hex = True
-                if not hex_data:
-                    hex_data = cand_hex.upper()
-                if data_bytes is None and len(cand_hex) % 2 == 0:
-                    try:
-                        data_bytes = bytes.fromhex(cand_hex)
-                    except Exception:
-                        pass
-    except (UnicodeDecodeError, ValueError):
-        is_pure_ascii_hex = False
+    if (
+        first_frame
+        and first_frame[0] in _HEX_ASCII_FIRST_BYTES
+        and not (len(first_frame) > 2 and first_frame[1] == 0x7B and first_frame[0] in (0x41, 0x45, 0x42))
+    ):
+        try:
+            first_text = first_frame.decode("ascii", errors="strict").strip()
+            hex_match = _RE_LEADING_HEX.match(first_text)
+            if hex_match:
+                cand_hex = hex_match.group(1)
+                rest = first_text[len(cand_hex):].strip()
+                if not rest or rest.upper().startswith("RSSI") or rest.startswith(","):
+                    is_pure_ascii_hex = True
+                    if not hex_data:
+                        hex_data = cand_hex.upper()
+                    if data_bytes is None and len(cand_hex) % 2 == 0:
+                        try:
+                            data_bytes = bytes.fromhex(cand_hex)
+                        except Exception:
+                            pass
+        except (UnicodeDecodeError, ValueError):
+            is_pure_ascii_hex = False
 
     if not is_pure_ascii_hex:
         # Binary data (e.g. MosFET frame starting with b'I' = 0x49)
         data_bytes = first_frame
-        if not hex_data:
+        if include_hex and not hex_data:
             hex_data = data_bytes.hex().upper()
 
     return data_bytes, hex_data, rssi, channel
@@ -524,6 +627,7 @@ class ZmqConnection:
     """
     def __init__(self, endpoint, ctx, mcast_sock, mcast_addr, stats, packet_queue):
         self.endpoint = endpoint
+        self._default_channel = _endpoint_to_default_channel(endpoint)
         self.ctx = ctx
         self.mcast_sock = mcast_sock
         self.mcast_addr = mcast_addr
@@ -624,31 +728,55 @@ class ZmqConnection:
 
     async def _read_loop(self):
         """Continuously receives messages, extracts true RSSI, and queues packets."""
+        noblock_flag = getattr(zmq, "NOBLOCK", 1) if zmq is not None else None
+        again_exc = getattr(zmq, "Again", Exception) if zmq is not None else Exception
         while self.is_running and self.sock:
             frames = await self.sock.recv_multipart()
             if not frames:
                 continue
 
-            data_bytes, hex_data, rssi, channel_hint = parse_incoming_zmq_packet(frames)
-            if data_bytes:
-                self.stats.add_packet(self.endpoint)
-                
-                # Send to packet buffer queue for cloud bursting only when uploads are active
-                if not getattr(self.stats, "upload_paused", False):
-                    await self.packet_queue.put((self.endpoint, data_bytes, hex_data, rssi, channel_hint))
-                
-                if self.mcast_sock and self.mcast_addr:
+            batch = [frames]
+            if noblock_flag is not None and not getattr(self, "_no_noblock", False):
+                for _ in range(31):
                     try:
-                        port = int(self.endpoint.split(":")[-1])
-                        ch = port - 20000 if 20000 <= port < 21000 else (port - 18000 if 18000 <= port < 19000 else 0)
-                        if channel_hint and channel_hint > 0:
-                            ch = channel_hint
-                        ch_val = max(0, min(999, ch))
-                        if rssi is not None:
-                            mcast_payload = f"CH{ch_val:03d}:RSSI={rssi:.1f}:".encode("ascii") + data_bytes
+                        more_frames = await self.sock.recv_multipart(noblock_flag)
+                        if more_frames:
+                            batch.append(more_frames)
                         else:
-                            mcast_payload = f"CH{ch_val:03d}:".encode("ascii") + data_bytes
-                        self.mcast_sock.sendto(mcast_payload, self.mcast_addr)
+                            break
+                    except again_exc:
+                        break
+                    except TypeError:
+                        self._no_noblock = True
+                        break
+
+            upload_paused = bool(getattr(self.stats, "upload_paused", False))
+            include_hex = not upload_paused
+            mcast_sock = self.mcast_sock
+            mcast_addr = self.mcast_addr
+            default_ch = self._default_channel
+
+            for msg_frames in batch:
+                data_bytes, hex_data, rssi, channel_hint = parse_incoming_zmq_packet(
+                    msg_frames, include_hex=include_hex
+                )
+                if not data_bytes:
+                    continue
+                self.stats.add_packet(self.endpoint)
+
+                # Send to packet buffer queue for cloud bursting only when uploads are active
+                if not upload_paused:
+                    await self.packet_queue.put((self.endpoint, data_bytes, hex_data, rssi, channel_hint))
+
+                if mcast_sock and mcast_addr:
+                    try:
+                        ch = channel_hint if (channel_hint and channel_hint > 0) else default_ch
+                        ch_val = 0 if ch < 0 else (999 if ch > 999 else ch)
+                        if rssi is not None:
+                            mcast_payload = (b"CH%03d:RSSI=%.1f:" % (ch_val, rssi)) + data_bytes
+                        else:
+                            mcast_payload = (b"CH%03d:" % ch_val) + data_bytes
+                        mcast_sock.sendto(mcast_payload, mcast_addr)
                     except Exception:
                         pass
 
@@ -697,6 +825,9 @@ async def cloud_burst_loop(config, stats, packet_queue):
     fernet = Fernet(enc_key.encode())
     buffer = []
     start_time = time.time()
+    _ep_channel_cache: Dict[str, int] = {}
+    _cached_sec: int = -1
+    _cached_date_str: str = ""
     sdr_regions = config.get("_sdr_regions") if isinstance(config.get("_sdr_regions"), dict) else {}
     sdr_sensors = config.get("_sdr_sensors") if isinstance(config.get("_sdr_sensors"), dict) else {}
     last_region_sync = 0.0
@@ -788,50 +919,66 @@ async def cloud_burst_loop(config, stats, packet_queue):
             continue
 
         if queue_item is not None:
-            if len(queue_item) == 5:
-                endpoint, data, hex_data, rssi, channel_hint = queue_item
-            elif len(queue_item) == 4:
-                endpoint, data, hex_data, rssi = queue_item
-                channel_hint = None
-            elif len(queue_item) == 3:
-                endpoint, data, rssi = queue_item
-                hex_data = data.hex().upper() if isinstance(data, (bytes, bytearray)) else str(data)
-                channel_hint = None
-            else:
-                endpoint, data = queue_item
-                hex_data = data.hex().upper() if isinstance(data, (bytes, bytearray)) else str(data)
-                rssi = None
-                channel_hint = None
-            
-            # Format CSV Row
-            unix_ts = time.time()
-            date_str = datetime.fromtimestamp(unix_ts).strftime('%Y-%m-%d %H:%M:%S')
-            
-            # Calculate channel based on channel hint or port
-            if channel_hint and channel_hint > 0:
-                channel = channel_hint
-            else:
+            batch_items = [queue_item]
+            # Drain any already-queued packets in one batch (up to max_packets) to avoid per-packet event-loop wakeups
+            remaining_slots = max(0, max_packets - len(buffer) - 1)
+            for _ in range(remaining_slots):
                 try:
-                    port = int(endpoint.split(":")[-1])
-                    channel = port - 20000 if 20000 <= port < 21000 else port - 18000
-                except Exception:
-                    channel = 0
-            
-            b2_code, b3_tag, banc_hex, hash_basis = classify_packet_protocol(data, hex_data, channel=channel)
-            # Deterministic cross-node 32-bit CRC32 hash across all protocols (PTC, ATCS, FRED)
-            # so independent SDR/Flux stations produce identical pkt_hash for exact-burst matching in Banc
-            pkt_hash = zlib.crc32(hash_basis) & 0xFFFFFFFF
+                    batch_items.append(packet_queue.get_nowait())
+                except asyncio.QueueEmpty:
+                    break
+            for item in batch_items:
+                if len(item) == 5:
+                    endpoint, data, hex_data, rssi, channel_hint = item
+                elif len(item) == 4:
+                    endpoint, data, hex_data, rssi = item
+                    channel_hint = None
+                elif len(item) == 3:
+                    endpoint, data, rssi = item
+                    hex_data = data.hex().upper() if isinstance(data, (bytes, bytearray)) else str(data)
+                    channel_hint = None
+                else:
+                    endpoint, data = item
+                    hex_data = data.hex().upper() if isinstance(data, (bytes, bytearray)) else str(data)
+                    rssi = None
+                    channel_hint = None
 
-            # Relay true RSSI or fallback to "NA" / 0.0 for backwards compatibility
-            if rssi is not None:
-                sig_str = f"{rssi:.1f}"
-                b1_val = f"{float(rssi):.2f}"
-            else:
-                sig_str = "NA"
-                b1_val = "0.0"
+                # Format CSV Row (cache per-second strftime to avoid repeated calendar formatting)
+                unix_ts = time.time()
+                sec_i = int(unix_ts)
+                if sec_i != _cached_sec:
+                    _cached_sec = sec_i
+                    _cached_date_str = datetime.fromtimestamp(unix_ts).strftime('%Y-%m-%d %H:%M:%S')
+                date_str = _cached_date_str
 
-            row = f"{date_str},{unix_ts},{stats.identity},{banc_hex},{channel},{sig_str},{pkt_hash},{b1_val},{b2_code},{b3_tag}"
-            buffer.append(row)
+                # Calculate channel based on channel hint or cached endpoint port
+                if channel_hint and channel_hint > 0:
+                    channel = channel_hint
+                else:
+                    channel = _ep_channel_cache.get(endpoint)
+                    if channel is None:
+                        try:
+                            port = int(endpoint.rsplit(":", 1)[-1])
+                            channel = port - 20000 if 20000 <= port < 21000 else port - 18000
+                        except Exception:
+                            channel = 0
+                        _ep_channel_cache[endpoint] = channel
+
+                b2_code, b3_tag, banc_hex, hash_basis = classify_packet_protocol(data, hex_data, channel=channel)
+                # Deterministic cross-node 32-bit CRC32 hash across all protocols (PTC, ATCS, FRED)
+                # so independent SDR/Flux stations produce identical pkt_hash for exact-burst matching in Banc
+                pkt_hash = zlib.crc32(hash_basis) & 0xFFFFFFFF
+
+                # Relay true RSSI or fallback to "NA" / 0.0 for backwards compatibility
+                if rssi is not None:
+                    sig_str = f"{rssi:.1f}"
+                    b1_val = f"{float(rssi):.2f}"
+                else:
+                    sig_str = "NA"
+                    b1_val = "0.0"
+
+                row = f"{date_str},{unix_ts},{stats.identity},{banc_hex},{channel},{sig_str},{pkt_hash},{b1_val},{b2_code},{b3_tag}"
+                buffer.append(row)
             stats.packets_in_buffer = len(buffer)
 
         # Check if we should burst
@@ -930,6 +1077,74 @@ async def local_display_loop(stats):
     except asyncio.CancelledError:
         pass
 
+_SAVED_TERMIOS_STATE = None
+_TERMIOS_ATEXIT_REGISTERED = False
+
+
+def _save_terminal_state(fd: int, old_settings, termios_mod=None) -> None:
+    global _SAVED_TERMIOS_STATE, _TERMIOS_ATEXIT_REGISTERED
+    _SAVED_TERMIOS_STATE = (fd, old_settings, termios_mod)
+    if not _TERMIOS_ATEXIT_REGISTERED:
+        try:
+            atexit.register(_restore_terminal_state)
+            _TERMIOS_ATEXIT_REGISTERED = True
+        except Exception:
+            pass
+
+
+def _restore_terminal_state() -> None:
+    global _SAVED_TERMIOS_STATE
+    st = _SAVED_TERMIOS_STATE
+    if st is None:
+        return
+    _SAVED_TERMIOS_STATE = None
+    fd, old_settings, termios_mod = st
+    try:
+        if termios_mod is None:
+            import termios as termios_mod
+        termios_mod.tcsetattr(fd, termios_mod.TCSADRAIN, old_settings)
+    except Exception:
+        pass
+    try:
+        if hasattr(sys.stdout, "isatty") and sys.stdout.isatty():
+            sys.stdout.write("\033[0m")
+            sys.stdout.flush()
+    except Exception:
+        pass
+
+
+def _toggle_flux_upload_pause(stats) -> None:
+    if hasattr(stats, "toggle_upload_pause"):
+        stats.toggle_upload_pause()
+    else:
+        stats.upload_paused = not stats.upload_paused
+        stats.cloud_last_status = "PAUSED BY USER" if stats.upload_paused else "RESUMED"
+        if stats.upload_paused:
+            stats.cloud_next_burst = "PAUSED"
+            stats.packets_in_buffer = 0
+
+
+def _request_flux_shutdown(stats) -> None:
+    try:
+        stats.quit_requested = True
+    except Exception:
+        pass
+    req_fn = getattr(stats, "request_shutdown", None)
+    if callable(req_fn):
+        req_fn()
+
+
+def _dispatch_local_line_cmd(stats, cmd: str) -> bool:
+    """Executes buffered local CLI command; returns True when quit was requested."""
+    c = (cmd or "").strip().lower()
+    if c in ("q", "quit", "exit"):
+        _request_flux_shutdown(stats)
+        return True
+    if "p" in c:
+        _toggle_flux_upload_pause(stats)
+    return False
+
+
 async def local_input_loop(stats):
     stats.local_buffer = ""
     is_tty = hasattr(sys.stdin, "isatty") and sys.stdin.isatty()
@@ -942,15 +1157,12 @@ async def local_input_loop(stats):
                     if ch in ("\r", "\n"):
                         cmd = stats.local_buffer.strip().lower()
                         stats.local_buffer = ""
-                        if 'p' in cmd:
-                            if hasattr(stats, "toggle_upload_pause"):
-                                stats.toggle_upload_pause()
-                            else:
-                                stats.upload_paused = not stats.upload_paused
-                                stats.cloud_last_status = "PAUSED BY USER" if stats.upload_paused else "RESUMED"
-                                if stats.upload_paused:
-                                    stats.cloud_next_burst = "PAUSED"
-                                    stats.packets_in_buffer = 0
+                        if _dispatch_local_line_cmd(stats, cmd):
+                            break
+                    elif ch == "\x03":
+                        stats.local_buffer = ""
+                        _request_flux_shutdown(stats)
+                        break
                     elif ch in ("\x08", "\x7f"):
                         if stats.local_buffer:
                             stats.local_buffer = stats.local_buffer[:-1]
@@ -958,18 +1170,16 @@ async def local_input_loop(stats):
                         if msvcrt.kbhit():
                             msvcrt.getwch()
                     elif ord(ch) >= 32:
-                        stats.local_buffer += ch
+                        if ch in ('q', 'Q') and not stats.local_buffer:
+                            stats.local_buffer = ""
+                            _request_flux_shutdown(stats)
+                            break
                         if ch in ('p', 'P'):
                             stats.local_buffer = ""
-                            if hasattr(stats, "toggle_upload_pause"):
-                                stats.toggle_upload_pause()
-                            else:
-                                stats.upload_paused = not stats.upload_paused
-                                stats.cloud_last_status = "PAUSED BY USER" if stats.upload_paused else "RESUMED"
-                                if stats.upload_paused:
-                                    stats.cloud_next_burst = "PAUSED"
-                                    stats.packets_in_buffer = 0
-                await asyncio.sleep(0.02)
+                            _toggle_flux_upload_pause(stats)
+                        else:
+                            stats.local_buffer += ch
+                await asyncio.sleep(0.04)
             except asyncio.CancelledError:
                 break
             except Exception:
@@ -984,6 +1194,7 @@ async def local_input_loop(stats):
             import select
             fd = sys.stdin.fileno()
             old_settings = termios.tcgetattr(fd)
+            _save_terminal_state(fd, old_settings, termios)
             try:
                 tty.setcbreak(fd)
                 cbreak_settings = termios.tcgetattr(fd)
@@ -998,20 +1209,15 @@ async def local_input_loop(stats):
                                 if ch in ("\r", "\n"):
                                     cmd = stats.local_buffer.strip().lower()
                                     stats.local_buffer = ""
-                                    if 'p' in cmd:
-                                        if hasattr(stats, "toggle_upload_pause"):
-                                            stats.toggle_upload_pause()
-                                        else:
-                                            stats.upload_paused = not stats.upload_paused
-                                            stats.cloud_last_status = "PAUSED BY USER" if stats.upload_paused else "RESUMED"
-                                            if stats.upload_paused:
-                                                stats.cloud_next_burst = "PAUSED"
-                                                stats.packets_in_buffer = 0
+                                    if _dispatch_local_line_cmd(stats, cmd):
+                                        break
                                 elif ch in ("\x08", "\x7f"):
                                     if stats.local_buffer:
                                         stats.local_buffer = stats.local_buffer[:-1]
                                 elif ch == "\x03":
-                                    sys.exit(0)
+                                    stats.local_buffer = ""
+                                    _request_flux_shutdown(stats)
+                                    break
                                 elif ch == "\x1b":
                                     while True:
                                         r_esc, _, _ = select.select([sys.stdin], [], [], 0.01)
@@ -1020,30 +1226,25 @@ async def local_input_loop(stats):
                                         else:
                                             break
                                 elif ord(ch) >= 32:
-                                    stats.local_buffer += ch
+                                    if ch in ('q', 'Q') and not stats.local_buffer:
+                                        stats.local_buffer = ""
+                                        _request_flux_shutdown(stats)
+                                        break
                                     if ch in ('p', 'P'):
                                         stats.local_buffer = ""
-                                        if hasattr(stats, "toggle_upload_pause"):
-                                            stats.toggle_upload_pause()
-                                        else:
-                                            stats.upload_paused = not stats.upload_paused
-                                            stats.cloud_last_status = "PAUSED BY USER" if stats.upload_paused else "RESUMED"
-                                            if stats.upload_paused:
-                                                stats.cloud_next_burst = "PAUSED"
-                                                stats.packets_in_buffer = 0
-                        await asyncio.sleep(0.02)
+                                        _toggle_flux_upload_pause(stats)
+                                    else:
+                                        stats.local_buffer += ch
+                        await asyncio.sleep(0.04)
                     except asyncio.CancelledError:
                         break
                     except Exception:
                         await asyncio.sleep(0.05)
             finally:
-                try:
-                    termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
-                except Exception:
-                    pass
+                _restore_terminal_state()
             return
         except Exception:
-            pass
+            _restore_terminal_state()
 
     # Fallback line-reading loop for redirected streams, pipes, and non-interactive environments
     loop = asyncio.get_running_loop() if hasattr(asyncio, "get_running_loop") else asyncio.get_event_loop()
@@ -1053,16 +1254,8 @@ async def local_input_loop(stats):
             if not line:
                 await asyncio.sleep(0.5)
                 continue
-            cmd = line.strip().lower()
-            if 'p' in cmd:
-                if hasattr(stats, "toggle_upload_pause"):
-                    stats.toggle_upload_pause()
-                else:
-                    stats.upload_paused = not stats.upload_paused
-                    stats.cloud_last_status = "PAUSED BY USER" if stats.upload_paused else "RESUMED"
-                    if stats.upload_paused:
-                        stats.cloud_next_burst = "PAUSED"
-                        stats.packets_in_buffer = 0
+            if _dispatch_local_line_cmd(stats, line):
+                break
         except asyncio.CancelledError:
             break
         except Exception:
@@ -1244,11 +1437,12 @@ async def main():
     with open(args.config, 'r') as f:
         config = json.load(f)
 
-    # Support unified config.json root structures (capture aux Latch/Fred ports before unwrapping)
+    # Support unified config.json root structures (capture aux Latch/Fred/Vox ports before unwrapping)
     aux_scan_pool: List[Tuple[str, int]] = []
     if isinstance(config, dict):
         latch_sec = config.get("latch") if isinstance(config.get("latch"), dict) else None
         fred_sec = config.get("fred") if isinstance(config.get("fred"), dict) else None
+        vox_sec = config.get("vox") if isinstance(config.get("vox"), dict) else (config.get("bell") if isinstance(config.get("bell"), dict) else None)
         if latch_sec is None or latch_sec.get("enabled", True):
             lp = int((latch_sec or {}).get("zmq_port", 18201) or 18201)
             if lp > 0:
@@ -1257,6 +1451,10 @@ async def main():
             fp = int((fred_sec or {}).get("zmq_port", 18301) or 18301)
             if fp > 0:
                 aux_scan_pool.append(("127.0.0.1", fp))
+        if vox_sec is None or vox_sec.get("enabled", True):
+            bp = int((vox_sec or {}).get("zmq_port", 18401) or 18401)
+            if bp > 0:
+                aux_scan_pool.append(("127.0.0.1", bp))
 
     # Extract optional privacy-blurred SDR reception regions & opt-in localization anchors before unwrapping
     extracted_sdr_regions: Dict[str, Any] = {}
@@ -1410,21 +1608,24 @@ async def main():
     ctx = zmq.asyncio.Context()
     active_connections = {}
     packet_queue = asyncio.Queue()
+    shutdown_event = asyncio.Event()
+    stats._shutdown_event = shutdown_event
+    bg_tasks = []
 
     # Connections
     for ep in direct_endpoints:
         active_connections[ep] = ZmqConnection(ep, ctx, mcast_sock, mcast_addr, stats, packet_queue)
 
     if scan_pool:
-        asyncio.create_task(autodiscover_loop(scan_pool, active_connections, ctx, mcast_sock, mcast_addr, stats, packet_queue))
+        bg_tasks.append(asyncio.create_task(autodiscover_loop(scan_pool, active_connections, ctx, mcast_sock, mcast_addr, stats, packet_queue)))
 
     # Auto-attach to running ApexBOSLatch (ATCS) & ApexBOSFred (EOT/HOT/DPU/RLC) ZMQ PUB ports
     filtered_aux = [(h, p) for (h, p) in aux_scan_pool if f"tcp://{h}:{p}" not in direct_endpoints]
     if filtered_aux:
-        asyncio.create_task(aux_autodiscover_loop(filtered_aux, active_connections, ctx, mcast_sock, mcast_addr, stats, packet_queue))
+        bg_tasks.append(asyncio.create_task(aux_autodiscover_loop(filtered_aux, active_connections, ctx, mcast_sock, mcast_addr, stats, packet_queue)))
 
     # Cloud Bursting Task
-    asyncio.create_task(cloud_burst_loop(config, stats, packet_queue))
+    bg_tasks.append(asyncio.create_task(cloud_burst_loop(config, stats, packet_queue)))
 
     # Start Local Display Loop if requested
     if args.display:
@@ -1441,9 +1642,9 @@ async def main():
             stats.no_tui = bool(getattr(args, "no_tui", False))
             stats.use_color = not bool(getattr(args, "no_color", False))
         stats.local_buffer = ""
-        asyncio.create_task(local_display_loop(stats))
+        bg_tasks.append(asyncio.create_task(local_display_loop(stats)))
         if not stats.no_tui:
-            asyncio.create_task(local_input_loop(stats))
+            bg_tasks.append(asyncio.create_task(local_input_loop(stats)))
 
     # UI Server
     cmd_port = config.get("command_port", 8080)
@@ -1452,11 +1653,43 @@ async def main():
     if not args.display:
         print(f"Command UI server started on 0.0.0.0:{cmd_port}. Use 'nc <IP_ADDRESS> {cmd_port}' to view stats.")
 
-    async with server:
-        await server.serve_forever()
+    srv_task = asyncio.ensure_future(server.serve_forever())
+    stop_task = asyncio.ensure_future(shutdown_event.wait())
+    try:
+        done, pending = await asyncio.wait(
+            [srv_task, stop_task],
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        for pt in pending:
+            pt.cancel()
+            try:
+                await pt
+            except (asyncio.CancelledError, Exception):
+                pass
+    finally:
+        for t in bg_tasks:
+            if t is not None and not t.done():
+                t.cancel()
+        if bg_tasks:
+            await asyncio.gather(*bg_tasks, return_exceptions=True)
+        for conn in list(active_connections.values()):
+            for ct in (getattr(conn, "supervisor_task", None), getattr(conn, "monitor_task", None)):
+                if ct is not None and not ct.done():
+                    ct.cancel()
+        server.close()
+        try:
+            await server.wait_closed()
+        except Exception:
+            pass
+        try:
+            mcast_sock.close()
+        except Exception:
+            pass
+        _restore_terminal_state()
 
 if __name__ == "__main__":
     _flux_vt_ok = False
+    _flux_shut_down_clean = False
     try:
         try:
             import config_loader as _cfg_term
@@ -1466,8 +1699,13 @@ if __name__ == "__main__":
         if sys.platform == 'win32':
             asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
         asyncio.run(main())
+        _flux_shut_down_clean = True
     except KeyboardInterrupt:
-        if _flux_vt_ok:
+        _flux_shut_down_clean = True
+    finally:
+        _restore_terminal_state()
+    if _flux_shut_down_clean:
+        if _flux_vt_ok and "--display" in sys.argv and "--no-tui" not in sys.argv:
             sys.stdout.write("\033[2J\033[H")
             sys.stdout.flush()
         print("\nApexBOSFlux shut down successfully.")

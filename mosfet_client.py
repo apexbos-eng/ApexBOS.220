@@ -57,6 +57,17 @@ if not hasattr(asyncio, "create_task"):
     asyncio.create_task = asyncio.ensure_future
 
 if not hasattr(asyncio, "run") or getattr(asyncio.run, "_is_compat", False):
+    def _compat_cancel_pending(target_loop):
+        try:
+            all_t = asyncio.Task.all_tasks(loop=target_loop) if hasattr(asyncio, "Task") else ()
+            pending = [t for t in all_t if not t.done()]
+            for t in pending:
+                t.cancel()
+            if pending:
+                target_loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+        except Exception:
+            pass
+
     def _compat_asyncio_run(coro):
         try:
             loop = asyncio.get_event_loop()
@@ -68,13 +79,52 @@ if not hasattr(asyncio, "run") or getattr(asyncio.run, "_is_compat", False):
                 asyncio.set_event_loop(new_loop)
                 return new_loop.run_until_complete(coro)
             finally:
+                _compat_cancel_pending(new_loop)
                 try:
                     new_loop.close()
                 finally:
                     asyncio.set_event_loop(loop if (loop is not None and not loop.is_closed()) else None)
-        return loop.run_until_complete(coro)
+        try:
+            return loop.run_until_complete(coro)
+        finally:
+            _compat_cancel_pending(loop)
     _compat_asyncio_run._is_compat = True
     asyncio.run = _compat_asyncio_run
+
+if not hasattr(asyncio, "all_tasks") and hasattr(asyncio, "Task") and hasattr(asyncio.Task, "all_tasks"):
+    asyncio.all_tasks = lambda loop=None: {t for t in asyncio.Task.all_tasks(loop=loop) if not t.done()}
+
+_async_srv_cls = getattr(asyncio, "Server", None) or (getattr(asyncio, "base_events", None) and getattr(asyncio.base_events, "Server", None))
+if _async_srv_cls is not None:
+    if not hasattr(_async_srv_cls, "wait_closed"):
+        async def _compat_srv_wait_closed(self):
+            await asyncio.sleep(0)
+        _async_srv_cls.wait_closed = _compat_srv_wait_closed
+    if not hasattr(_async_srv_cls, "serve_forever"):
+        async def _compat_srv_serve_forever(self):
+            loop = getattr(self, "_loop", None) or asyncio.get_event_loop()
+            fut = loop.create_future()
+            try:
+                await fut
+            except asyncio.CancelledError:
+                self.close()
+                await self.wait_closed()
+        _async_srv_cls.serve_forever = _compat_srv_serve_forever
+    if not hasattr(_async_srv_cls, "__aenter__"):
+        async def _compat_srv_aenter(self):
+            return self
+        _async_srv_cls.__aenter__ = _compat_srv_aenter
+    if not hasattr(_async_srv_cls, "__aexit__"):
+        async def _compat_srv_aexit(self, *exc):
+            self.close()
+            await self.wait_closed()
+        _async_srv_cls.__aexit__ = _compat_srv_aexit
+
+_async_sw_cls = getattr(asyncio, "StreamWriter", None) or (getattr(asyncio, "streams", None) and getattr(asyncio.streams, "StreamWriter", None))
+if _async_sw_cls is not None and not hasattr(_async_sw_cls, "wait_closed"):
+    async def _compat_sw_wait_closed(self):
+        await asyncio.sleep(0)
+    _async_sw_cls.wait_closed = _compat_sw_wait_closed
 
 # ---------------------------------------------------------------------------
 # Identity Generation & IPv4/IPv6 Host Helpers
@@ -1820,12 +1870,10 @@ class MulticastClient:
                 pass
         return ips
 
-    async def listen(self):
-        """An asynchronous generator that yields raw packet bytes as they arrive."""
-        loop = asyncio.get_running_loop()
+    async def _start_multicast_endpoint(self, loop):
+        """Creates and joins the high-throughput UDP multicast endpoint."""
         queue = asyncio.Queue()
-        
-        # Setup socket
+
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
         try:
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -1844,7 +1892,7 @@ class MulticastClient:
             sock.bind(('', self.port))
         except OSError:
             sock.bind((self.group, self.port))
-            
+
         # 1. Join discovered active physical interfaces first
         for ip in self._discover_interfaces():
             try:
@@ -1866,17 +1914,39 @@ class MulticastClient:
             sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreq_any)
         except OSError:
             pass
-        
-        # Create datagram endpoint
-        transport, protocol = await loop.create_datagram_endpoint(
+
+        transport, _ = await loop.create_datagram_endpoint(
             lambda: _MulticastProtocol(queue),
             sock=sock
         )
-        
+        return queue, transport
+
+    async def listen(self):
+        """An asynchronous generator that yields raw packet bytes as they arrive."""
+        loop = asyncio.get_running_loop()
+        queue, transport = await self._start_multicast_endpoint(loop)
         try:
             while True:
                 data, addr = await queue.get()
                 yield data, addr
+        finally:
+            transport.close()
+
+    async def listen_batches(self, max_batch: int = 128):
+        """Asynchronous generator draining up to max_batch queued datagrams per wakeup."""
+        loop = asyncio.get_running_loop()
+        queue, transport = await self._start_multicast_endpoint(loop)
+        limit = max(1, int(max_batch or 128))
+        try:
+            while True:
+                first = await queue.get()
+                batch = [first]
+                while len(batch) < limit:
+                    try:
+                        batch.append(queue.get_nowait())
+                    except asyncio.QueueEmpty:
+                        break
+                yield batch
         finally:
             transport.close()
 

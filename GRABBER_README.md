@@ -275,9 +275,9 @@ Reference guide matching the fields shown in [`GrabberMainScreen.png`](images/Gr
 
 ### 1. Header Bar
 ```
-ApexBOSGrabber (v26.1127.14) | Elapsed: 00:04:12 | SDR: PIPE | Rate: 960000 S/s [AUTO] | Gain: AGC | Bias: ON | PPM: 6 | Err: 8 | Center: 220.4875 MHz
+ApexBOSGrabber (v26.1205.10) | Elapsed: 00:04:12 | SDR: PIPE | Rate: 960000 S/s [AUTO] | Gain: AGC | Bias: ON | PPM: 6 | Err: 8 | Center: 220.4875 MHz
 ```
-- **`v26.1127.14`**: Active unified ApexBOS release version (from `version.py`).
+- **`v26.1205.10`**: Active unified ApexBOS release version (from `version.py`).
 - **`Elapsed: 00:04:12`**: Elapsed execution time since Grabber launched (`HH:MM:SS`).
 - **`SDR: PIPE`**: Active ingestion mode (`PIPE`, `TCP`, `RTLSDR`, `RSPTCP`, `SOAPY`, or `STDIN`).
 - **`Rate: 960000 S/s [AUTO]`**: Hardware sampling rate. `[AUTO]` denotes that Grabber automatically expanded the sample rate from 192 kS/s to 960 kS/s to span all requested channels.
@@ -287,16 +287,16 @@ ApexBOSGrabber (v26.1127.14) | Elapsed: 00:04:12 | SDR: PIPE | Rate: 960000 S/s 
 - **`Err: 8`**: Active maximum unique word Hamming bit error tolerance (`-E`, modifiable on-the-fly via `e <err>`).
 - **`Center: 220.4875 MHz`**: Tuner RF local oscillator center frequency.
 
-### 2. I/Q Flow & Global Metrics
+### 2. I/Q Flow & Global Metrics (`v26.1205.10` Optimizations)
 ```
-I/Q Flow: Reader 1,165,352,000 S (2222.73 MB, 7874 chunks) | Workers Demod: 3,611,200,000 S (24400 banks)
+I/O Flow: [RECEIVING SDR I/Q] PIPE @ 0.960 MS/s (2222.7 MB buffered)
 Bursts: 938895  Pending Banks: 6  Peak RSSI: 1.5 dBFS  Packets: 15518  PPM: 693 (Raw: 13,753)  Dropped: 0
 Channels (8 active, 7 base*): 101*, 102*, 113*, 114*, 125*, 126*, 127*, 131
 Channel AFC Offsets (Δf) : [DISABLED - Offsets 0Hz] (use 'afc on' to enable)
 Avg Packet Freq Offset (Δf) : +24.5 Hz [OPTIMAL: |Δf| < 100 Hz] | Auto-PPM: ON (7s check)
 ```
-- **`I/Q Flow: Reader`**: Samples received, total megabytes read, and chunk blocks dispatched by the ingestion reader process.
-- **`Workers Demod`**: Cumulative samples and sample banks processed across all worker child processes.
+- **`I/O Flow: [RECEIVING SDR I/Q]`**: Streamlined SDR ingestion status (updated every 2 seconds) confirming live sample delivery from the tuner without cluttering the dashboard. When paused or starved, displays `[WAITING FOR SDR DATA]`.
+- **`Pending Banks` & Dynamic Sample-Rate Minimizing**: Grabber continuously computes the **minimum possible SDR sample rate** spanning all currently selected channels whenever channels are added or removed, while keeping lossless IQ burst buffering with graceful **`MemoryError` recovery**, cooperative CPU yielding (`_set_low_worker_priority`), `0.5s` TIU UI refresh cadence, and restored original RF filter sensitivity so host systems remain responsive without dropping packets.
 - **`Bursts: 938895`**: Total RF carrier bursts detected across all monitored channels.
 - **`Pending Banks: 6`**: Number of I/Q banks buffered in worker IPC queues. Green ($\le 4$) indicates real-time processing; yellow/red indicates worker backlog.
 - **`Peak RSSI: 1.5 dBFS`**: Maximum burst signal strength observed within the dynamic 60-second sliding window. Values $\ge 0.0\text{ dBFS}$ (such as `1.5 dBFS`) indicate ADC digital clipping/saturation caused by tuner gain being set too high, triggering an immediate high-visibility red `[CLIPPING: Gain may be set too high!]` alert. When gain is adjusted with `g <gain>` or auto-tuning, peak RSSI tracking is immediately reset to `-100.0 dBFS` across all worker processes. See [Troubleshooting ADC Clipping & Persistent Positive dBFS Alerts](#troubleshooting-adc-clipping--persistent-positive-dbfs-alerts) for step-by-step resolution.

@@ -70,6 +70,7 @@ Key Features:
 
 import argparse
 import collections
+import gc
 import json
 import math
 import multiprocessing
@@ -92,6 +93,17 @@ from typing import Optional, Tuple, Dict, Any, List
 PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
+
+# Prevent BLAS/OpenMP thread oversubscription across multi-process demod workers
+# so heavy NumPy operations never starve the OS compositor or input threads.
+for _blas_env in (
+    "OMP_NUM_THREADS",
+    "OPENBLAS_NUM_THREADS",
+    "MKL_NUM_THREADS",
+    "VECLIB_MAXIMUM_THREADS",
+    "NUMEXPR_NUM_THREADS",
+):
+    os.environ.setdefault(_blas_env, "1")
 
 # ---------------------------------------------------------------------------
 # Dependency Verification & Missing Package Detection
@@ -509,9 +521,8 @@ def calculate_required_sample_rate(
     wideband_active: bool = False,
 ) -> int:
     """
-    Computes the minimum 192 kS/s-aligned SDR sample rate that accommodates all channels
-    in channel_list inside +/-44% of Nyquist (leaving generous analog/digital anti-alias
-    edge margin so edge channels do not fold or snap to a narrow sub-cluster).
+    Computes the absolute minimum 192 kS/s-aligned SDR sample rate that fits all channels
+    in channel_list inside +/-44% of Nyquist around the optimal DC-offset-safe center frequency.
     """
     sk = str(stream_kind or "rtlsdr").strip().lower()
     if is_sdrplay or sk == "rsptcp":
@@ -528,29 +539,33 @@ def calculate_required_sample_rate(
         max_hw = max(int(base_rate or DEFAULT_SAMPLE_RATE), RTLSDR_MAX_SAFE_SAMPLE_RATE)
 
     base_r = max(DEFAULT_SAMPLE_RATE, int(base_rate or DEFAULT_SAMPLE_RATE))
-    span = 0
-    if channel_list:
-        freqs = [itc_channel_frequency(c) for c in channel_list]
-        span = max(freqs) - min(freqs)
+    floor_rate = max(base_r, min_hw)
+    if wideband_active:
+        floor_rate = max(floor_rate, int(CHROMA_WIDEBAND_RATE))
+    if floor_rate % 192000 != 0:
+        floor_rate = int(math.ceil(floor_rate / 192000.0) * 192000)
+
+    if not channel_list:
+        return min(floor_rate, max_hw)
 
     if sk == "stdin":
+        freqs = [itc_channel_frequency(c) for c in channel_list]
+        span = max(freqs) - min(freqs)
         if span + 50000 > base_r:
             needed = int(math.ceil((span + 50000) / 192000.0) * 192000)
         else:
             needed = base_r
-    else:
-        if span > 0:
-            padded_span = max(span + 160000, int(math.ceil(span / (2.0 * PASSBAND_SAFE_HALF_RATIO))))
-            needed = int(math.ceil(padded_span / 192000.0) * 192000)
-        else:
-            needed = min_hw
+        if wideband_active:
+            needed = max(needed, int(CHROMA_WIDEBAND_RATE))
+        return needed
 
-    target = max(base_r, needed, min_hw)
-    if wideband_active:
-        target = max(target, int(CHROMA_WIDEBAND_RATE))
-    if target % 192000 != 0:
-        target = int(math.ceil(target / 192000.0) * 192000)
-    return min(target, max_hw)
+    cand = min(floor_rate, max_hw)
+    while cand < max_hw:
+        opt_cf = calculate_optimal_center_freq(channel_list, max_bandwidth=cand)
+        if channels_fit_in_passband(channel_list, opt_cf, cand):
+            return cand
+        cand += 192000
+    return max_hw
 
 
 def _parse_channel_token(raw_token) -> Tuple[Optional[int], bool]:
@@ -2811,6 +2826,26 @@ def safe_queue_size(q, default: int = 0) -> int:
 # ---------------------------------------------------------------------------
 # Worker Demodulator Process
 # ---------------------------------------------------------------------------
+def _set_low_worker_priority():
+    """Lower demod worker CPU scheduling priority so OS desktop, mouse, and I/Q reader stay responsive."""
+    try:
+        if os.name == "nt":
+            import ctypes
+            BELOW_NORMAL_PRIORITY_CLASS = 0x00004000
+            k32 = ctypes.windll.kernel32
+            k32.SetPriorityClass(k32.GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS)
+        else:
+            if hasattr(os, "nice"):
+                os.nice(15)
+            sched_set = getattr(os, "sched_setscheduler", None)
+            sched_batch = getattr(os, "SCHED_BATCH", None)
+            sched_param = getattr(os, "sched_param", None)
+            if sched_set is not None and sched_batch is not None and sched_param is not None:
+                sched_set(0, sched_batch, sched_param(0))
+    except Exception:
+        pass
+
+
 def native_demod_worker(
     worker_index: int,
     zmq_bind_port: int,
@@ -2842,6 +2877,8 @@ def native_demod_worker(
         signal.signal(signal.SIGINT, signal.SIG_IGN)
     except (ValueError, AttributeError):
         pass
+
+    _set_low_worker_priority()
 
     import zmq
 
@@ -3002,24 +3039,32 @@ def native_demod_worker(
 
             # 3. Channelize and demodulate across assigned channels with per-channel frequency offset compensation
             nyquist_guard_hz = channelizer.input_rate * 0.485
-            for ch in active_channels:
+            n_chans_assigned = len(active_channels)
+            for ch_idx, ch in enumerate(active_channels):
                 # Strict Nyquist guard: never alias-decode an out-of-band channel onto another channel
                 if abs(itc_channel_frequency(ch) - current_center_freq) > nyquist_guard_hz:
                     continue
                 ch_df = channel_freq_offsets.get(ch, 0.0) if afc_enabled else 0.0
-                y_fr, y_hr = channelizer.channelize(
-                    raw_bank, current_center_freq, ch, ch_freq_offset_hz=ch_df, sample_format=sample_format
-                )
+                try:
+                    y_fr, y_hr = channelizer.channelize(
+                        raw_bank, current_center_freq, ch, ch_freq_offset_hz=ch_df, sample_format=sample_format
+                    )
 
-                # Maintain rolling buffer (expanded to 500ms FR / 600ms HR to capture long bursts up to 350+ bytes across chunks)
-                full_fr = np.concatenate([channel_buffers_fr.get(ch, np.zeros(0, dtype=np.complex64)), y_fr])
-                full_hr = np.concatenate([channel_buffers_hr.get(ch, np.zeros(0, dtype=np.complex64)), y_hr])
-                if len(full_fr) > 96000:
-                    full_fr = full_fr[-96000:]
-                if len(full_hr) > 57600:
-                    full_hr = full_hr[-57600:]
-                channel_buffers_fr[ch] = full_fr
-                channel_buffers_hr[ch] = full_hr
+                    # Maintain rolling buffer (expanded to 500ms FR / 600ms HR to capture long bursts up to 350+ bytes across chunks)
+                    full_fr = np.concatenate([channel_buffers_fr.get(ch, np.zeros(0, dtype=np.complex64)), y_fr])
+                    full_hr = np.concatenate([channel_buffers_hr.get(ch, np.zeros(0, dtype=np.complex64)), y_hr])
+                    if len(full_fr) > 96000:
+                        full_fr = full_fr[-96000:]
+                    if len(full_hr) > 57600:
+                        full_hr = full_hr[-57600:]
+                    channel_buffers_fr[ch] = full_fr
+                    channel_buffers_hr[ch] = full_hr
+                except MemoryError:
+                    # Gracefully shed old burst history on memory pressure without crashing worker
+                    channel_buffers_fr.clear()
+                    channel_buffers_hr.clear()
+                    gc.collect()
+                    continue
 
                 # Test both Full-Rate (192 k, sps=12) and Half-Rate (96 k, sps=12)
                 rate_modes = [
@@ -3038,8 +3083,8 @@ def native_demod_worker(
                     if burst_rssi > peak_burst_rssi:
                         peak_burst_rssi = burst_rssi
 
-                    # Load shedding only when queue backlog is near full (> 15) and burst is at noise floor (< -65 dBFS)
-                    if queue_backlog > 15 and burst_rssi < -65.0:
+                    # Load shedding only when deep queue backlog nears capacity (> 72) and burst is at noise floor (< -65 dBFS)
+                    if queue_backlog > 72 and burst_rssi < -65.0:
                         total_dropped_bursts += 1
                         continue
 
@@ -3242,9 +3287,19 @@ def native_demod_worker(
                                 "filtered": is_filtered_out,
                             })
 
+                # Cooperative CPU yield between channels when queue has ample headroom
+                if n_chans_assigned > 1 and ch_idx + 1 < n_chans_assigned and queue_backlog <= 16:
+                    time.sleep(0.002)
+
+            # Yield CPU time to OS / UI / SDR reader while queue backlog stays well below overflow
+            if queue_backlog <= 16:
+                time.sleep(0.012)
+            elif queue_backlog <= 48:
+                time.sleep(0.004)
+
             # Periodic worker metrics report with deltas for sliding window
             now = time.time()
-            if now - last_metrics_time >= 0.5:
+            if now - last_metrics_time >= 1.0:
                 delta_sync = total_sync_detected - last_reported_sync
                 delta_hdr_g = total_headers_good - last_reported_hdr_g
                 delta_hdr_b = total_headers_bad - last_reported_hdr_b
@@ -3364,6 +3419,8 @@ def sdr_stream_reader_worker(
     total_iq_samples = 0
     total_iq_bytes = 0
     total_chunks = 0
+    last_reported_chunks = 0
+    last_rx_ts = 0.0
     last_reader_report_time = time.time()
 
     # Optional gated XPUB spectrum tap for ApexBOSChroma (0% load when unsubscribed)
@@ -3604,17 +3661,23 @@ def sdr_stream_reader_worker(
             total_iq_bytes += chunk_len
             total_iq_samples += chunk_len // bytes_per_sample
             total_chunks += 1
+            now_t = time.time()
+            last_rx_ts = now_t
 
-            bank_rssi = compute_signal_power_dbfs(raw_chunk, sample_format=sample_format)
+            # Compute chunk RMS power ONLY when Chroma IQ tap has active subscribers
+            if chroma_xpub is not None and chroma_subs > 0:
+                bank_rssi = compute_signal_power_dbfs(raw_chunk, sample_format=sample_format)
+            else:
+                bank_rssi = -100.0
 
-            # Fan out to worker queues with automatic backlog drain (tagged with rate, center_freq, sample_format)
+            # Fan out to worker queues with deep lossless buffering & MemoryError guard
             tagged_bank = (raw_chunk, bank_rssi, cur_sample_rate, center_freq, sample_format)
             for q in worker_queues:
                 try:
-                    if q.qsize() > 6:
-                        while q.qsize() > 2:
+                    if q.qsize() > 80:
+                        while q.qsize() > 56:
                             try:
-                                q.get_nowait()  # Drain stale backlog to keep pipeline real-time
+                                q.get_nowait()  # Drain stale backlog only near queue capacity
                             except queue.Empty:
                                 break
                 except (NotImplementedError, AttributeError, OSError):
@@ -3623,19 +3686,28 @@ def sdr_stream_reader_worker(
                 try:
                     q.put_nowait(tagged_bank)
                 except queue.Full:
-                    # On platforms like macOS where qsize() raises NotImplementedError, or under sudden burst saturation,
-                    # drain oldest banks to ensure pipeline remains strictly real-time
+                    # On platforms where qsize() is unsupported or under deep backlog, drain oldest banks
                     try:
-                        for _ in range(4):
+                        for _ in range(8):
                             q.get_nowait()
                     except queue.Empty:
                         pass
                     try:
                         q.put_nowait(tagged_bank)
-                    except queue.Full:
+                    except (queue.Full, MemoryError):
                         pass
-
-            now_t = time.time()
+                except MemoryError:
+                    # Gracefully recover from out-of-memory while buffering bursts
+                    try:
+                        for _ in range(16):
+                            q.get_nowait()
+                    except queue.Empty:
+                        pass
+                    gc.collect()
+                    try:
+                        q.put_nowait(tagged_bank)
+                    except Exception:
+                        pass
 
             # Gated non-blocking Chroma IQ snapshot tap (~26 Hz max, strictly skipped if no subscriber)
             if chroma_xpub is not None and chroma_subs > 0 and (now_t - last_chroma_send) >= 0.036:
@@ -3663,13 +3735,20 @@ def sdr_stream_reader_worker(
                 except Exception:
                     pass
 
-            if now_t - last_reader_report_time >= 0.5:
-                metrics_queue.put({
-                    "type": "reader_report",
-                    "samples_read": total_iq_samples,
-                    "bytes_read": total_iq_bytes,
-                    "chunks_read": total_chunks,
-                })
+            if now_t - last_reader_report_time >= 2.0:
+                is_rx = total_chunks > last_reported_chunks
+                last_reported_chunks = total_chunks
+                try:
+                    metrics_queue.put({
+                        "type": "reader_report",
+                        "samples_read": total_iq_samples,
+                        "bytes_read": total_iq_bytes,
+                        "chunks_read": total_chunks,
+                        "receiving": is_rx,
+                        "last_rx_ts": last_rx_ts,
+                    })
+                except MemoryError:
+                    gc.collect()
                 last_reader_report_time = now_t
 
     except KeyboardInterrupt:
@@ -3799,7 +3878,7 @@ class TerminalCommandListener(threading.Thread):
                             with self._lock:
                                 self._buffer += ch
                     else:
-                        time.sleep(0.02)
+                        time.sleep(0.05)
                 except (EOFError, KeyboardInterrupt):
                     break
                 except Exception:
@@ -3823,7 +3902,7 @@ class TerminalCommandListener(threading.Thread):
 
                     while not self.shutdown_flag.is_set():
                         try:
-                            rlist, _, _ = select.select([sys.stdin], [], [], 0.05)
+                            rlist, _, _ = select.select([sys.stdin], [], [], 0.15)
                             if not rlist:
                                 continue
                             ch = sys.stdin.read(1)
@@ -4256,6 +4335,11 @@ class ApexBOSGrabberApplication:
 
         self.center_freq = calculate_optimal_center_freq(self.channels, max_bandwidth=self.sample_rate)
         self.base_sample_rate = int(self.sample_rate)
+        self._dynamic_min_base_rate = (
+            int(self.sample_rate)
+            if (self.stream_kind == "stdin" and cli_args.rate != DEFAULT_SAMPLE_RATE)
+            else DEFAULT_SAMPLE_RATE
+        )
         self.chroma_port = int(getattr(cli_args, "chroma_port", DEFAULT_CHROMA_IQ_PORT) or 0)
         self.ctrl_port = int(getattr(cli_args, "ctrl_port", DEFAULT_CHROMA_CTRL_PORT) or 0)
         self.wideband_active = False
@@ -4301,13 +4385,15 @@ class ApexBOSGrabberApplication:
         self.shutdown_flag = multiprocessing.Event()
         self.metrics_queue = multiprocessing.Queue()
         self.reader_ctrl_queue = multiprocessing.Queue()
-        self.worker_data_queues = [multiprocessing.Queue(maxsize=30) for _ in range(self.worker_count)]
+        self.worker_data_queues = [multiprocessing.Queue(maxsize=96) for _ in range(self.worker_count)]
         self.worker_ctrl_queues = [multiprocessing.Queue() for _ in range(self.worker_count)]
 
         # Reader metrics state
         self.reader_samples_read = 0
         self.reader_bytes_read = 0
         self.reader_chunks_read = 0
+        self.reader_receiving = False
+        self.reader_last_rx_ts = 0.0
 
         # Sliding window error rate deltas
         self.rolling_deltas = collections.deque()
@@ -4984,10 +5070,9 @@ class ApexBOSGrabberApplication:
         return dropped
 
     def _update_pipeline_channels(self):
-        # Stability rule: if all monitored channels already sit comfortably inside the
-        # active SDR capture passband (+/-44% of Nyquist), NEVER retune center_freq or
-        # sample_rate. Avoiding unnecessary LO/rate retunes eliminates waterfall shifts,
-        # stale-IQ transients, and moving IF/alias images when toggling in-band channels.
+        # Dynamically recalculate the absolute minimum sample rate needed to cover the
+        # current active channel list on every channel-list change, while avoiding
+        # unnecessary LO retuning when an in-band interior channel is toggled at the same rate.
         is_sdrplay_hw = bool(getattr(self, "_is_sdrplay_hw", False)) or (
             self.stream_kind == "rsptcp"
             or (self.stream_kind == "soapy" and "sdrplay" in str(getattr(self, "soapy_args", "")).lower())
@@ -4995,24 +5080,32 @@ class ApexBOSGrabberApplication:
         cur_rate = int(self.sample_rate)
         cur_freq = int(self.center_freq)
 
-        if channels_fit_in_passband(self.channels, cur_freq, cur_rate):
-            target_rate = cur_rate
-            new_freq = cur_freq
-        else:
-            # An edge channel sits outside the current passband: expand sample rate in
-            # 192 kS/s steps (up to hardware limit) so all channels fit with anti-alias margin.
-            req_rate = calculate_required_sample_rate(
-                self.channels,
-                getattr(self, "base_sample_rate", cur_rate),
-                stream_kind=self.stream_kind,
-                is_sdrplay=is_sdrplay_hw,
-                wideband_active=bool(self.wideband_active),
-            )
-            target_rate = max(cur_rate, req_rate)
+        min_base = int(getattr(self, "_dynamic_min_base_rate", DEFAULT_SAMPLE_RATE))
+        req_rate = calculate_required_sample_rate(
+            self.channels,
+            min_base,
+            stream_kind=self.stream_kind,
+            is_sdrplay=is_sdrplay_hw,
+            wideband_active=bool(self.wideband_active),
+        )
+
+        if self.stream_kind != "stdin" and req_rate != cur_rate:
+            target_rate = int(req_rate)
             if self.wideband_active and channels_fit_in_passband(self.channels, 221000000, target_rate):
                 new_freq = 221000000
             else:
                 new_freq = calculate_optimal_center_freq(self.channels, max_bandwidth=target_rate)
+        elif channels_fit_in_passband(self.channels, cur_freq, cur_rate):
+            target_rate = cur_rate
+            new_freq = cur_freq
+        else:
+            target_rate = max(cur_rate, int(req_rate))
+            if self.wideband_active and channels_fit_in_passband(self.channels, 221000000, target_rate):
+                new_freq = 221000000
+            else:
+                new_freq = calculate_optimal_center_freq(self.channels, max_bandwidth=target_rate)
+
+        self.rate_auto_scaled = (target_rate != min_base)
 
         rate_changed = (target_rate != cur_rate)
         freq_changed = (new_freq != cur_freq)
@@ -5024,12 +5117,6 @@ class ApexBOSGrabberApplication:
                 "rate": self.sample_rate,
                 "freq": self.center_freq,
             })
-            for q in self.worker_ctrl_queues:
-                q.put({
-                    "cmd": "set_rate",
-                    "rate": self.sample_rate,
-                    "center_freq": self.center_freq,
-                })
         elif freq_changed:
             self.center_freq = int(new_freq)
             self.reader_ctrl_queue.put({"cmd": "set_freq", "freq": self.center_freq})
@@ -5041,6 +5128,12 @@ class ApexBOSGrabberApplication:
                 "channels": b,
                 "center_freq": self.center_freq,
             })
+            if rate_changed:
+                self.worker_ctrl_queues[i].put({
+                    "cmd": "set_rate",
+                    "rate": self.sample_rate,
+                    "center_freq": self.center_freq,
+                })
         self._push_chroma_meta()
 
     def _chroma_meta_snapshot(self) -> Dict[str, Any]:
@@ -5259,7 +5352,7 @@ class ApexBOSGrabberApplication:
 
     def process_metrics(self):
         """Processes all pending IPC messages from worker and reader queues."""
-        while not self.metrics_queue.empty():
+        while True:
             try:
                 m = self.metrics_queue.get_nowait()
                 m_type = m.get("type")
@@ -5319,6 +5412,8 @@ class ApexBOSGrabberApplication:
                     self.reader_samples_read = m.get("samples_read", 0)
                     self.reader_bytes_read = m.get("bytes_read", 0)
                     self.reader_chunks_read = m.get("chunks_read", 0)
+                    self.reader_receiving = bool(m.get("receiving", self.reader_chunks_read > 0))
+                    self.reader_last_rx_ts = float(m.get("last_rx_ts", 0.0) or 0.0)
 
                 elif m_type == "packet_event":
                     self.total_packets += 1
@@ -5719,7 +5814,7 @@ class ApexBOSGrabberApplication:
                             flush=True,
                         )
 
-                time.sleep(0.05)
+                self.shutdown_flag.wait(0.5)
 
         except KeyboardInterrupt:
             pass
@@ -5866,12 +5961,26 @@ class ApexBOSGrabberApplication:
         )
         lines.append(self.colorize(COLOR_CYAN + COLOR_BOLD, "=" * 80))
 
-        # Overall summary lines
-        lines.append(
-            f" I/Q Flow: Reader {self.colorize(COLOR_WHITE + COLOR_BOLD, f'{self.reader_samples_read:,}')} S "
-            f"({self.reader_bytes_read / (1024*1024):.2f} MB, {self.reader_chunks_read} chunks) | "
-            f"Workers Demod: {self.colorize(COLOR_GREEN + COLOR_BOLD, f'{total_worker_samples:,}')} S ({total_worker_banks} banks)"
+        # Minimal SDR I/O Flow indicator (updated every ~2s from reader process)
+        is_rx_active = (
+            getattr(self, "reader_chunks_read", 0) > 0
+            and (
+                getattr(self, "reader_receiving", False)
+                or (current_time - float(getattr(self, "reader_last_rx_ts", 0.0) or 0.0)) < 5.0
+            )
         )
+        if is_rx_active:
+            io_status = self.colorize(COLOR_GREEN + COLOR_BOLD, "RECEIVING SDR I/Q")
+            mb_read = float(getattr(self, "reader_bytes_read", 0) or 0) / (1024.0 * 1024.0)
+            lines.append(
+                f" I/O Flow: [{io_status}] {self.stream_kind.upper()} @ {self.sample_rate / 1e6:.3f} MS/s "
+                f"({mb_read:.1f} MB buffered)"
+            )
+        else:
+            io_status = self.colorize(COLOR_YELLOW + COLOR_BOLD, "WAITING FOR SDR DATA")
+            lines.append(
+                f" I/O Flow: [{io_status}] {self.stream_kind.upper()} @ {self.sample_rate / 1e6:.3f} MS/s"
+            )
         if is_clipping:
             rssi_color = COLOR_RED + COLOR_BOLD
             rssi_str = f"{self.peak_rssi:.1f} dBFS [CLIPPING: Gain may be set too high!]"

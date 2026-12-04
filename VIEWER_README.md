@@ -41,6 +41,8 @@ Built on Pygame with hardware-accelerated and CPU-fallback SDL2 rendering, the V
    - [Element Details Inspector & Raw Hex (`ViewerElementInspector.png`)](#element-details-inspector--raw-hex-viewerelementinspectorpng)
    - [Geographical Coverage Map Overlay (`ViewerCoverageMap.png`)](#geographical-coverage-map-overlay-viewercoveragemappng)
    - [Banc Cloud Coverage Map Modal (`ViewerBancCoverageModal.png`)](#banc-cloud-coverage-map-modal-viewerbanccoveragemodalpng)
+   - [WIU & CTC Research Panels and Timeline (`ViewerWiuResearchAndTimeline.png`)](#wiu--ctc-research-panels-and-timeline-viewerwiuresearchandtimelinepng)
+   - [Observed Signal & Train Discovery Modal (`ViewerObservedTrainModal.png`)](#observed-signal--train-discovery-modal-viewerobservedtrainmodalpng)
    - [DVR Replay & Timeline Scrubbing (`ViewerDVRReplay.png`)](#dvr-replay--timeline-scrubbing-viewerdvrreplaypng)
 3. [Track Layout & Signal Head Visualization](#track-layout--signal-head-visualization)
    - [Color States: Clear, Route-Authorized, Occupied & Stale](#color-states-clear-route-authorized-occupied--stale)
@@ -65,7 +67,8 @@ Built on Pygame with hardware-accelerated and CPU-fallback SDL2 rendering, the V
    - [Interactive Tile-Cached Coverage Map ('m')](#interactive-tile-cached-coverage-map-m)
    - [Banc Cloud Station Coverage Modal ('b')](#banc-cloud-station-coverage-modal-b)
    - [DVR Playback Controls: Pause, Step & Live Resumption](#dvr-playback-controls-pause-step--live-resumption)
-   - [Auxiliary Panels: Packet Scroller, WIU Table & Chat](#auxiliary-panels-packet-scroller-wiu-table--chat)
+   - [Auxiliary Panels: Packet Scroller, WIU Table, EMP Panel & Chat](#auxiliary-panels-packet-scroller-wiu-table-emp-panel--chat)
+   - [Monitoring vs. WIU/CTC Research Mode (`F2`, `P`, `C`, `T`) & Discovery Export](#monitoring-vs-wiuctc-research-mode-f2-p-c-t--discovery-export)
 6. [Telemetry Ingestion & Multicast Reassembly Architecture](#telemetry-ingestion--multicast-reassembly-architecture)
    - [Initial Layout TCP Synchronization (Port 5008)](#initial-layout-tcp-synchronization-port-5008)
    - [MTU-Safe UDP Chunk Reassembly (Port 5007)](#mtu-safe-udp-chunk-reassembly-port-5007)
@@ -184,6 +187,26 @@ The Viewer interface provides a clean, dark-mode railway dispatching environment
 
 - **Regional Station Monitoring**: Toggled with `'b'`.
 - **Cloud Station Radii**: Displays remote [ApexBOSBanc](BANC_README.md) telemetry receiver stations, coverage circles, active packet ingestion rates, and network latency.
+
+---
+
+### WIU & CTC Research Panels and Timeline (`ViewerWiuResearchAndTimeline.png`)
+
+![ApexBOS Viewer WIU Research, CTC 128-Bit Matrix, and Observed Discoveries](images/Viewer/ViewerWiuResearchAndTimeline.png)
+
+- **Live Monitoring vs. Research Mode (`F2`)**: Click **`Mode: Monitor` / `Mode: Research`** in the top HUD bar (or press `F2`) to switch between fast monitoring and full telemetry bit/corridor analysis.
+- **WIU Bit Research (`P`)**: Displays 16/24/32-bit `0x33`/`0x34` payload bit positions (`MSB->LSB`), highlights static vs. flipped bits in real time, supports Auto-DP bit probing (`+Sig` / `+Sw` / `+Occ`), and exports confirmed bindings.
+- **CTC 128-Bit Inspector (`C`)**: Displays 16 byte groups across `K` (Indication), `C` (Command), `*` (`K|C`), and `Z` (OOS) frames with `Pale=Static / Bright=Changed` diffing and `LSB-LT (Flip)` order switching.
+- **Observed Discoveries & Timeline (`T`)**: Tracks chronological events, corridor switch/block transitions, RR/SubDiv filters, candidate `[Apply]` auto-binding buttons, `Start Over`, and `Export`.
+
+---
+
+### Observed Signal & Train Discovery Modal (`ViewerObservedTrainModal.png`)
+
+![ApexBOS Viewer Add Observed Signal & Corridor Tracking Modal](images/Viewer/ViewerObservedTrainModal.png)
+
+- **Click-to-Pick Field Observation (`+Obs Train` / `+Sig`)**: Clicking `+Sig` opens the floating **Add Observed Signal** modal with interactive **Picking...** yellow leader targeting straight to any layout signal head (`Top` / `Mid` / `Bot`).
+- **One-Click Aspect Capture & Halos**: Record live field aspects (`GR`, `fGR`, `YL`, `fYL`, `RD`, `fRD`, `BK`) with **Record Aspect**, automatically rendering colored **Observed Signal Halos** around pinned signals and narrowing down matching RR/SubDiv WIUs and CTC rules even for single-spot field sightings.
 
 ---
 
@@ -398,11 +421,26 @@ The Viewer maintains a ring buffer of the last 35 telemetry frames:
 - **Step Forward (`]` or `.`)**: Steps forward one frame interval.
 - **Resume Live (`l`)**: Resumes live real-time state reception.
 
-### Auxiliary Panels: Packet Scroller, WIU Table & Chat
+### Auxiliary Panels: Packet Scroller, WIU Table, EMP Panel & Chat
 
 - **Packet Scroller (`Packets` button)**: Slide-out terminal showing decoded ITC/EMP messages received by the Engine.
-- **WIU Address Table (`WIU Table` button)**: Table of all field wayside units with signal strength (RSSI), channel numbers, and packet counters.
+- **WIU Address Table (`WIU Table` button)**: Table of all field wayside units with signal strength (RSSI), channel numbers, bit width / change counts (`BITS/D`), sequence counters, and packet counts.
+- **EMP Monitor Panel (Layout Element)**: Displays non-private Class D EMP conversations (color-coded alerts, CTC correlation in pink with hover element pointer, clickable GPS inset with zoom controls, sortable/resizable columns, and `Shift + Scroll` cell inspection). **To monitor EMP messages, the EMP Panel must be added to your layout** in [ApexBOS Creator](CREATOR_README.md). Private/crew/employee EMP message IDs are permanently censored and personal/foreman/EIC names in bulletins are automatically redacted; local user-supplied descriptions could be defined in `config/emp.json`.
 - **Dispatcher Chat (`Chat` button)**: Multi-operator text communication channel.
+
+### Monitoring vs. WIU/CTC Research Mode (`F2`, `P`, `C`, `T`) & Discovery Export
+
+By default, the Engine and Viewer run in **Simple Monitoring Mode** (low overhead, no long-term bit-change history collection). Pressing **`F2`** (or clicking **`Mode: Monitor`** in the top HUD bar) switches both Viewer and Engine live into **WIU / CTC Research Mode**:
+
+1. **WIU Bit Research Panel (`P` or Click WIU Table Row)**:
+   - Inspects active 16/24/32-bit `0x33`/`0x34` payload transitions (`S`=Signal, `W`=Turnout, `O`=Occupancy) with clickable bit cells (`+Sig`, `+Sw`, `+Occ`) to test temporary layout bindings live against the running Engine (`SET_TEMP_OVERRIDE`).
+   - Supports **Auto-DP** (`*=Locked`) pinning and layout-filtered RR/SubDiv tags inherited from connected elements.
+2. **CTC 128-Bit Matrix (`C`)**:
+   - Monitors 128-bit `_ctc_rules_` frames (`Byte Groups 1..16`) for track, turnout, and signal elements (`K` indications, `C` commands, `*` wildcards, and `; Z...` OOS bits), with **`LSB-LT (Flip)`** bit-numbering preview and per-bit change highlighting.
+3. **Timeline, Observed Trains & Standalone Observed Signals (`T`)**:
+   - **`Events` / `Corridor` Views**: Correlates passing trains (`+Obs Train`) and trackside signal sightings (`+Sig` — even standalone without a moving train) with concurrent `0x33`/`0x34` WIU and ATCS/EMP CTC changes (`cand:<elem>`).
+   - **Observed Signal Halos & `[Apply]`**: Pinned observations draw colored halos around the target signal head on the schematic, filter candidate WIUs by the active track/signal Railroad (`RR`) and Subdivision (`Sub`), and offer one-click **`[Apply]`** buttons to test inferred bindings immediately or **`[x]`** to discard false candidates.
+   - **Export & Reuse in Creator (`Export`)**: Clicking **`Export`** writes all discovered and confirmed WIU/CTC bindings to `<layout_stem>_wiu_discovery.json` in your `layouts/` directory, ready for one-click auto-import inside [ApexBOS Creator](CREATOR_README.md). Click **`Start Over`** to clear active research findings and restart cleanly.
 
 ---
 
@@ -479,6 +517,10 @@ python View_ApexBOS.220.py --engine-host 192.168.1.100 --engine-port 5008 --mcas
 | Key | Mode / Context | Action |
 | :---: | :--- | :--- |
 | `Space` | Global | **DVR Pause / Resume**: Toggles live state playback pause. |
+| `F2` | Global | **Monitoring / Research Mode**: Toggles between fast **Simple Monitoring Mode** (default) and **WIU/CTC Research Mode**. |
+| `P` | Research Mode | **WIU Bit Research Panel**: Opens interactive WIU bit-activity & candidate element discovery panel (or click a WIU Table row). |
+| `C` | Research Mode | **CTC Bit Research Panel**: Opens CTC CP address & `K`/`C` bit inspection panel. |
+| `T` | Research Mode | **Timeline & Observed Train Discoveries**: Opens the floating WIU/CTC Timeline & Observed Train Discovery window (`+Obs Train`, Signal/Turnout/Plant correlation, `[Apply]`, `Export` to `<layout_stem>_wiu_discovery.json`, `Start Over`). |
 | `[` / `,` | Global | **DVR Step Back**: Steps back one historical state frame. |
 | `]` / `.` | Global | **DVR Step Forward**: Steps forward one historical state frame. |
 | `l` / `L` | Global | **DVR Live Snap**: Snaps playback immediately back to live telemetry. |
@@ -507,6 +549,10 @@ python View_ApexBOS.220.py --engine-host 192.168.1.100 --engine-port 5008 --mcas
 - **Right Click & Drag (Edit Mode)**: Drags and repositions track labels or element anchor offsets.
 - **Scroll Wheel**: Smooth zoom in and zoom out centered directly on mouse cursor.
 - **Left Click on Element**: Selects element and opens the Details Inspector popup.
+- **Top HUD Click Priority**: Top HUD buttons always take click priority even when floating WIU/CTC discovery panels overlap underneath them.
+- **Double-Click on Filename Suggestions**: In local/save file prompts, double-clicking any suggested filename immediately selects and submits it without extra keystrokes.
+- **Observed Signal Color Halos & Locos**: Draws live color-coded observation halos (`green`, `yellow`, `red`, and flashing variants) around observed signals and displays decoded Locomotive (`loco_rules.json`) entries on the Train Board.
+- **Binary-Delta Receiver (`ABBD` / `ABD1` / `ABD2`)**: Decodes compact binary state deltas from the Dispatcher Engine with cooperative frame pacing so CPU usage stays low while controls remain snappy.
 - **Left Click on Train Badge**: Opens the Train Symbol / ID Assignment dialog.
 - **Hover on Train Row (Train Scroller)**: Activates live visual locator, highlighting route path and drawing leader line with radar pulse to the train.
 - **Hover on WIU Row (Address Table)**: Activates live asset locator, drawing leader line to physical equipment and highlighting all linked signals/switches.

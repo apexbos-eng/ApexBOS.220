@@ -29,7 +29,7 @@ import textwrap
 import re
 from functools import lru_cache
 
-_EVAL_GLOBALS = {"int": int}
+_EVAL_GLOBALS = {"int": int, "len": len, "chr": chr}
 
 
 @lru_cache(maxsize=512)
@@ -69,7 +69,7 @@ class PacketParser:
         self.bit_pos = 0
         self.parsed_data = {}
         self.context_stack = [self.parsed_data]
-        self.flat_context = {}
+        self.flat_context = {"__pkt_len__": len(data) if data is not None else 0}
         self.is_valid = True
         
         try:
@@ -288,16 +288,6 @@ class PacketParser:
                 val = eval(_compile_eval_expr(expr), _EVAL_GLOBALS, self.flat_context)
             except Exception as ex:
                 val = 0
-                
-            if "format" in rule:
-                try:
-                    val = format(val, rule["format"])
-                except Exception:
-                    pass
-                    
-            current_context[name] = val
-            self.flat_context[name] = val
-            return
 
         else:
             val = self._read_basic_type(rule_type)
@@ -308,9 +298,15 @@ class PacketParser:
                 try:
                     expected_val = int(expected_val, 16)
                 except ValueError:
-                    pass 
-                    
-            if val != expected_val:
+                    pass
+
+            matched = (val == expected_val)
+            if not matched and rule_type == "calc" and "format" in rule:
+                try:
+                    matched = (format(val, rule["format"]) == expected_val)
+                except Exception:
+                    pass
+            if not matched:
                 raise PacketValidationError(f"Field '{name}' expected {expected_val} but got {val}")
 
         if "expected_in" in rule:
@@ -318,14 +314,20 @@ class PacketParser:
             converted_list = []
             for item in expected_in_list:
                 if isinstance(item, str) and item.lower().startswith("0x"):
-                    try: 
+                    try:
                         converted_list.append(int(item, 16))
-                    except ValueError: 
+                    except ValueError:
                         converted_list.append(item)
                 else:
                     converted_list.append(item)
-            
-            if val not in converted_list:
+
+            matched_in = (val in converted_list)
+            if not matched_in and rule_type == "calc" and "format" in rule:
+                try:
+                    matched_in = (format(val, rule["format"]) in converted_list)
+                except Exception:
+                    pass
+            if not matched_in:
                 raise PacketValidationError(f"Field '{name}' expected one of {converted_list} but got {val}")
 
         if "lookup" in rule:
@@ -342,7 +344,7 @@ class PacketParser:
             else:
                 val = apply_lookup(val)
 
-        if "format" in rule and rule_type not in ["printf", "calc"]:
+        if "format" in rule and rule_type != "printf":
             fmt = rule["format"]
             try:
                 if isinstance(val, list):

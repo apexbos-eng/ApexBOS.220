@@ -1,11 +1,15 @@
 # ApexBOS System Dependencies
-# Compatible with Windows, Linux, and macOS (Python 3.8 - 3.14)
+# Compatible with Windows, Linux, and macOS (Python 3.6.9 - 3.14)
 
+dataclasses>=0.6; python_version < "3.7"
 pygame-ce>=2.5.0
 pyzmq>=25.0.0
 numpy>=1.24.0
 cryptography>=41.0.0
 lz4>=4.3.0
+
+# Optional cross-platform speaker audio for ApexBOSVox (pygame-ce fallback built-in)
+sounddevice>=0.4.5; python_version >= "3.7"
 
 # Optional hardware SDR support
 pyrtlsdr>=0.3.0; sys_platform != "win32" or platform_machine == "x86_64"

@@ -1,5 +1,5 @@
 {
-  "version": "v26.1127.14",
+  "version": "v26.1205.10",
   "common": {
     "deployment_mode": "local",
     "packet_source": "flux",
@@ -12,7 +12,7 @@
       "ui_port": 23010,
       "auth_secret": "",
       "encryption_key": "",
-      "identity": "ApexNode_963eea05",
+      "identity": "ApexNode_55ab9b52",
       "banc_initial_history_sec": 60
     },
     "multicast": {
@@ -24,43 +24,8 @@
     }
   },
   "grabber": {
-    "channels": [
-      77,
-      81,
-      85,
-      89,
-      91,
-      92,
-      93,
-      101,
-      102,
-      107,
-      108,
-      113,
-      114,
-      124,
-      125,
-      126,
-      127,
-      128,
-      131,
-      132,
-      134,
-      141,
-      142,
-      147,
-      153,
-      154,
-      165,
-      166,
-      167,
-      171,
-      172
-    ],
     "chans": "77, 81, 85, 89, 91, 92, 93, 101, 102, 107, 108, 113, 114, 124, 125, 126, 127, 128, 131, 132, 134, 141, 142, 147, 153, 154, 165, 166, 167, 171, 172",
-    "locked_channels": [],
     "process_count": 2,
-    "procs": "18077,18081",
     "ports": [
       18077,
       18081
@@ -69,13 +34,9 @@
     "sample_rate": 2048000,
     "gain": "auto",
     "ppm": 0,
-    "frequency_correction": 0,
     "auto_tune": false,
-    "bias_t": true,
     "bias_tee": 1,
     "device": 0,
-    "atcs_device": 1,
-    "fred_device": 2,
     "sdr_mode": "auto",
     "rtl_sdr_bin": null,
     "rtl_tcp_bin": null,
@@ -128,6 +89,18 @@
     "bias_tee": 0,
     "sdr_mode": "auto"
   },
+  "vox": {
+    "enabled": true,
+    "device": 3,
+    "chans": "14,22,28,36,42,50,58,66,72,84",
+    "zmq_port": 18401,
+    "chroma_port": 18499,
+    "ctrl_port": 18498,
+    "gain": "auto",
+    "ppm": 0,
+    "bias_tee": 0,
+    "sdr_mode": "auto"
+  },
   "flux": {
     "sources": "127.0.0.1:18077, 127.0.0.1:18081",
     "command_port": 56781,
@@ -149,6 +122,47 @@
     "time_scale": 360.0,
     "inferred_timeout_sec": 120,
     "train_logic_interval_sec": 7.0,
+    "emp_tracking_enabled": true,
+    "emp_track_only_configured_ids": false,
+    "emp_fade_timeout_sec": 120.0,
+    "emp_expire_timeout_sec": 900.0,
+    "emp_tracked_message_ids": "*",
+    "emp_red_alert_msg_ids": [
+      "1071",
+      "2070",
+      "2081",
+      "2084",
+      "2087",
+      "2210",
+      "3592",
+      "3593",
+      "3594",
+      "6005",
+      "6010",
+      "6012"
+    ],
+    "emp_cyan_msg_ids": [
+      "520",
+      "1030",
+      "1200",
+      "2032",
+      "3011",
+      "3844",
+      "3845",
+      "7006"
+    ],
+    "emp_blue_alert_msg_ids": [
+      "1041",
+      "1208",
+      "2088",
+      "2202",
+      "3587",
+      "3588",
+      "3853",
+      "3855",
+      "3856",
+      "3860"
+    ],
     "parsers": [
       "x33_rule.json",
       "x2_base_rules.json",
@@ -157,6 +171,8 @@
       "x06_rules.json",
       "x04_rules.json",
       "ctc_rules.json",
+      "emp_rules.json",
+      "loco_rules.json",
       "x70_rules.json"
     ],
     "connections": {
@@ -166,7 +182,7 @@
       "banc_port": "none",
       "auth_secret": "",
       "encryption_key": "",
-      "identity": "ApexNode_963eea05",
+      "identity": "ApexNode_55ab9b52",
       "banc_initial_history_sec": 60
     }
   },
@@ -181,7 +197,7 @@
     "banc_port": 23009,
     "auth_secret": "",
     "encryption_key": "",
-    "identity": "ApexNode_963eea05"
+    "identity": "ApexNode_55ab9b52"
   },
   "creator": {
     "db_path": "wius.db",
@@ -190,7 +206,7 @@
     "banc_port": 23009,
     "auth_secret": "",
     "encryption_key": "",
-    "identity": "ApexNode_963eea05"
+    "identity": "ApexNode_55ab9b52"
   },
   "banc": {
     "port": 23009,
@@ -216,6 +232,8 @@
       "x06_rules.json",
       "x04_rules.json",
       "ctc_rules.json",
+      "emp_rules.json",
+      "loco_rules.json",
       "x70_rules.json"
     ]
   },

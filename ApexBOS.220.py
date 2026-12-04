@@ -23,6 +23,8 @@ import time
 from collections import deque
 from typing import Dict, Any, Optional, List
 import re
+import struct
+from typing import Tuple
 
 try:
     import curses
@@ -64,9 +66,53 @@ if not hasattr(asyncio, "run") or getattr(asyncio.run, "_is_compat", False):
     _compat_asyncio_run._is_compat = True
     asyncio.run = _compat_asyncio_run
 
+if not hasattr(asyncio, "to_thread"):
+    async def _compat_to_thread(func, *args, **kwargs):
+        loop = asyncio.get_running_loop()
+        if kwargs:
+            return await loop.run_in_executor(None, lambda: func(*args, **kwargs))
+        return await loop.run_in_executor(None, func, *args)
+    asyncio.to_thread = _compat_to_thread
+
+if not hasattr(asyncio, "all_tasks") and hasattr(asyncio, "Task") and hasattr(asyncio.Task, "all_tasks"):
+    asyncio.all_tasks = lambda loop=None: {t for t in asyncio.Task.all_tasks(loop=loop) if not t.done()}
+
+_async_srv_cls = getattr(asyncio, "Server", None) or (getattr(asyncio, "base_events", None) and getattr(asyncio.base_events, "Server", None))
+if _async_srv_cls is not None:
+    if not hasattr(_async_srv_cls, "wait_closed"):
+        async def _compat_srv_wait_closed(self):
+            await asyncio.sleep(0)
+        _async_srv_cls.wait_closed = _compat_srv_wait_closed
+    if not hasattr(_async_srv_cls, "serve_forever"):
+        async def _compat_srv_serve_forever(self):
+            loop = getattr(self, "_loop", None) or asyncio.get_event_loop()
+            fut = loop.create_future()
+            try:
+                await fut
+            except asyncio.CancelledError:
+                self.close()
+                await self.wait_closed()
+        _async_srv_cls.serve_forever = _compat_srv_serve_forever
+    if not hasattr(_async_srv_cls, "__aenter__"):
+        async def _compat_srv_aenter(self):
+            return self
+        _async_srv_cls.__aenter__ = _compat_srv_aenter
+    if not hasattr(_async_srv_cls, "__aexit__"):
+        async def _compat_srv_aexit(self, *exc):
+            self.close()
+            await self.wait_closed()
+        _async_srv_cls.__aexit__ = _compat_srv_aexit
+
+_async_sw_cls = getattr(asyncio, "StreamWriter", None) or (getattr(asyncio, "streams", None) and getattr(asyncio.streams, "StreamWriter", None))
+if _async_sw_cls is not None and not hasattr(_async_sw_cls, "wait_closed"):
+    async def _compat_sw_wait_closed(self):
+        await asyncio.sleep(0)
+    _async_sw_cls.wait_closed = _compat_sw_wait_closed
+
 import mosfet_client
 import mosfet_auth
 from version import VERSION
+from emp_panel import get_default_emp_engine_config
 from dispatcher_engine import DispatcherEngine
 
 FIREWALL_HELP_NOTICE = """
@@ -86,6 +132,7 @@ DEFAULT_CONFIG = {
         "train_logic_interval_sec": 7.0,
         "time_scale": 360.0,
         "dedup_ttl": 0.4,
+        **get_default_emp_engine_config(),
         "parsers": [
             "x33_rule.json",
             "x2_base_rules.json",
@@ -94,6 +141,8 @@ DEFAULT_CONFIG = {
             "x06_rules.json",
             "x04_rules.json",
             "ctc_rules.json",
+            "emp_rules.json",
+            "loco_rules.json",
             "x70_rules.json",
         ],
         "connections": {
@@ -127,6 +176,8 @@ DEFAULT_CONFIG = {
         "x06_rules.json",
         "x04_rules.json",
         "ctc_rules.json",
+        "emp_rules.json",
+        "loco_rules.json",
         "x70_rules.json",
     ],
 }
@@ -847,19 +898,56 @@ class DispatcherHostMonitor:
                     self.cycle_packet_source()
                 else:
                     self.log_message("INFO", f"Active Packet Source: {self.packet_source.upper()} (only one valid source configured)")
+        elif verb in ("emp", "emptrack"):
+            if len(tokens) > 1:
+                sub = tokens[1].lower()
+                if sub in ("on", "1", "true", "enable", "yes"):
+                    self.engine.set_emp_tracking_enabled(True)
+                elif sub in ("off", "0", "false", "disable", "no"):
+                    self.engine.set_emp_tracking_enabled(False)
+                else:
+                    self.engine.set_emp_tracking_enabled(not self.engine.emp_panel.tracking_enabled)
+            else:
+                self.engine.set_emp_tracking_enabled(not self.engine.emp_panel.tracking_enabled)
+            st = "ENABLED" if self.engine.emp_panel.tracking_enabled else "DISABLED"
+            self.log_message("INFO", f"EMP Panel tracking {st}")
+            self.engine.broadcast_state(self.engine.get_render_state())
         elif verb in ("help", "?", "h"):
-            self.log_message("INFO", "Commands: source [mcast|banc|both] | dedup <sec> | scroll [on|off] | clear | save | help")
+            self.log_message("INFO", "Commands: source [mcast|banc|both] | dedup <sec> | scroll [on|off] | emp [on|off] | clear | save | help")
         else:
             self.log_message("WARN", f"Unknown command: '{cmd}'. Type 'help' or 'dedup <sec>'.")
 
-    def ingest_packet(self, raw_data: bytes, source: str, meta: Optional[dict] = None):
+    def _check_collision_alerts(self):
+        cur_collisions = {c.get("message", "") for c in self.engine.active_collisions if c.get("message")}
+        for new_alert in cur_collisions - self._last_collision_msgs:
+            self.log_message("ALERT", f"COLLISION WARNING: {new_alert}")
+        for cleared_alert in self._last_collision_msgs - cur_collisions:
+            self.log_message("INFO", f"Collision cleared: {cleared_alert}")
+        self._last_collision_msgs = cur_collisions
+
+    def flush_engine_broadcast(self, force_logic: bool = False, min_interval_sec: Optional[float] = None):
+        flush_fn = getattr(self.engine, "flush_pending_broadcast", None)
+        if not callable(flush_fn):
+            return None
+        state = flush_fn(force_logic=force_logic, min_interval_sec=min_interval_sec)
+        if state is not None:
+            self._check_collision_alerts()
+        return state
+
+    def ingest_packet(
+        self,
+        raw_data: bytes,
+        source: str,
+        meta: Optional[dict] = None,
+        defer_broadcast: bool = False,
+    ):
         if source == "MCAST":
             self.stats.add_mcast(1)
         elif source == "BANC":
             self.stats.add_banc(1)
 
         try:
-            self.engine.ingest_raw_packet(raw_data, meta=meta)
+            self.engine.ingest_raw_packet(raw_data, meta=meta, defer_broadcast=defer_broadcast)
         except Exception as exc:
             self.stats.add_unknown(1)
             self.log_message("ERROR", f"[{source}] Engine packet ingestion error: {exc}, raw: {raw_data}")
@@ -878,8 +966,10 @@ class DispatcherHostMonitor:
             return
 
         self.stats.add_decoded(1)
+        is_loco = bool(pkt.get("is_locomotive", False))
+        loco_id = pkt.get("_loco_") or pkt.get("loco_id")
         wiu_id = pkt.get("_node_id_", pkt.get("ADDR", "-"))
-        seq = pkt.get("_sequence_", "-")
+        seq = pkt.get("_sequence_", pkt.get("_seq_", "-"))
         ch = pkt.get("Channel", pkt.get("channel_meta", 0))
         rssi = pkt.get("rssi", -75.0)
         scroll_txt = pkt.get("_scroll_ptc_", "")
@@ -889,22 +979,23 @@ class DispatcherHostMonitor:
                 self.log_message("INFO", f"[{source}] Ignored locomotive frame from Node:{wiu_id} Ch:{ch}")
         elif status == "DUPLICATE_SEQ":
             pass
-        elif status in ("BROADCAST", "NO_STATE_CHANGE"):
+        elif status in ("BROADCAST", "NO_STATE_CHANGE", "DEFERRED"):
             if self.scroll_decoded:
-                tx_tag = "TX->VIEW" if status == "BROADCAST" else "SUPP"
+                tx_tag = "TX->VIEW" if status == "BROADCAST" else ("BATCH" if status == "DEFERRED" else "SUPP")
                 detail = f" | {scroll_txt}" if scroll_txt else ""
-                self.log_message(
-                    "INFO",
-                    f"[{source}][{tx_tag}] WIU:{wiu_id} Ch:{ch} Seq:{seq} RSSI:{rssi:.1f}dBm{detail}",
-                )
+                if is_loco and loco_id:
+                    self.log_message(
+                        "INFO",
+                        f"[{source}][{tx_tag}] LOCO:{loco_id} Ch:{ch} Seq:{seq} RSSI:{rssi:.1f}dBm{detail}",
+                    )
+                else:
+                    self.log_message(
+                        "INFO",
+                        f"[{source}][{tx_tag}] WIU:{wiu_id} Ch:{ch} Seq:{seq} RSSI:{rssi:.1f}dBm{detail}",
+                    )
 
-        # Check for new collision alerts generated by the engine
-        cur_collisions = {c.get("message", "") for c in self.engine.active_collisions if c.get("message")}
-        for new_alert in cur_collisions - self._last_collision_msgs:
-            self.log_message("ALERT", f"COLLISION WARNING: {new_alert}")
-        for cleared_alert in self._last_collision_msgs - cur_collisions:
-            self.log_message("INFO", f"Collision cleared: {cleared_alert}")
-        self._last_collision_msgs = cur_collisions
+        if not defer_broadcast:
+            self._check_collision_alerts()
 
     def _safe_addstr(self, y: int, x: int, text: str, attr: int = 0):
         if self.stdscr is None:
@@ -1193,6 +1284,8 @@ class DispatcherHostMonitor:
         if key == -1:
             return True
 
+        self._input_dirty = True
+
         if self.input_mode == "load_banc":
             is_pgup = (curses and key == getattr(curses, "KEY_PPAGE", -999)) or key == 339
             is_pgdn = (curses and key == getattr(curses, "KEY_NPAGE", -999)) or key == 338
@@ -1376,6 +1469,61 @@ class DispatcherHostMonitor:
 # Async Packet Listeners (MosFET Multicast & ApexBOSBanc Cloud)
 # ---------------------------------------------------------------------------
 
+_FLUX_BIN_HDR0 = b"ABF0"
+_FLUX_BIN_HDR1 = b"ABF1"
+_FLUX_BIN_HDR0_STRUCT = struct.Struct("!H")
+_FLUX_BIN_HDR1_STRUCT = struct.Struct("!Hf")
+
+
+def _parse_mcast_prefix(raw_data: Any) -> Tuple[Any, Optional[dict]]:
+    """Fast zero-regex parser for Flux CHxxx:/CHxxx:RSSI=...: or binary ABF0/ABF1 headers."""
+    meta = None
+    if isinstance(raw_data, (bytes, bytearray)):
+        n = len(raw_data)
+        if n > 10 and raw_data[:4] == _FLUX_BIN_HDR1:
+            ch_val, rssi_val = _FLUX_BIN_HDR1_STRUCT.unpack_from(raw_data, 4)
+            meta = {"channel": ch_val, "rssi": float(rssi_val), "_prefix_stripped": True}
+            raw_data = bytes(raw_data[10:])
+        elif n > 6 and raw_data[:4] == _FLUX_BIN_HDR0:
+            (ch_val,) = _FLUX_BIN_HDR0_STRUCT.unpack_from(raw_data, 4)
+            meta = {"channel": ch_val, "_prefix_stripped": True}
+            raw_data = bytes(raw_data[6:])
+        elif n > 6 and raw_data[:2] == b"CH" and raw_data[2:5].isdigit():
+            if raw_data[5:11] == b":RSSI=":
+                colon_idx = raw_data.find(b":", 11)
+                if 11 < colon_idx <= 26:
+                    try:
+                        rssi_val = float(raw_data[11:colon_idx])
+                        meta = {
+                            "channel": int(raw_data[2:5]),
+                            "rssi": rssi_val,
+                            "_prefix_stripped": True,
+                        }
+                        raw_data = bytes(raw_data[colon_idx + 1:])
+                    except ValueError:
+                        pass
+            elif raw_data[5:6] == b":":
+                meta = {"channel": int(raw_data[2:5]), "_prefix_stripped": True}
+                raw_data = bytes(raw_data[6:])
+            if meta is None:
+                m_ch = re.match(rb"^CH(\d{3})(?::RSSI=([+-]?\d+(?:\.\d+)?))?:", raw_data)
+                if m_ch:
+                    meta = {"channel": int(m_ch.group(1)), "_prefix_stripped": True}
+                    if m_ch.group(2):
+                        try:
+                            meta["rssi"] = float(m_ch.group(2))
+                        except ValueError:
+                            pass
+                    raw_data = bytes(raw_data[m_ch.end():])
+        elif n > 0 and raw_data[0] != 0x43:
+            meta = {"_prefix_stripped": True}
+
+        if len(raw_data) > 2 and raw_data[:2] in (b"A{", b"E{", b"B{"):
+            meta = dict(meta or {})
+            meta["protocol"] = "atcs" if raw_data[:1] == b"A" else ("bell" if raw_data[:1] == b"B" else "fred")
+    return raw_data, meta
+
+
 async def mcast_listener(monitor: DispatcherHostMonitor, config: dict):
     if not monitor.is_multicast_valid():
         monitor.log_message("WARN", "Multicast input listener disabled in configuration")
@@ -1398,31 +1546,41 @@ async def mcast_listener(monitor: DispatcherHostMonitor, config: dict):
 
     client = mosfet_client.MulticastClient(group=group, port=int(port))
     try:
-        async for raw_data, addr in client.listen():
-            if getattr(monitor, "packet_source", "mcast") not in ("mcast", "both"):
-                continue
-            meta = None
-            if isinstance(raw_data, (bytes, bytearray)):
-                m_ch = re.match(rb"^CH(\d{3})(?::RSSI=([+-]?\d+(?:\.\d+)?))?:", raw_data)
-                if m_ch:
-                    meta = {"channel": int(m_ch.group(1))}
-                    if m_ch.group(2):
-                        try:
-                            meta["rssi"] = float(m_ch.group(2))
-                        except ValueError:
-                            pass
-                    raw_data = bytes(raw_data[m_ch.end():])
-                elif len(raw_data) > 6 and raw_data[:2] == b"CH" and raw_data[5:6] == b":" and raw_data[2:5].isdigit():
-                    meta = {"channel": int(raw_data[2:5])}
-                    raw_data = bytes(raw_data[6:])
-                if len(raw_data) > 2 and raw_data[:2] in (b"A{", b"E{"):
-                    meta = dict(meta or {})
-                    meta["protocol"] = "atcs" if raw_data[:1] == b"A" else "fred"
-            monitor.ingest_packet(raw_data, source="MCAST", meta=meta)
+        if hasattr(client, "listen_batches"):
+            async for batch in client.listen_batches(max_batch=128):
+                if getattr(monitor, "packet_source", "mcast") not in ("mcast", "both"):
+                    continue
+                for raw_data, addr in batch:
+                    raw_data, meta = _parse_mcast_prefix(raw_data)
+                    _ingest_packet_with_defer(monitor, raw_data, source="MCAST", meta=meta, defer_broadcast=True)
+                _flush_monitor_broadcast(monitor)
+        else:
+            async for raw_data, addr in client.listen():
+                if getattr(monitor, "packet_source", "mcast") not in ("mcast", "both"):
+                    continue
+                raw_data, meta = _parse_mcast_prefix(raw_data)
+                _ingest_packet_with_defer(monitor, raw_data, source="MCAST", meta=meta, defer_broadcast=True)
+                _flush_monitor_broadcast(monitor)
     except asyncio.CancelledError:
         pass
     except Exception as exc:
         monitor.log_message("ERROR", f"Multicast listener stopped with error: {exc}")
+
+
+def _ingest_packet_with_defer(monitor: Any, raw_data: bytes, source: str, meta: Optional[dict] = None, defer_broadcast: bool = False):
+    if defer_broadcast and getattr(monitor, "engine", None) is not None and callable(getattr(monitor, "flush_engine_broadcast", None)):
+        return monitor.ingest_packet(raw_data, source=source, meta=meta, defer_broadcast=True)
+    return monitor.ingest_packet(raw_data, source=source, meta=meta)
+
+
+def _flush_monitor_broadcast(monitor: Any, force_logic: bool = False, min_interval_sec: Optional[float] = None):
+    flush_fn = getattr(monitor, "flush_engine_broadcast", None)
+    if callable(flush_fn):
+        if min_interval_sec is None:
+            eng = getattr(monitor, "engine", None)
+            min_interval_sec = float(getattr(eng, "broadcast_min_interval_sec", 0.05) or 0.05) if eng is not None else 0.05
+        return flush_fn(force_logic=force_logic, min_interval_sec=min_interval_sec)
+    return None
 
 
 async def aux_zmq_listener(monitor: DispatcherHostMonitor, config: dict, probe_interval: float = 2.5):
@@ -1438,9 +1596,11 @@ async def aux_zmq_listener(monitor: DispatcherHostMonitor, config: dict, probe_i
         return
 
     aux_cfg = config_loader.get_aux_demod_ports(config)
+    vox_cfg = aux_cfg.get("vox") or aux_cfg.get("bell") or {}
     targets = [
         ("ATCS", "ApexBOSLatch", int(aux_cfg["atcs"]["zmq_port"])),
         ("FRED", "ApexBOSFred", int(aux_cfg["fred"]["zmq_port"])),
+        ("BELL", "ApexBOSVox", int(vox_cfg.get("zmq_port", 18401))),
     ]
 
     ctx = zmq.Context.instance()
@@ -1471,9 +1631,9 @@ async def aux_zmq_listener(monitor: DispatcherHostMonitor, config: dict, probe_i
                         except Exception as exc:
                             monitor.log_message("WARN", f"Failed attaching to {label} on {ep}: {exc}")
 
+            drained = 0
             if connected:
                 # Drain any queued ZMQ packets non-blockingly
-                drained = 0
                 while drained < 64:
                     try:
                         frames = sock.recv_multipart(flags=zmq.NOBLOCK)
@@ -1499,10 +1659,24 @@ async def aux_zmq_listener(monitor: DispatcherHostMonitor, config: dict, probe_i
                                         meta["rssi"] = float(j["rssi_dbfs"])
                             except Exception:
                                 pass
-                    src_tag = "ATCS" if first.startswith(b"A{") else ("FRED" if first.startswith(b"E{") else "AUX")
-                    monitor.ingest_packet(first, source=src_tag, meta=meta or None)
+                    src_tag = (
+                        "ATCS" if first.startswith(b"A{") else (
+                            "FRED" if first.startswith(b"E{") else (
+                                "BELL" if first.startswith(b"B{") else "AUX"
+                            )
+                        )
+                    )
+                    _ingest_packet_with_defer(monitor, first, source=src_tag, meta=meta or None, defer_broadcast=True)
 
-            await asyncio.sleep(0.05)
+            if drained > 0:
+                _flush_monitor_broadcast(monitor)
+
+            if not connected:
+                await asyncio.sleep(0.25)
+            elif drained > 0:
+                await asyncio.sleep(0.03)
+            else:
+                await asyncio.sleep(0.08)
     except asyncio.CancelledError:
         pass
     except Exception as exc:
@@ -1636,7 +1810,8 @@ async def banc_pacer_worker(
     last_ingest_time: Optional[float] = None
 
     try:
-        while True:
+        stop_requested = False
+        while not stop_requested:
             item = await pacing_queue.get()
             if item is None:
                 pacing_queue.task_done()
@@ -1647,6 +1822,48 @@ async def banc_pacer_worker(
             else:
                 raw_data, meta, row_t = item
                 is_startup = bool((meta or {}).get("startup_burst", False))
+
+            backlog = pacing_queue.qsize()
+            if (not is_startup) and backlog >= pacer.backlog_threshold:
+                # High-backlog zero-sleep catchup mode for live/historical overflow: drain up to 128 items
+                batch = [(raw_data, meta, row_t, is_startup)]
+                while len(batch) < 128:
+                    try:
+                        nxt = pacing_queue.get_nowait()
+                    except asyncio.QueueEmpty:
+                        break
+                    if nxt is None:
+                        pacing_queue.task_done()
+                        stop_requested = True
+                        break
+                    if len(nxt) == 4:
+                        n_raw, n_meta, n_row_t, n_startup = nxt
+                    else:
+                        n_raw, n_meta, n_row_t = nxt
+                        n_startup = bool((n_meta or {}).get("startup_burst", False))
+                    batch.append((n_raw, n_meta, n_row_t, n_startup))
+
+                for raw_data, meta, row_t, is_startup in batch:
+                    if is_startup and pacer.startup_burst:
+                        pacer.startup_burst_active = True
+                    elif pacer.startup_burst_active:
+                        pacer.startup_burst_active = False
+                        pacer.startup_burst_done = True
+
+                    try:
+                        _ingest_packet_with_defer(monitor, raw_data, source="BANC", meta=meta, defer_broadcast=True)
+                    except Exception as exc:
+                        monitor.log_message("ERROR", f"Error ingesting paced Banc packet: {exc}")
+
+                    if row_t > 0.0:
+                        prev_timestamp = row_t
+                    last_ingest_time = time.monotonic()
+                    pacing_queue.task_done()
+
+                flush_iv = 0.0 if (stop_requested or pacing_queue.empty()) else None
+                _flush_monitor_broadcast(monitor, min_interval_sec=flush_iv)
+                await asyncio.sleep(0)
+                continue
 
             now = time.monotonic()
 
@@ -1669,7 +1886,6 @@ async def banc_pacer_worker(
                 else:
                     elapsed_real = now - last_ingest_time
 
-                backlog = pacing_queue.qsize()
                 delay = pacer.calculate_delay(
                     curr_timestamp=row_t,
                     prev_timestamp=prev_timestamp,
@@ -1679,12 +1895,17 @@ async def banc_pacer_worker(
                 )
 
             if delay > 0.002:
+                _flush_monitor_broadcast(monitor, min_interval_sec=0.0)
                 await asyncio.sleep(delay)
 
+            defer_now = backlog > 0 or (is_startup and pacer.startup_burst)
             try:
-                monitor.ingest_packet(raw_data, source="BANC", meta=meta)
+                _ingest_packet_with_defer(monitor, raw_data, source="BANC", meta=meta, defer_broadcast=defer_now)
             except Exception as exc:
                 monitor.log_message("ERROR", f"Error ingesting paced Banc packet: {exc}")
+
+            if defer_now and pacing_queue.empty():
+                _flush_monitor_broadcast(monitor, min_interval_sec=0.0)
 
             if row_t > 0.0:
                 prev_timestamp = row_t
@@ -1789,7 +2010,7 @@ async def banc_listener(monitor: DispatcherHostMonitor, config: dict):
                     try:
                         import config_loader as _cfg_loader
                         _sdr_regs = _cfg_loader.extract_sdr_regions_from_config(config)
-                        _reg = _sdr_regs.get("fred") or _sdr_regs.get("ptc") or _sdr_regs.get("atcs")
+                        _reg = _sdr_regs.get("fred") or _sdr_regs.get("ptc") or _sdr_regs.get("atcs") or _sdr_regs.get("vox") or _sdr_regs.get("bell")
                         if _reg:
                             geo_filter = (
                                 float(_reg["center_lat"]),
@@ -1871,6 +2092,8 @@ async def banc_listener(monitor: DispatcherHostMonitor, config: dict):
                                 proto_val = "atcs"
                             elif b2_val == 2 or b3_val.upper() in ("EOT", "HOT", "DPU", "RLC", "FRED"):
                                 proto_val = b3_val.lower() if b3_val.upper() in ("EOT", "HOT", "DPU", "RLC") else "fred"
+                            elif b2_val == 3 or b3_val.upper() in ("BELL", "DTMF"):
+                                proto_val = "bell"
                             else:
                                 proto_val = "ptc"
                         meta = {
@@ -2108,10 +2331,13 @@ async def main_loop(
 
     last_console_stats = time.time()
     last_rf_prune_check = time.time()
+    last_draw_ts = 0.0
+    last_drawn_sig = None
     running = True
     try:
         while running:
             running = await monitor.handle_input()
+            _flush_monitor_broadcast(monitor)
             now_tick = time.time()
             if now_tick - last_rf_prune_check >= 5.0:
                 last_rf_prune_check = now_tick
@@ -2120,7 +2346,27 @@ async def main_loop(
                     monitor.engine._last_transmitted_signature = monitor.engine._compute_logical_signature()
                     monitor.engine.broadcast_state(monitor.engine.get_render_state())
             if stdscr is not None:
-                monitor.draw()
+                draw_sig = (
+                    monitor.stats.mcast_total,
+                    monitor.stats.banc_total,
+                    monitor.stats.decoded_total,
+                    monitor.stats.unknown_total,
+                    len(monitor.messages),
+                    monitor.messages[-1] if monitor.messages else None,
+                    monitor.engine.transmitted_frames_count,
+                    monitor.input_mode,
+                    monitor.input_buffer,
+                    monitor.banc_layout_page_offset,
+                    monitor.scroll_decoded,
+                    monitor.packet_source,
+                    monitor.identity,
+                )
+                input_dirty = bool(getattr(monitor, "_input_dirty", False))
+                if input_dirty or draw_sig != last_drawn_sig or (now_tick - last_draw_ts) >= 0.25:
+                    monitor._input_dirty = False
+                    monitor.draw()
+                    last_drawn_sig = draw_sig
+                    last_draw_ts = now_tick
             else:
                 now = now_tick
                 if now - last_console_stats >= 10.0:
@@ -2135,7 +2381,7 @@ async def main_loop(
                         flush=True,
                     )
                     last_console_stats = now
-            await asyncio.sleep(0.05)
+            await asyncio.sleep(0.08 if stdscr is not None else 0.15)
     finally:
         if stdscr is not None:
             sys.stdout = old_stdout

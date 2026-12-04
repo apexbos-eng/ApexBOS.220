@@ -83,6 +83,10 @@ DEPENDENCIES = [
 if sys.platform == "win32":
     DEPENDENCIES.append(("windows-curses", "curses", "Console TUI Support for Windows"))
 
+OPTIONAL_RECOMMENDED_DEPS = [
+    ("sounddevice", "sounddevice", "Low-Latency PortAudio Speaker Audio for ApexBOSVox (Recommended; falls back to pygame)"),
+]
+
 COLOR_BG = (14, 18, 24)
 COLOR_CARD = (20, 26, 36)
 COLOR_BORDER = (65, 85, 115)
@@ -116,6 +120,18 @@ def check_missing_dependencies() -> List[Tuple[str, str, str]]:
                     continue
                 except ImportError:
                     pass
+            missing.append((pkg_name, import_name, desc))
+    return missing
+
+
+def check_missing_optional_dependencies() -> List[Tuple[str, str, str]]:
+    """Returns list of recommended optional (pkg_name, import_name, description) that are missing."""
+    missing = []
+    for pkg_name, import_name, desc in OPTIONAL_RECOMMENDED_DEPS:
+        try:
+            if importlib.util.find_spec(import_name) is None:
+                missing.append((pkg_name, import_name, desc))
+        except Exception:
             missing.append((pkg_name, import_name, desc))
     return missing
 
@@ -704,6 +720,36 @@ def _ask_secret(prompt: str) -> str:
         return ""
 
 
+def print_cli_sec605_warning(use_color: Optional[bool] = None):
+    """Prints the 47 U.S.C. Sec. 605 unauthorized communications warning in Red & Yellow for CLI Banc setup."""
+    if use_color is None:
+        try:
+            _, use_color, _ = config_loader.init_terminal_mode(no_color=False, announce_fallback=False)
+        except Exception:
+            use_color = False
+    enc = getattr(sys.stdout, "encoding", None) or "utf-8"
+    try:
+        "\u00a7".encode(enc)
+        sec_sym = "\u00a7"
+    except Exception:
+        sec_sym = "Sec."
+    bar = "=" * 78
+    if use_color:
+        r = "\033[91;1m"
+        y = "\033[93m"
+        bg = "\033[41;1;93m"
+        rst = "\033[0m"
+    else:
+        r = y = bg = rst = ""
+    print(f"\n{r}{bar}{rst}")
+    print(f"{bg}  LEGAL WARNING: 47 U.S.C. {sec_sym} 605 - UNAUTHORIZED PUBLICATION OR USE OF COMMUNICATIONS  {rst}")
+    print(f"{r}{bar}{rst}")
+    print(f"{y}  Under {r}47 U.S.C. {sec_sym} 605{rst}{y}, unauthorized interception, divulgence, publication, or use{rst}")
+    print(f"{y}  of non-public communications for your own benefit or another's benefit is{rst}")
+    print(f"{y}  prohibited by federal law. Ensure your ApexBOSBanc deployment complies with law.{rst}")
+    print(f"{r}{bar}{rst}")
+
+
 def run_cli_wizard(
     auto_defaults: bool = False,
     auth_secret: Optional[str] = None,
@@ -712,7 +758,11 @@ def run_cli_wizard(
     sdr_path: Optional[str] = None,
     atcs_device_index: Optional[int] = None,
     fred_device_index: Optional[int] = None,
+    vox_device_index: Optional[int] = None,
+    bell_device_index: Optional[int] = None,
 ) -> Dict[str, Any]:
+    if vox_device_index is None:
+        vox_device_index = bell_device_index
     """Runs the full interactive or automated CLI setup wizard."""
     print("=" * 78)
     print(f"  ApexBOS Setup & Deployment Wizard ({VERSION})")
@@ -752,6 +802,22 @@ def run_cli_wizard(
                 install_package_stream(pkg)
     else:
         print("[+] All core dependencies verified and installed.")
+
+    missing_opt = check_missing_optional_dependencies()
+    if missing_opt:
+        print("\n[TIP] Recommended optional package(s) for ApexBOSVox speaker voice:")
+        for pkg, _, desc in missing_opt:
+            print(f"    - {pkg:16s} ({desc})")
+        if not auto_defaults and sys.stdin is not None and sys.stdin.isatty():
+            ans_opt = input("[?] Install recommended 'sounddevice' now via pip? [Y/n]: ").strip().lower()
+            if ans_opt in ("", "y", "yes"):
+                for pkg, _, _ in missing_opt:
+                    print(f"[*] Installing {pkg}...")
+                    ok_opt = install_package_stream(pkg, output_callback=lambda l: print(f"    {l}"))
+                    if not ok_opt:
+                        print(f"[!] Note: Could not install {pkg} (ApexBOSVox will fall back to pygame.mixer).")
+        else:
+            print("    -> Install anytime with: pip install sounddevice (ApexBOSVox falls back to pygame.mixer if omitted).")
 
     # 2. Deployment Topology
     print("\n--- Step 2: Deployment Topology ---")
@@ -812,6 +878,7 @@ def run_cli_wizard(
             banc_port = 23009
             banc_location = "none"
         else:
+            print_cli_sec605_warning()
             flux_mcast_group = None
             flux_mcast_port = None
             ex_conn = (existing or {}).get("engine", {}).get("connections", {})
@@ -890,16 +957,20 @@ def run_cli_wizard(
         dev = 0
         atcs_dev = config_loader.DEFAULT_ATCS_DEVICE
         fred_dev = config_loader.DEFAULT_FRED_DEVICE
+        vox_dev = config_loader.DEFAULT_VOX_DEVICE
         latch_enabled = False
         latch_chans = "BCP1,BCP2,BCP3,BCP4,BCP5,BCP6"
         fred_enabled = False
         fred_chans = "EOT,DPU3,DPU4"
+        vox_enabled = False
+        vox_chans = config_loader.DEFAULT_VOX_CHANS
         gain_val = "auto"
         ppm_val = 0
         sdr = {"mode": "auto", "rtl_sdr_bin": None, "rtl_tcp_bin": None, "rtlsdr_dll_dir": None}
 
     elif deployment_mode == "cloud":
         print("\n--- Step 3: Cloud Banc Configuration ---")
+        print_cli_sec605_warning()
         print("  [A] Local Banc (Runs locally or on LAN on IPv4: 127.0.0.1)")
         print("  [B] Remote Cloud Banc (Hosted on remote cloud computer)")
         if auto_defaults:
@@ -1131,16 +1202,12 @@ def run_cli_wizard(
                     if apply_scan_defaults:
                         default_chans_str = chans_tokens_str
                         ex_grab["chans"] = chans_tokens_str
-                        ex_grab["channels"] = sorted_detected
-                        ex_grab["locked_channels"] = locked_detected
                         ex_grab["ppm"] = rec_ppm
-                        ex_grab["frequency_correction"] = rec_ppm
                         ex_grab["gain"] = f"{rec_gain:.1f}"
                         calc_procs = min(len(sorted_detected), max_procs)
                         ex_grab["process_count"] = calc_procs
                         suggested_p = config_loader.generate_default_ports(sorted_detected, calc_procs)
                         ex_grab["ports"] = suggested_p
-                        ex_grab["procs"] = ",".join(str(p) for p in suggested_p)
                         print(f"  [+] Applied scan results as defaults for channels ({len(locked_detected)} locked), PPM, and gain.")
                 else:
                     print("\n  [!] Initial scan completed, but no active channels were detected.")
@@ -1202,11 +1269,14 @@ def run_cli_wizard(
         print("\n--- Step 6: SDR Hardware & Interface ---")
         ex_latch = (existing or {}).get("latch", {}) if isinstance((existing or {}).get("latch"), dict) else {}
         ex_fred = (existing or {}).get("fred", {}) if isinstance((existing or {}).get("fred"), dict) else {}
+        ex_vox = (existing or {}).get("vox", {}) if isinstance((existing or {}).get("vox"), dict) else ((existing or {}).get("bell", {}) if isinstance((existing or {}).get("bell"), dict) else {})
         default_dev = int(ex_grab.get("device", 0)) if str(ex_grab.get("device", 0)).isdigit() else 0
         raw_atcs_def = ex_latch.get("device", ex_grab.get("atcs_device", config_loader.DEFAULT_ATCS_DEVICE))
         default_atcs_dev = int(raw_atcs_def) if str(raw_atcs_def).isdigit() else config_loader.DEFAULT_ATCS_DEVICE
         raw_fred_def = ex_fred.get("device", ex_grab.get("fred_device", config_loader.DEFAULT_FRED_DEVICE))
         default_fred_dev = int(raw_fred_def) if str(raw_fred_def).isdigit() else config_loader.DEFAULT_FRED_DEVICE
+        raw_vox_def = ex_vox.get("device", ex_grab.get("vox_device", ex_grab.get("bell_device", config_loader.DEFAULT_VOX_DEVICE)))
+        default_vox_dev = int(raw_vox_def) if str(raw_vox_def).isdigit() else config_loader.DEFAULT_VOX_DEVICE
 
         if device_index is not None:
             dev = max(0, int(device_index))
@@ -1231,6 +1301,14 @@ def run_cli_wizard(
         else:
             fred_in = input(f"[?] SDR device index for EOT/HOT 450 MHz (ApexBOSFred --device) (default: {default_fred_dev}): ").strip()
             fred_dev = max(0, int(fred_in)) if fred_in.isdigit() else default_fred_dev
+
+        if vox_device_index is not None:
+            vox_dev = max(0, int(vox_device_index))
+        elif auto_defaults:
+            vox_dev = default_vox_dev
+        else:
+            vox_in = input(f"[?] SDR device index for AAR 160 MHz Voice & DTMF (ApexBOSVox --device) (default: {default_vox_dev}): ").strip()
+            vox_dev = max(0, int(vox_in)) if vox_in.isdigit() else default_vox_dev
 
         default_gain = str(ex_grab.get("gain", "auto"))
         if auto_defaults:
@@ -1419,8 +1497,43 @@ def run_cli_wizard(
                 fred_gain_val = default_fred_gain
                 fred_ppm_val = default_fred_ppm
 
-    # 9. Boot Services
-    print("\n--- Step 9: System Boot Automation ---")
+        # 9. Dedicated AAR 160 MHz Voice & DTMF Crossings (ApexBOSVox) Configuration
+        print("\n--- Step 9: AAR 160 MHz Voice & DTMF Crossings (ApexBOSVox) Configuration ---")
+        default_vox_en = bool(ex_vox.get("enabled", True))
+        default_vox_chans = str(ex_vox.get("chans") or config_loader.DEFAULT_VOX_CHANS)
+        default_vox_gain = str(ex_vox.get("gain", gain_val) or gain_val).strip()
+        try:
+            default_vox_ppm = int(ex_vox.get("ppm", ppm_val))
+        except (ValueError, TypeError):
+            default_vox_ppm = ppm_val
+        if auto_defaults:
+            vox_enabled = default_vox_en
+            vox_chans = default_vox_chans
+            vox_gain_val = default_vox_gain
+            vox_ppm_val = default_vox_ppm
+        else:
+            en_def_s = "Y/n" if default_vox_en else "y/N"
+            en_in = input(f"[?] Include ApexBOSVox (160 MHz AAR VHF Voice & DTMF) on Launcher? [{en_def_s}]: ").strip().lower()
+            vox_enabled = default_vox_en if not en_in else (en_in in ("y", "yes"))
+            if vox_enabled:
+                ch_in = input(
+                    f"[?] Vox AAR channels (007-097, e.g. 14,22,28,36,42,50,58,66,72,84) (default: {default_vox_chans}): "
+                ).strip()
+                vox_chans = ch_in if ch_in else default_vox_chans
+                vg_in = input(f"[?] Vox SDR Tuner Gain (dB or 'auto') (default: {default_vox_gain}): ").strip()
+                vox_gain_val = vg_in if vg_in else default_vox_gain
+                vp_in = input(f"[?] Vox SDR Freq Correction PPM (default: {default_vox_ppm}): ").strip()
+                try:
+                    vox_ppm_val = int(vp_in) if vp_in else default_vox_ppm
+                except ValueError:
+                    vox_ppm_val = default_vox_ppm
+            else:
+                vox_chans = default_vox_chans
+                vox_gain_val = default_vox_gain
+                vox_ppm_val = default_vox_ppm
+
+    # 10. Boot Services
+    print("\n--- Step 10: System Boot Automation ---")
     if auto_defaults:
         boot_in = "n"
     else:
@@ -1453,10 +1566,13 @@ def run_cli_wizard(
         device_index=dev,
         atcs_device_index=atcs_dev,
         fred_device_index=fred_dev,
+        vox_device_index=vox_dev,
         latch_enabled=latch_enabled,
         latch_chans=latch_chans,
         fred_enabled=fred_enabled,
         fred_chans=fred_chans,
+        vox_enabled=vox_enabled,
+        vox_chans=vox_chans,
         sdr=sdr,
         gain=gain_val,
         ppm=ppm_val,
@@ -1464,6 +1580,8 @@ def run_cli_wizard(
         latch_ppm=latch_ppm_val if deployment_mode != "engines_viewers" else None,
         fred_gain=fred_gain_val if deployment_mode != "engines_viewers" else None,
         fred_ppm=fred_ppm_val if deployment_mode != "engines_viewers" else None,
+        vox_gain=vox_gain_val if deployment_mode != "engines_viewers" else None,
+        vox_ppm=vox_ppm_val if deployment_mode != "engines_viewers" else None,
         packet_source=packet_source,
         flux_mcast_group=flux_mcast_group,
         flux_mcast_port=flux_mcast_port,
@@ -1476,6 +1594,7 @@ def run_cli_wizard(
         parsers=merged_parsers,
         spy_rules=merged_spy_rules,
     )
+    config_loader.preserve_emp_config(existing, cfg)
     res = finalize_install(cfg, autostart)
     print("\n[+] Saved master configuration -> config.json")
     if existing and (added_eng_rules or added_spy_rules):
@@ -1514,15 +1633,16 @@ def run_cli_wizard(
 
 STEP_TITLES = [
     "",
-    "Step 1 of 9: System Dependencies & Python Packages",
-    "Step 2 of 9: Deployment Topology Selection",
-    "Step 3 of 9: Banc Cloud & Network Configuration",
-    "Step 4 of 9: Security - Authentication Secret & Encryption Key",
-    "Step 5 of 9: PTC Radio Channels & Multiprocessing Setup",
-    "Step 6 of 9: PTC Grabber SDR Hardware & Paths",
-    "Step 7 of 9: ATCS 900 MHz (ApexBOSLatch) Setup",
-    "Step 8 of 9: EOT/HOT/DPU/RLC 450 MHz (ApexBOSFred) Setup",
-    "Step 9 of 9: Boot Automation & Desktop Shortcuts",
+    "Step 1 of 10: System Dependencies & Python Packages",
+    "Step 2 of 10: Deployment Topology Selection",
+    "Step 3 of 10: Banc Cloud & Network Configuration",
+    "Step 4 of 10: Security - Authentication Secret & Encryption Key",
+    "Step 5 of 10: PTC Radio Channels & Multiprocessing Setup",
+    "Step 6 of 10: PTC Grabber SDR Hardware & Paths",
+    "Step 7 of 10: ATCS 900 MHz (ApexBOSLatch) Setup",
+    "Step 8 of 10: EOT/HOT/DPU/RLC 450 MHz (ApexBOSFred) Setup",
+    "Step 9 of 10: AAR 160 MHz Voice & DTMF (ApexBOSVox) Setup",
+    "Step 10 of 10: Boot Automation & Desktop Shortcuts",
 ]
 
 
@@ -1993,7 +2113,7 @@ class PygameSetupWizard:
         self.font_sm = pygame.font.SysFont("Consolas,DejaVu Sans Mono,monospace", 11)
 
         self.step = 1
-        self.total_steps = 9
+        self.total_steps = 10
 
         # Existing configuration provides defaults when re-running the wizard
         self.existing = load_existing_config()
@@ -2010,6 +2130,7 @@ class PygameSetupWizard:
 
         # Form state
         self.missing_deps = check_missing_dependencies()
+        self.missing_optional_deps = check_missing_optional_dependencies()
         self.install_log: List[str] = []
         self.installing: bool = False
         self.install_progress: float = 0.0
@@ -2103,18 +2224,25 @@ class PygameSetupWizard:
         self.device_index = int(ex_grab.get("device", 0)) if str(ex_grab.get("device", 0)).isdigit() else 0
         ex_latch_g = (self.existing or {}).get("latch", {}) if isinstance((self.existing or {}).get("latch"), dict) else {}
         ex_fred_g = (self.existing or {}).get("fred", {}) if isinstance((self.existing or {}).get("fred"), dict) else {}
+        ex_vox_g = (self.existing or {}).get("vox", {}) if isinstance((self.existing or {}).get("vox"), dict) else ((self.existing or {}).get("bell", {}) if isinstance((self.existing or {}).get("bell"), dict) else {})
         raw_atcs_g = ex_latch_g.get("device", ex_grab.get("atcs_device", config_loader.DEFAULT_ATCS_DEVICE))
         raw_fred_g = ex_fred_g.get("device", ex_grab.get("fred_device", config_loader.DEFAULT_FRED_DEVICE))
+        raw_vox_g = ex_vox_g.get("device", ex_grab.get("vox_device", ex_grab.get("bell_device", config_loader.DEFAULT_VOX_DEVICE)))
         self.atcs_device_index = int(raw_atcs_g) if str(raw_atcs_g).isdigit() else config_loader.DEFAULT_ATCS_DEVICE
         self.fred_device_index = int(raw_fred_g) if str(raw_fred_g).isdigit() else config_loader.DEFAULT_FRED_DEVICE
+        self.vox_device_index = int(raw_vox_g) if str(raw_vox_g).isdigit() else config_loader.DEFAULT_VOX_DEVICE
         self.latch_enabled = bool(ex_latch_g.get("enabled", True))
         self.fred_enabled = bool(ex_fred_g.get("enabled", True))
+        self.vox_enabled = bool(ex_vox_g.get("enabled", True))
         self.fields["latch_chans"] = str(ex_latch_g.get("chans") or "BCP1,BCP2,BCP3,BCP4,BCP5,BCP6")
         self.fields["latch_gain"] = str(ex_latch_g.get("gain", ex_grab.get("gain", "auto")))
         self.fields["latch_ppm"] = str(ex_latch_g.get("ppm", ex_grab.get("ppm", ex_grab.get("frequency_correction", 0))))
         self.fields["fred_chans"] = str(ex_fred_g.get("chans") or "EOT,DPU3,DPU4")
         self.fields["fred_gain"] = str(ex_fred_g.get("gain", ex_grab.get("gain", "auto")))
         self.fields["fred_ppm"] = str(ex_fred_g.get("ppm", ex_grab.get("ppm", ex_grab.get("frequency_correction", 0))))
+        self.fields["vox_chans"] = str(ex_vox_g.get("chans") or config_loader.DEFAULT_VOX_CHANS)
+        self.fields["vox_gain"] = str(ex_vox_g.get("gain", ex_grab.get("gain", "auto")))
+        self.fields["vox_ppm"] = str(ex_vox_g.get("ppm", ex_grab.get("ppm", ex_grab.get("frequency_correction", 0))))
         def _load_region_with_optin(sec_dict, def_rad):
             reg = config_loader.sanitize_sdr_region(sec_dict, default_radius_mi=def_rad)
             if reg is not None:
@@ -2132,6 +2260,9 @@ class PygameSetupWizard:
         )
         self.fred_region: Optional[Dict[str, Any]] = _load_region_with_optin(
             ex_fred_g, config_loader.DEFAULT_FRED_RX_RADIUS_MI
+        )
+        self.vox_region: Optional[Dict[str, Any]] = _load_region_with_optin(
+            ex_vox_g, config_loader.DEFAULT_VOX_RX_RADIUS_MI
         )
         self.region_map_modal: Optional[SdrRegionMapModal] = None
         self._tile_mgr: Optional[WizardTileMapManager] = None
@@ -2166,7 +2297,8 @@ class PygameSetupWizard:
         layout = {
             "next": (self.width - 150, self.height - 55, 125, 38),
             "back": (25, self.height - 55, 100, 38),
-            "install": (35, 480, 260, 38),
+            "install": (35, 492, 260, 38),
+            "install_opt": (315, 492, 330, 38),
             "card_local": (35, 130, 790, 92),
             "card_cloud": (35, 234, 790, 92),
             "card_client": (35, 338, 790, 95),
@@ -2240,6 +2372,21 @@ class PygameSetupWizard:
             "fred_map_btn": (50, 372, 175, 32),
             "fred_same_grabber": (235, 372, 155, 32),
             "fred_map_clear": (400, 372, 62, 32),
+            # Dedicated Step 9 (AAR 160 MHz Voice & DTMF Crossings Vox) widgets
+            "vox_enable_cb": (45, 128, 600, 28),
+            "vox_dev_minus": (50, 196, 40, 34),
+            "vox_dev_val": (95, 196, 70, 34),
+            "vox_dev_plus": (170, 196, 40, 34),
+            "vox_gain": (260, 196, 230, 34),
+            "vox_ppm": (530, 196, 265, 34),
+            "vox_chans": (50, 268, 745, 34),
+            "vox_preset_common": (50, 310, 185, 30),
+            "vox_preset_low": (245, 310, 175, 30),
+            "vox_preset_mid": (430, 310, 175, 30),
+            "vox_preset_high": (615, 310, 180, 30),
+            "vox_map_btn": (50, 372, 175, 32),
+            "vox_same_grabber": (235, 372, 155, 32),
+            "vox_map_clear": (400, 372, 62, 32),
             "sdr_mode_auto": (50, 205, 100, 32),
             "sdr_mode_pipe": (156, 205, 100, 32),
             "sdr_mode_tcp": (262, 205, 100, 32),
@@ -2304,18 +2451,27 @@ class PygameSetupWizard:
         if target == "fred":
             # Keep Grabber's blurred center, cap enclosing radius to Fred's ~12-16 mi RF footprint
             copied["region_radius_mi"] = round(min(float(copied.get("region_radius_mi", 16.0)), 16.0), 2)
+        elif target in ("vox", "bell"):
+            # Keep Grabber's blurred center, cap enclosing radius to Vox's ~15-20 mi VHF RF footprint
+            copied["region_radius_mi"] = round(min(float(copied.get("region_radius_mi", 20.0)), 20.0), 2)
+            target = "vox"
         setattr(self, f"{target}_region", copied)
         self.status_msg = ""
         return dict(copied)
 
     def clear_sdr_region(self, target: str):
+        if target == "bell":
+            target = "vox"
         setattr(self, f"{target}_region", None)
 
     def _open_region_map_modal(self, target: str):
+        if target == "bell":
+            target = "vox"
         specs = {
             "grabber": ("PTC Grabber — Optional Approx. RF Area", config_loader.DEFAULT_PTC_RX_RADIUS_MI, 6.0, 45.0),
             "latch": ("ATCS Latch — Optional Approx. RF Area", config_loader.DEFAULT_ATCS_RX_RADIUS_MI, 6.0, 40.0),
             "fred": ("Fred (450 MHz EOT/HOT/DPU) — Optional RF Area", config_loader.DEFAULT_FRED_RX_RADIUS_MI, 6.0, 24.0),
+            "vox": ("Vox (160 MHz AAR Voice & DTMF) — Optional RF Area", config_loader.DEFAULT_VOX_RX_RADIUS_MI, 6.0, 30.0),
         }
         title, def_r, min_r, max_r = specs.get(target, specs["fred"])
         existing = getattr(self, f"{target}_region", None)
@@ -2473,6 +2629,12 @@ class PygameSetupWizard:
             fred_ppm_int = int(fred_ppm_raw) if fred_ppm_raw else ppm_int
         except ValueError:
             fred_ppm_int = ppm_int
+        vox_gain_str = self.fields.get("vox_gain", gain_str).strip() or gain_str
+        vox_ppm_raw = self.fields.get("vox_ppm", str(ppm_int)).strip()
+        try:
+            vox_ppm_int = int(vox_ppm_raw) if vox_ppm_raw else ppm_int
+        except ValueError:
+            vox_ppm_int = ppm_int
 
         merged_parsers, merged_spy_rules, _, _ = resolve_preserved_parser_rules(self.existing)
 
@@ -2490,10 +2652,13 @@ class PygameSetupWizard:
             device_index=dev_idx,
             atcs_device_index=getattr(self, "atcs_device_index", config_loader.DEFAULT_ATCS_DEVICE),
             fred_device_index=getattr(self, "fred_device_index", config_loader.DEFAULT_FRED_DEVICE),
+            vox_device_index=getattr(self, "vox_device_index", config_loader.DEFAULT_VOX_DEVICE),
             latch_enabled=(getattr(self, "latch_enabled", True) if dep_mode_val != "engines_viewers" else False),
             latch_chans=self.fields.get("latch_chans", "BCP1,BCP2,BCP3,BCP4,BCP5,BCP6").strip() or "BCP1,BCP2,BCP3,BCP4,BCP5,BCP6",
             fred_enabled=(getattr(self, "fred_enabled", True) if dep_mode_val != "engines_viewers" else False),
             fred_chans=self.fields.get("fred_chans", "EOT,DPU3,DPU4").strip() or "EOT,DPU3,DPU4",
+            vox_enabled=(getattr(self, "vox_enabled", True) if dep_mode_val != "engines_viewers" else False),
+            vox_chans=self.fields.get("vox_chans", config_loader.DEFAULT_VOX_CHANS).strip() or config_loader.DEFAULT_VOX_CHANS,
             sdr=sdr_val,
             gain=gain_str,
             ppm=ppm_int,
@@ -2501,6 +2666,8 @@ class PygameSetupWizard:
             latch_ppm=latch_ppm_int if dep_mode_val != "engines_viewers" else None,
             fred_gain=fred_gain_str if dep_mode_val != "engines_viewers" else None,
             fred_ppm=fred_ppm_int if dep_mode_val != "engines_viewers" else None,
+            vox_gain=vox_gain_str if dep_mode_val != "engines_viewers" else None,
+            vox_ppm=vox_ppm_int if dep_mode_val != "engines_viewers" else None,
             packet_source=pkt_src_val,
             flux_mcast_group=flux_grp,
             flux_mcast_port=flux_prt,
@@ -2513,9 +2680,11 @@ class PygameSetupWizard:
             grabber_region=self.grabber_region if dep_mode_val != "engines_viewers" else None,
             latch_region=self.latch_region if dep_mode_val != "engines_viewers" else None,
             fred_region=self.fred_region if dep_mode_val != "engines_viewers" else None,
+            vox_region=self.vox_region if dep_mode_val != "engines_viewers" else None,
             parsers=merged_parsers,
             spy_rules=merged_spy_rules,
         )
+        config_loader.preserve_emp_config(self.existing, cfg)
         finalize_install(cfg, self.autostart_boot)
         return cfg
 
@@ -2815,6 +2984,19 @@ class PygameSetupWizard:
                     int(fp)
                 except ValueError:
                     return False, "Fred Freq Correction (PPM) must be an integer (e.g. 0, -15, 20)."
+        if self.step == 9 and getattr(self, "vox_enabled", True):
+            vg = self.fields.get("vox_gain", "auto").strip().lower()
+            if vg and vg != "auto":
+                try:
+                    float(vg)
+                except ValueError:
+                    return False, "Vox Tuner Gain must be 'auto' or a number in dB (e.g. 28.0)."
+            vp = self.fields.get("vox_ppm", "0").strip()
+            if vp:
+                try:
+                    int(vp)
+                except ValueError:
+                    return False, "Vox Freq Correction (PPM) must be an integer (e.g. 0, -15, 20)."
         return True, ""
 
     def _handle_mouse(self, event):
@@ -2848,9 +3030,9 @@ class PygameSetupWizard:
                                 target=lambda: setattr(self, "local_identities", collect_local_identities(h, [self.node_identity])),
                                 daemon=True,
                             ).start()
-                        self.step = 9
+                        self.step = 10
                         return
-                    elif self.step >= 9:
+                    elif self.step >= 10:
                         self.completed = True
                         return
 
@@ -2886,7 +3068,7 @@ class PygameSetupWizard:
             self._set_active(None)
             self.status_msg = ""
             if self.deployment_mode == "engines_viewers":
-                if self.step >= 9:
+                if self.step >= 10:
                     self.step = 3
                     return
                 elif self.step == 3:
@@ -2912,6 +3094,8 @@ class PygameSetupWizard:
         if self.step == 1:
             if self._rect("install").collidepoint(pos) and not self.installing and self.missing_deps:
                 self._trigger_dependency_install()
+            elif self._rect("install_opt").collidepoint(pos) and not self.installing and self.missing_optional_deps:
+                self._trigger_dependency_install(targets=list(self.missing_optional_deps))
 
         elif self.step == 2:
             if self._rect("card_local").collidepoint(pos):
@@ -3233,6 +3417,48 @@ class PygameSetupWizard:
                     self._set_active(None)
 
         elif self.step == 9:
+            if self._rect("vox_enable_cb").collidepoint(pos):
+                self.vox_enabled = not self.vox_enabled
+                self._set_active(None)
+            elif self.vox_enabled:
+                if self._rect("vox_dev_minus").collidepoint(pos):
+                    self.vox_device_index = max(0, self.vox_device_index - 1)
+                elif self._rect("vox_dev_plus").collidepoint(pos):
+                    self.vox_device_index = min(15, self.vox_device_index + 1)
+                elif self._rect("vox_gain").collidepoint(pos):
+                    self._set_active("vox_gain")
+                    self.cursor_pos = self._calc_cursor_pos("vox_gain", pos[0])
+                elif self._rect("vox_ppm").collidepoint(pos):
+                    self._set_active("vox_ppm")
+                    self.cursor_pos = self._calc_cursor_pos("vox_ppm", pos[0])
+                elif self._rect("vox_map_btn").collidepoint(pos):
+                    self._set_active(None)
+                    self._open_region_map_modal("vox")
+                elif self._rect("vox_same_grabber").collidepoint(pos):
+                    self._set_active(None)
+                    self.copy_grabber_region_to("vox")
+                elif self.vox_region is not None and self._rect("vox_map_clear").collidepoint(pos):
+                    self._set_active(None)
+                    self.clear_sdr_region("vox")
+                elif self._rect("vox_chans").collidepoint(pos):
+                    self._set_active("vox_chans")
+                    self.cursor_pos = self._calc_cursor_pos("vox_chans", pos[0])
+                elif self._rect("vox_preset_common").collidepoint(pos):
+                    self.fields["vox_chans"] = config_loader.DEFAULT_VOX_CHANS
+                    self._set_active(None)
+                elif self._rect("vox_preset_low").collidepoint(pos):
+                    self.fields["vox_chans"] = "7,11,14,18,22,26,28,32,36"
+                    self._set_active(None)
+                elif self._rect("vox_preset_mid").collidepoint(pos):
+                    self.fields["vox_chans"] = "38,42,46,50,54,58,62,66"
+                    self._set_active(None)
+                elif self._rect("vox_preset_high").collidepoint(pos):
+                    self.fields["vox_chans"] = "68,72,76,80,84,88,92,96"
+                    self._set_active(None)
+                else:
+                    self._set_active(None)
+
+        elif self.step == 10:
             if self._rect("boot_cb").collidepoint(pos):
                 self.autostart_boot = not self.autostart_boot
             elif self._rect("firewall_copy").collidepoint(pos):
@@ -3576,18 +3802,22 @@ class PygameSetupWizard:
 
         threading.Thread(target=_worker, daemon=True).start()
 
-    def _trigger_dependency_install(self):
-        """Spawns background installation thread."""
+    def _trigger_dependency_install(self, targets: Optional[List[Tuple[str, str, str]]] = None):
+        """Spawns background installation thread for required or optional packages."""
+        pkgs = list(targets) if targets is not None else list(self.missing_deps)
+        if not pkgs:
+            return
         self.installing = True
         self.install_log.append("Starting automated package installation via pip...")
 
         def _worker():
-            total = len(self.missing_deps)
-            for idx, (pkg, _, _) in enumerate(self.missing_deps):
+            total = len(pkgs)
+            for idx, (pkg, _, _) in enumerate(pkgs):
                 self.install_log.append(f"Downloading & installing {pkg}...")
                 install_package_stream(pkg, output_callback=lambda l: self.install_log.append(l[-80:]))
                 self.install_progress = (idx + 1) / float(total)
             self.missing_deps = check_missing_dependencies()
+            self.missing_optional_deps = check_missing_optional_dependencies()
             self.installing = False
             self.install_log.append("Dependency installation completed.")
 
@@ -3727,7 +3957,7 @@ class PygameSetupWizard:
                 1: "Step 1 of 4: System Dependencies & Python Packages",
                 2: "Step 2 of 4: Deployment Topology Selection",
                 3: "Step 3 of 4: Packet Source & Network Connection",
-                7: "Step 4 of 4: Boot Automation & Windows Firewall",
+                10: "Step 4 of 4: Boot Automation & Windows Firewall",
             }
             lbl_text = ev_titles.get(self.step, f"Step {self.step} of 4")
         else:
@@ -3747,7 +3977,7 @@ class PygameSetupWizard:
         pygame.draw.line(self.screen, COLOR_BORDER, (0, self.height - 70), (self.width, self.height - 70), 1)
 
         btn_next = self._rect("next")
-        next_txt = "Finish" if (self.step == self.total_steps or (self.deployment_mode == "engines_viewers" and self.step == 9)) else "Next Step >"
+        next_txt = "Finish" if (self.step == self.total_steps or (self.deployment_mode == "engines_viewers" and self.step == 10)) else "Next Step >"
         pygame.draw.rect(self.screen, COLOR_ACCENT, btn_next, border_radius=4)
         lbl_next = self.font_h2.render(next_txt, True, (10, 10, 10))
         self.screen.blit(lbl_next, lbl_next.get_rect(center=btn_next.center))
@@ -3763,26 +3993,46 @@ class PygameSetupWizard:
 
     def _draw_step1(self):
         import pygame
-        txt = self.font_body.render("Checking required runtime packages for your platform:", True, COLOR_TEXT)
-        self.screen.blit(txt, (35, 110))
+        txt = self.font_body.render("Checking required & recommended runtime packages for your platform:", True, COLOR_TEXT)
+        self.screen.blit(txt, (35, 108))
 
-        y = 145
+        y = 136
         for pkg_name, import_name, desc in DEPENDENCIES:
-            card_r = pygame.Rect(35, y, 790, 48)
+            card_r = pygame.Rect(35, y, 790, 41)
             pygame.draw.rect(self.screen, COLOR_CARD, card_r, border_radius=4)
             pygame.draw.rect(self.screen, COLOR_BORDER, card_r, 1, border_radius=4)
 
             p_lbl = self.font_h2.render(pkg_name, True, COLOR_TEXT)
             d_lbl = self.font_sm.render(desc, True, COLOR_TEXT_DIM)
-            self.screen.blit(p_lbl, (50, y + 8))
-            self.screen.blit(d_lbl, (50, y + 27))
+            self.screen.blit(p_lbl, (50, y + 4))
+            self.screen.blit(d_lbl, (50, y + 23))
 
             is_missing = any(pkg_name == m[0] for m in self.missing_deps)
             status_txt = "MISSING" if is_missing else "INSTALLED"
             color = COLOR_RED if is_missing else COLOR_GREEN
             st_lbl = self.font_h2.render(status_txt, True, color)
-            self.screen.blit(st_lbl, (card_r.right - 120, y + 15))
-            y += 56
+            self.screen.blit(st_lbl, (card_r.right - 120, y + 12))
+            y += 46
+
+        opt_hdr = self.font_sm.render("Recommended Optional Package (for smooth ApexBOSVox speaker voice output):", True, COLOR_ACCENT)
+        self.screen.blit(opt_hdr, (35, max(416, y + 2)))
+        opt_y = max(435, y + 20)
+        for pkg_name, import_name, desc in OPTIONAL_RECOMMENDED_DEPS:
+            card_r = pygame.Rect(35, opt_y, 790, 44)
+            pygame.draw.rect(self.screen, COLOR_CARD, card_r, border_radius=4)
+            pygame.draw.rect(self.screen, COLOR_BORDER, card_r, 1, border_radius=4)
+
+            p_lbl = self.font_h2.render(f"{pkg_name}  [RECOMMENDED]", True, COLOR_ACCENT)
+            d_lbl = self.font_sm.render(desc, True, COLOR_TEXT_DIM)
+            self.screen.blit(p_lbl, (50, opt_y + 5))
+            self.screen.blit(d_lbl, (50, opt_y + 24))
+
+            is_opt_missing = any(pkg_name == m[0] for m in self.missing_optional_deps)
+            status_txt = "RECOMMENDED" if is_opt_missing else "INSTALLED"
+            color = COLOR_YELLOW if is_opt_missing else COLOR_GREEN
+            st_lbl = self.font_h2.render(status_txt, True, color)
+            self.screen.blit(st_lbl, (card_r.right - 135, opt_y + 13))
+            opt_y += 50
 
         if self.missing_deps:
             btn_r = self._rect("install")
@@ -3790,10 +4040,17 @@ class PygameSetupWizard:
             btn_lbl = self.font_h2.render("Install Missing Packages" if not self.installing else "Installing...", True, (10, 10, 10))
             self.screen.blit(btn_lbl, btn_lbl.get_rect(center=btn_r.center))
 
+        if self.missing_optional_deps:
+            btn_opt = self._rect("install_opt")
+            pygame.draw.rect(self.screen, COLOR_ACCENT if not self.installing else COLOR_BORDER, btn_opt, border_radius=4)
+            opt_txt = "Install Recommended (sounddevice)" if not self.installing else "Installing..."
+            opt_lbl = self.font_h2.render(opt_txt, True, (10, 10, 10))
+            self.screen.blit(opt_lbl, opt_lbl.get_rect(center=btn_opt.center))
+
         if self.install_log:
             last_line = self.install_log[-1]
             log_lbl = self.font_sm.render(last_line[:85], True, COLOR_ACCENT)
-            self.screen.blit(log_lbl, (35, 525))
+            self.screen.blit(log_lbl, (35, 536))
 
     def _draw_step2(self):
         import pygame
@@ -3881,13 +4138,40 @@ class PygameSetupWizard:
             self._draw_button("key_paste", "📋 Paste", COLOR_BTN_HOVER)
             self._draw_button("key_regen", "New Key", COLOR_BTN_HOVER)
 
-            card = pygame.Rect(50, 415, 760, 95)
+            card = pygame.Rect(50, 405, 760, 74)
             pygame.draw.rect(self.screen, COLOR_CARD, card, border_radius=6)
             pygame.draw.rect(self.screen, COLOR_BORDER, card, 1, border_radius=6)
-            self.screen.blit(self.font_h2.render("Banc Whitelist Configuration:", True, COLOR_ACCENT), (65, 425))
-            self.screen.blit(self.font_sm.render("Ensure this client workstation identity is listed in whitelist.txt on the Banc server:", True, COLOR_TEXT), (65, 448))
+            self.screen.blit(self.font_h2.render("Banc Whitelist Configuration:", True, COLOR_ACCENT), (65, 412))
+            self.screen.blit(self.font_sm.render("Ensure this client workstation identity is listed in whitelist.txt on the Banc server:", True, COLOR_TEXT), (65, 433))
             id_txt = ", ".join(self.local_identities[:4]) if self.local_identities else self.node_identity
-            self.screen.blit(self.font_body.render(f"Identity: {id_txt}", True, COLOR_GREEN), (65, 472))
+            self.screen.blit(self.font_body.render(f"Identity: {id_txt}", True, COLOR_GREEN), (65, 452))
+            self._draw_sec605_warning_box(50, 484, 760, 58, compact=True)
+
+    def _draw_sec605_warning_box(self, x: int, y: int, w: int, h: int, compact: bool = False):
+        """Renders the 47 U.S.C. Sec. 605 Red & Yellow legal warning card during Banc setup."""
+        import pygame
+        box = pygame.Rect(x, y, w, h)
+        pygame.draw.rect(self.screen, (42, 12, 14), box, border_radius=6)
+        pygame.draw.rect(self.screen, COLOR_RED, box, 2, border_radius=6)
+        hdr_h = 20 if compact else 24
+        pygame.draw.rect(self.screen, (175, 24, 24), (x, y, w, hdr_h), border_radius=4)
+        title = "LEGAL WARNING: 47 U.S.C. \u00a7 605 - UNAUTHORIZED PUBLICATION OR USE OF COMMUNICATIONS"
+        t_font = self.font_sm if compact else self.font_h2
+        t_surf = t_font.render(title, True, COLOR_YELLOW)
+        self.screen.blit(t_surf, (x + 10, y + (3 if compact else 4)))
+        if compact:
+            msg = (
+                "Unauthorized interception, divulgence, publication, or use of non-public communications "
+                "violates federal law (47 U.S.C. \u00a7 605). Operate Banc in compliance with applicable law."
+            )
+            self._draw_wrapped_text(msg, x + 10, y + hdr_h + 4, w - 20, COLOR_YELLOW, line_spacing=14, max_lines=2)
+        else:
+            msg = (
+                "Under 47 U.S.C. \u00a7 605, unauthorized interception, receipt, divulgence, publication, or use "
+                "of non-public communications for your own or another's benefit is prohibited by federal law "
+                "and carries civil and criminal penalties. Ensure your ApexBOSBanc deployment complies with law."
+            )
+            self._draw_wrapped_text(msg, x + 12, y + hdr_h + 7, w - 24, COLOR_YELLOW, line_spacing=16, max_lines=4)
 
     def _draw_step3(self):
         import pygame
@@ -3903,7 +4187,7 @@ class PygameSetupWizard:
         if self.remote_substep == "vm_prereq":
             h1 = self.font_h2.render("Setup Cloud Banc from Scratch - Cloud Linux VM Prerequisites", True, COLOR_ACCENT)
             self.screen.blit(h1, (35, 115))
-            box = pygame.Rect(35, 150, 790, 290)
+            box = pygame.Rect(35, 150, 790, 285)
             pygame.draw.rect(self.screen, COLOR_CARD, box, border_radius=6)
             pygame.draw.rect(self.screen, COLOR_BORDER, box, 1, border_radius=6)
             lines = [
@@ -3917,10 +4201,11 @@ class PygameSetupWizard:
                 ("", COLOR_TEXT),
                 ("Once your Linux VM is running and reachable via SSH, click 'Next Step >' to deploy.", COLOR_GREEN),
             ]
-            ly = 170
+            ly = 166
             for text_line, col in lines:
                 self.screen.blit(self.font_body.render(text_line, True, col), (55, ly))
-                ly += 28
+                ly += 27
+            self._draw_sec605_warning_box(35, 444, 790, 96, compact=False)
             return
 
         if self.remote_substep == "ssh_deploy":
@@ -3968,6 +4253,8 @@ class PygameSetupWizard:
                 ey = self._draw_wrapped_text(f"Error: {err_text}", 50, 444, 760, COLOR_RED, line_spacing=17, max_lines=3)
                 instruction = "Deployment encountered an error. Click 'Proceed Anyway >' or 'Next Step >' to finish setup."
                 self._draw_wrapped_text(instruction, 50, ey + 4, 760, (255, 190, 80), line_spacing=17, max_lines=2)
+            else:
+                self._draw_sec605_warning_box(50, 444, 760, 96, compact=False)
             return
 
         txt = self.font_body.render("Select where ApexBOSBanc is hosted and how you want to configure it:", True, COLOR_TEXT)
@@ -3994,6 +4281,8 @@ class PygameSetupWizard:
             else:
                 hint = self.font_sm.render("Click 'Next Step >' to review Linux VM requirements and deploy ApexBOSBanc via SCP/SSH.", True, COLOR_ACCENT)
                 self.screen.blit(hint, (75, 310))
+
+        self._draw_sec605_warning_box(35, 412, 790, 120, compact=False)
 
     def _draw_step4(self):
         if self.deployment_mode == "local":
@@ -4432,6 +4721,81 @@ class PygameSetupWizard:
 
     def _draw_step9(self):
         import pygame
+        intro = self.font_body.render("Configure optional 160 MHz AAR VHF Voice & DTMF crossing (ApexBOSVox) receiver on a dedicated SDR:", True, COLOR_TEXT)
+        self.screen.blit(intro, (35, 98))
+
+        # Include / Exclude Checkbox
+        box_r = pygame.Rect(45, 132, 20, 20)
+        pygame.draw.rect(self.screen, (24, 32, 45), box_r, border_radius=3)
+        pygame.draw.rect(self.screen, COLOR_ACCENT if self.vox_enabled else COLOR_BORDER, box_r, 1, border_radius=3)
+        if self.vox_enabled:
+            pygame.draw.rect(self.screen, COLOR_ACCENT, (box_r.x + 3, box_r.y + 3, 14, 14), border_radius=2)
+        cb_lbl = self.font_h2.render(
+            "Include ApexBOSVox (160 MHz AAR VHF Voice & DTMF) on Launcher" if self.vox_enabled else "Exclude ApexBOSVox (Vox disabled — hidden from Launcher)",
+            True, COLOR_GREEN if self.vox_enabled else COLOR_TEXT_DIM,
+        )
+        self.screen.blit(cb_lbl, (76, 132))
+
+        if not self.vox_enabled:
+            note = self.font_body.render("Unchecked: ApexBOSVox will be excluded. Click Next Step to continue.", True, COLOR_TEXT_DIM)
+            self.screen.blit(note, (50, 195))
+            return
+
+        l_dev = self.font_h2.render("Vox Device Index:", True, COLOR_TEXT)
+        self.screen.blit(l_dev, (50, 172))
+        self._draw_button("vox_dev_minus", "-", COLOR_BTN_HOVER)
+        pygame.draw.rect(self.screen, (24, 32, 45), self._rect("vox_dev_val"), border_radius=4)
+        pygame.draw.rect(self.screen, COLOR_BORDER, self._rect("vox_dev_val"), 1, border_radius=4)
+        bdv = self.font_h2.render(str(self.vox_device_index), True, COLOR_ACCENT)
+        self.screen.blit(bdv, bdv.get_rect(center=self._rect("vox_dev_val").center))
+        self._draw_button("vox_dev_plus", "+", COLOR_BTN_HOVER)
+
+        l_bgain = self.font_h2.render("Tuner Gain (dB or 'auto'):", True, COLOR_TEXT)
+        self.screen.blit(l_bgain, (260, 172))
+        self._draw_field("vox_gain", placeholder="e.g. auto, 28.0")
+
+        l_bppm = self.font_h2.render("Freq Correction (PPM):", True, COLOR_TEXT)
+        self.screen.blit(l_bppm, (530, 172))
+        self._draw_field("vox_ppm", placeholder="e.g. 0")
+
+        l_ch = self.font_h2.render("AAR VHF Channels to Monitor (Ch 007-097, e.g. 14,22,28,36,42,50,58,66,72,84):", True, COLOR_TEXT)
+        self.screen.blit(l_ch, (50, 244))
+        self._draw_field("vox_chans", placeholder="e.g. 14,22,28,36,42,50,58,66,72,84")
+        self._draw_button("vox_preset_common", "Common Road (10 Ch)", COLOR_BTN_HOVER)
+        self._draw_button("vox_preset_low", "Low Band (07-36)", COLOR_BTN_HOVER)
+        self._draw_button("vox_preset_mid", "Mid Band (38-66)", COLOR_BTN_HOVER)
+        self._draw_button("vox_preset_high", "High Band (68-96)", COLOR_BTN_HOVER)
+
+        # Optional privacy-blurred RF Area picker for Vox SDR (15-20 mi VHF scoping)
+        b_reg_hdr = self.font_sm.render("Optional RF Area (15-20 mi AAR VHF Scoping for Banc):", True, COLOR_TEXT_DIM)
+        self.screen.blit(b_reg_hdr, (50, 352))
+        self._draw_button("vox_map_btn", "Set RF Area (Map)...", COLOR_BTN_HOVER)
+        self._draw_button("vox_same_grabber", "Same as Grabber", COLOR_BTN_HOVER if self.grabber_region else COLOR_CARD, COLOR_TEXT if self.grabber_region else COLOR_TEXT_DIM)
+        b_sum, b_set = self._format_region_summary(self.vox_region, "RF Area: Auto (uses Grabber / PTC WIU)")
+        if b_set:
+            self._draw_button("vox_map_clear", "Clear", (110, 48, 48))
+            b_sum_x = 472
+        else:
+            b_sum_x = 402
+        self.screen.blit(self.font_sm.render(b_sum, True, COLOR_GREEN if b_set else COLOR_TEXT_DIM), (b_sum_x, 381))
+
+        card = pygame.Rect(45, 418, 760, 128)
+        pygame.draw.rect(self.screen, COLOR_CARD, card, border_radius=6)
+        pygame.draw.rect(self.screen, COLOR_BORDER, card, 1, border_radius=6)
+        info_lines = [
+            "160 MHz AAR VHF Band (Ch 007 - 097, 160.215 - 161.565 MHz, 1.35 MHz total span):",
+            "  A single 1.92 MS/s RTL-SDR covers ALL 91 AAR voice channels simultaneously!",
+            "  ApexBOSVox decodes AAR VHF radio voice (to speakers) and locomotive DTMF codes",
+            "  (e.g. *123 / #123) and drives Crossing elements in ApexBOS Engine & Viewer.",
+            "  Configure each Crossing's DTMF codes in ApexBOSCreator.",
+            "  Ports: ZMQ PUB :18401 | Chroma IQ :18499 | Chroma Ctrl :18498.",
+        ]
+        for idx_l, txt_l in enumerate(info_lines):
+            c_l = COLOR_ACCENT if idx_l == 0 else COLOR_TEXT_DIM
+            self.screen.blit(self.font_sm.render(txt_l, True, c_l), (60, 428 + idx_l * 19))
+
+    def _draw_step10(self):
+        import pygame
         txt = self.font_body.render("Configure automatic startup services, firewall permissions, and shortcuts:", True, COLOR_TEXT)
         self.screen.blit(txt, (35, 105))
 
@@ -4511,6 +4875,7 @@ def main():
         dev = _arg_value("--device")
         atcs_dev = _arg_value("--atcs-device")
         fred_dev = _arg_value("--fred-device")
+        vox_dev = _arg_value("--vox-device") or _arg_value("--bell-device")
         run_cli_wizard(
             auto_defaults=("--yes" in sys.argv),
             auth_secret=_arg_value("--auth-secret"),
@@ -4518,6 +4883,7 @@ def main():
             device_index=int(dev) if dev and dev.isdigit() else None,
             atcs_device_index=int(atcs_dev) if atcs_dev and atcs_dev.isdigit() else None,
             fred_device_index=int(fred_dev) if fred_dev and fred_dev.isdigit() else None,
+            vox_device_index=int(vox_dev) if vox_dev and vox_dev.isdigit() else None,
             sdr_path=_arg_value("--sdr-path"),
         )
     else:

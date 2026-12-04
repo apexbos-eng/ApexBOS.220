@@ -55,9 +55,9 @@ sleep 1
 
 # 4. Start Banc (tmux preferred, fallback screen, fallback nohup)
 if [ -n "$ACTIVATE_SCRIPT" ]; then
-    LAUNCH_CMD=". '$ACTIVATE_SCRIPT' && cd '$SCRIPT_DIR' && '$PY_BIN' ApexBOSBanc.py --config banc.json >> banc.log 2>&1"
+    LAUNCH_CMD=". '$ACTIVATE_SCRIPT' && cd '$SCRIPT_DIR' && '$PY_BIN' ApexBOSBanc.py --config banc.json --acknowledge-warning >> banc.log 2>&1"
 else
-    LAUNCH_CMD="cd '$SCRIPT_DIR' && '$PY_BIN' ApexBOSBanc.py --config banc.json >> banc.log 2>&1"
+    LAUNCH_CMD="cd '$SCRIPT_DIR' && '$PY_BIN' ApexBOSBanc.py --config banc.json --acknowledge-warning >> banc.log 2>&1"
 fi
 
 if command -v tmux >/dev/null 2>&1; then
@@ -68,7 +68,7 @@ elif command -v screen >/dev/null 2>&1; then
     screen -dmS apexbos_banc bash -c "$LAUNCH_CMD"
 else
     echo "[*] tmux/screen not found; launching via nohup..."
-    nohup "$PY_BIN" ApexBOSBanc.py --config banc.json >> banc.log 2>&1 < /dev/null &
+    nohup "$PY_BIN" ApexBOSBanc.py --config banc.json --acknowledge-warning >> banc.log 2>&1 < /dev/null &
 fi
 
 # 5. Health Check & Diagnostic Reporting

@@ -169,9 +169,14 @@ Banc instances can form resilient distributed networks using mirror relays:
 - Built-in **hop and loop suppression**: Relayed packets and messages carry cryptographic relay UIDs (`_relayed: True`, `_relay_uid`) to prevent duplicate rebroadcasts.
 - Automatic reconnection with exponential backoff if a peer server temporarily drops.
 
-### 5. Local Console Display, ANSI Fallback & Telnet Remote Management
+### 5. Local Console Display, ANSI Fallback, Telnet & 47 U.S.C. § 605 Compliance (`v26.1205.10`)
+- **47 U.S.C. § 605 Legal Warning Banner**: Upon startup, `ApexBOSBanc` displays a prominent Red & Yellow legal notice reminding operators of federal communications restrictions under **47 U.S.C. § 605**:
+  - **Interactive Terminal Launch**: Prompts the operator to press **`Enter`** to acknowledge reading the warning before binding server sockets.
+  - **Automatic Boot / Script Detection**: Automatically detects non-interactive execution (`systemd`, cron, `nohup`, Windows Task Scheduler, piped stdin, or `--accept-sec605`) and logs the banner without blocking on `Enter`.
+  - **Telnet Session Banner & Setup Wizard**: Automatically transmits the Red & Yellow 47 U.S.C. § 605 notice at the start of every Telnet (`ui_port: 23010`) connection and displays it during Step 3 (Cloud Banc Configuration) of [setup_wizard.py](setup_wizard.py).
 - **Local Console (`--display`)**: Renders the animated ANSI dashboard directly into your SSH terminal or command prompt, automatically falling back to clean plain-text scroll mode (`--no-tui --no-color`) on Legacy Windows Consoles, `TERM=dumb`, or redirected non-TTY outputs.
 - **Telnet Server (`ui_port: 23010`)**: Allows dispatchers to connect remotely using standard telnet or netcat clients (`telnet <banc-ip> 23010`) to view live metrics and issue administrative commands without accessing the server shell.
+- **Python 3.6+ & `BELL/VOX` Support**: Updated for Python 3.6+ compatibility across older cloud Linux VMs and tracks 160 MHz AAR VHF (`bell`/`vox`) alongside PTC/ATCS/FRED telemetry.
 
 ### 6. Privacy-Preserving Multi-SDR RF Triangulation (`rf_localizer.py`)
 When multiple geographically separated SDR stations feed the same Banc server, `ApexBOSBanc` automatically runs [rf_localizer.py](rf_localizer.py) to estimate transmitter locations without compromising receiver privacy:
@@ -335,7 +340,7 @@ tail -f ~/ApexBOSBanc/banc.log
 
 Expected log output:
 ```text
-[*] Starting ApexBOSBanc v26.1127.14 (PID: 12450)
+[*] Starting ApexBOSBanc v26.1205.10 (PID: 12450)
 [INFO ] Initializing SQLite database at 'banc.db'...
 [INFO ] Data server listening on [::]:23009 (dual-stack / IPv6)
 [INFO ] Telnet UI server listening on [::1]:23010

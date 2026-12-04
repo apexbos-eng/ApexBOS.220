@@ -50,6 +50,7 @@ Built on Pygame with anti-aliased vector rendering, the Creator allows hobbyists
    - [In-Place Property Editor (`CreatorInplaceEditor.png`)](#in-place-property-editor-creatorinplaceeditorpng)
    - [Related Element Hover Highlighting (`CreatorRelatedElementsHover.png`)](#related-element-hover-highlighting-creatorrelatedelementshoverpng)
    - [Simulation & Verification Studio (`CreatorSimulationVerification.png`)](#simulation--verification-studio-creatorsimulationverificationpng)
+   - [WIU / CTC Discovery Auto-Import Prompt (`CreatorWiuDiscoveryPrompt.png`)](#wiu--ctc-discovery-auto-import-prompt-creatorwiudiscoverypromptpng)
 3. [GPS-Driven Layout Authoring Tutorial](#gps-driven-layout-authoring-tutorial)
    - [Concept: Grounding Schematics in Real Geography](#concept-grounding-schematics-in-real-geography)
    - [Step-by-Step Walkthrough: Building a Simple Interlocking](#step-by-step-walkthrough-building-a-simple-interlocking)
@@ -213,6 +214,15 @@ Below is the visual gallery of the Creator's operational tools:
 
 ---
 
+### WIU / CTC Discovery Auto-Import Prompt (`CreatorWiuDiscoveryPrompt.png`)
+
+![ApexBOS Creator WIU / CTC Discovery Auto-Import Prompt](images/Creator/CreatorWiuDiscoveryPrompt.png)
+
+- **Automatic Layout-Tied Discovery Check**: Whenever you open or load a layout in **ApexBOS Creator**, it automatically checks for a matching `<layout_stem>_wiu_discovery.json` exported from [ApexBOS Viewer](VIEWER_README.md)'s Research Mode (`T` / `P`).
+- **One-Click Ground-Truth Incorporation**: Lists discovered and `[CONFIRMED]` ground-truth WIU IDs, CTC `CP` addresses, and bit offsets (`sig_bit_offset`, `cmd_bit_offset`, `occ_bit_offset`). Press `Y` / `Enter` (**`Incorporate into Layout`**) to apply the confirmed telemetry bindings cleanly onto your schematic elements, or `N` / `Esc` (**`Skip`**) to leave the layout untouched.
+
+---
+
 ## GPS-Driven Layout Authoring Tutorial
 
 The **GPS-Driven Authoring Technique** is the fastest and most accurate way to create prototypical railway layouts in ApexBOS.
@@ -300,6 +310,7 @@ Elements can also be placed manually using the top toolbar buttons or numeric ke
 | `8` | **Diamond** | `diamond` | Places non-interlocked rail crossing diamond. |
 | `9` | **Label** | `label` | Places customizable text banner, milepost, or control point name. |
 | `0` | **Track Jump** | `track_jump` | Places broken-line track connector for layout jumps across screen edges. |
+| Toolbar | **`+EMP`** | `emp_panel` | Adds the **EMP Monitor Panel** to the layout. **To monitor non-private EMP messages in the Viewer, this panel must be added to your layout.** Built-in censorship permanently blocks private/crew EMP messages and redacts personal names. |
 
 ### 1-Cell Gapless Track Welding & 45-Degree Geometry
 
@@ -439,12 +450,16 @@ Double-clicking any element (or pressing `Enter`) opens the In-Place Property Ed
 
 ### Editing Element Properties
 - **ID, Display Label & Relative Font Sizing (`<fn±N>`)**: Assign canonical IDs (e.g. `CP_NEVADA_1`) and dispatcher display names. Embed `<fn+N>` or `<fn-N>` inside any label (e.g. `<fn+6>Main Yard` or `<fn-2>Spur`) to scale its font size relative to the base font in both Creator and Viewer. Signals also display directional orientation arrows at high zoom.
+- **Smart Non-Occluding Panel Placement**: Automatically positions the floating In-Place Property Editor so it avoids covering the edited element or its directly referenced neighbors, and caches rendered glyphs (`_CachedFont`) for smooth dragging and panning.
+- **Modifier-Key Field Picking (`Ctrl` / `Shift` Click) & Swap (`Protects <-> Rear`)**: Click track/element IDs directly on the canvas using `Ctrl` / `Shift` modifiers to populate pickable relation fields without typing, and click **Swap** (`swap_pr`) on signals to swap `Protects` and `Rear` blocks cleanly.
+- **Last-GPS Pick Reuse (`Use Last GPS`) & Auto Bit-Offset Suggestions**: Reuses your most recent map/element GPS pick across elements, automatically suggests contiguous `sig_bit_offset` / `cmd_bit_offset` / `occ_bit_offset` slots per WIU, and supports crossing DTMF tone configuration fields.
 - **Orientation**: Sets track compass heading (`E-W`, `N-S`, `NE-SW`, `NW-SE`).
 - **Length in Miles**: Physical segment length used for train speed calculation.
 
-### Wayside Interface Unit (WIU ID) & Banc RF-Estimated GPS Hints
-- Assigns the 24-bit Wayside Interface Unit (WIU) hardware address.
+### Wayside Interface Unit (WIU ID), Banc RF Hints & Layout Discovery Auto-Import
+- Assigns the 24-bit Wayside Interface Unit (WIU) hardware address and optional `Railroads` (`RRName:ID`) tags for multi-railroad discovery filtering.
 - Multiple signals and switches can share the same WIU ID to emulate integrated field controller bungalows.
+- When opening or loading a layout, Creator automatically checks for a matching layout-tied `<layout_stem>_wiu_discovery.json` exported from Viewer/Engine and displays the **WIU / CTC Discovery File Found** prompt (shown in [`CreatorWiuDiscoveryPrompt.png`](#wiu--ctc-discovery-auto-import-prompt-creatorwiudiscoverypromptpng)) to review `[CONFIRMED]` WIUs, CTC `CP` addresses, switch alignments, and bit offsets, letting you merge them in one click (`Incorporate into Layout (Y / Enter)`) or skip (`N / Esc`).
 - When syncing WIU records from **ApexBOSBanc**, unlocated WIUs are automatically enriched with anonymized multi-SDR RF location estimates (`est_gps`, containment radius, and confidence from `rf_localizer.py`) without ever overwriting verified ground-truth GPS coordinates.
 
 ### Multi-Address CTC IDs, CTC Rules & Out-of-Service (`; Z...`) Clauses
@@ -590,7 +605,7 @@ python ApexBOSCreator.py --lat 34.1234 --lon -118.6543 --radius 25.0 layouts/my_
 | `Ctrl+Y` / `Ctrl+Shift+Z`| Canvas | **Redo**: Re-applies reverted edit. |
 | `Ctrl+S` | Canvas | **Save Layout**: Writes active layout to disk. On a brand-new unnamed layout (`New -> Save`), opens an empty `Save As` prompt requiring an explicit filename. |
 | `Ctrl+Shift+S` | Canvas | **Save As**: Opens an empty filename prompt and requires entering a filename (pressing `Enter` while empty keeps the prompt open; `Esc` cancels). |
-| `Ctrl+O` | Canvas | **Open Layout**: Prompts to load an existing layout file with live autocomplete suggestions drawn from both **`CWD/*_layout.json`** and **`layouts/*.json`** (excluding `config.json` and `prefs_*`). |
+| `Ctrl+O` | Canvas | **Open Layout**: Prompts to load an existing layout file with live autocomplete suggestions drawn from both **`CWD/*_layout.json`** and **`layouts/*.json`** (excluding `config.json` and `prefs_*`); **double-clicking** any suggested filename loads or saves immediately. Creator also remembers the last edited layout on startup (`P1.layout` / state resume). |
 | `Ctrl+F` | Canvas | **Load Fragment**: Opens reusable sub-layout fragment modal. |
 | `Ctrl+Shift+F` | Canvas | **Save Fragment**: Saves selected elements as a reusable fragment. |
 | `Ctrl+B` | Canvas | **Banc Coverage**: Opens regional cloud station coverage map modal. |

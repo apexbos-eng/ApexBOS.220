@@ -42,6 +42,30 @@ from typing import Dict, Any, List, Optional, Tuple, Set
 
 from version import VERSION
 
+try:
+    from emp_panel import get_default_emp_engine_config
+except ImportError:
+    def get_default_emp_engine_config() -> Dict[str, Any]:
+        """Standalone fallback when emp_panel is absent (e.g. minimal uninstall environment)."""
+        return {
+            "emp_tracking_enabled": True,
+            "emp_track_only_configured_ids": False,
+            "emp_fade_timeout_sec": 120.0,
+            "emp_expire_timeout_sec": 900.0,
+            "emp_tracked_message_ids": "*",
+            "emp_red_alert_msg_ids": [
+                "1071", "2070", "2081", "2084", "2087", "2210",
+                "3592", "3593", "3594", "6005", "6010", "6012",
+            ],
+            "emp_cyan_msg_ids": [
+                "520", "1030", "1200", "2032", "3011", "3844", "3845", "7006",
+            ],
+            "emp_blue_alert_msg_ids": [
+                "1041", "1208", "2088", "2202",
+                "3587", "3588", "3853", "3855", "3856", "3860",
+            ],
+        }
+
 CONFIG_FILENAME = "config.json"
 CONFIG_DEFAULTS_FILENAME = "config.defaults.json"
 INSTALL_RECORD_FILENAME = "install_record.json"
@@ -59,15 +83,27 @@ DEFAULT_BASE_ZMQ_PORT = 20101
 DEFAULT_PTC_DEVICE = 0
 DEFAULT_ATCS_DEVICE = 1
 DEFAULT_FRED_DEVICE = 2
+DEFAULT_VOX_DEVICE = 3
+DEFAULT_BELL_DEVICE = DEFAULT_VOX_DEVICE
 DEFAULT_ATCS_ZMQ_PORT = 18201
 DEFAULT_ATCS_CHROMA_PORT = 18299
 DEFAULT_ATCS_CTRL_PORT = 18298
 DEFAULT_FRED_ZMQ_PORT = 18301
 DEFAULT_FRED_CHROMA_PORT = 18399
 DEFAULT_FRED_CTRL_PORT = 18398
+DEFAULT_VOX_ZMQ_PORT = 18401
+DEFAULT_VOX_CHROMA_PORT = 18499
+DEFAULT_VOX_CTRL_PORT = 18498
+DEFAULT_VOX_CHANS = "14,22,28,36,42,50,58,66,72,84"
+DEFAULT_BELL_ZMQ_PORT = DEFAULT_VOX_ZMQ_PORT
+DEFAULT_BELL_CHROMA_PORT = DEFAULT_VOX_CHROMA_PORT
+DEFAULT_BELL_CTRL_PORT = DEFAULT_VOX_CTRL_PORT
+DEFAULT_BELL_CHANS = DEFAULT_VOX_CHANS
 MILES_TO_KM = 1.609344
 KM_TO_MILES = 1.0 / MILES_TO_KM
 DEFAULT_FRED_RX_RADIUS_MI = 12.0
+DEFAULT_VOX_RX_RADIUS_MI = 15.0
+DEFAULT_BELL_RX_RADIUS_MI = DEFAULT_VOX_RX_RADIUS_MI
 DEFAULT_PTC_RX_RADIUS_MI = 25.0
 DEFAULT_ATCS_RX_RADIUS_MI = 20.0
 SDR_PRIVACY_OFFSET_MIN_MI = 2.5
@@ -81,6 +117,8 @@ DEFAULT_ENGINE_PARSERS = [
     "x06_rules.json",
     "x04_rules.json",
     "ctc_rules.json",
+    "emp_rules.json",
+    "loco_rules.json",
     "x70_rules.json",
 ]
 DEFAULT_SPY_RULES = list(DEFAULT_ENGINE_PARSERS)
@@ -346,9 +384,12 @@ def extract_sdr_regions_from_config(cfg: Any) -> Dict[str, Dict[str, float]]:
         ("grabber", "ptc", DEFAULT_PTC_RX_RADIUS_MI),
         ("latch", "atcs", DEFAULT_ATCS_RX_RADIUS_MI),
         ("fred", "fred", DEFAULT_FRED_RX_RADIUS_MI),
+        ("vox", "vox", DEFAULT_VOX_RX_RADIUS_MI),
     )
     for sec_name, proto_key, def_mi in mapping:
         sec = cfg.get(sec_name)
+        if sec is None and sec_name == "vox":
+            sec = cfg.get("bell")
         if not isinstance(sec, dict):
             continue
         clean = sanitize_sdr_region(sec, default_radius_mi=def_mi)
@@ -409,8 +450,10 @@ def extract_sdr_sensors_from_config(cfg: Any) -> Dict[str, Dict[str, float]]:
     if not isinstance(cfg, dict):
         return {}
     out: Dict[str, Dict[str, float]] = {}
-    for sec_name, proto_key in (("grabber", "ptc"), ("latch", "atcs"), ("fred", "fred")):
+    for sec_name, proto_key in (("grabber", "ptc"), ("latch", "atcs"), ("fred", "fred"), ("vox", "vox")):
         sec = cfg.get(sec_name)
+        if sec is None and sec_name == "vox":
+            sec = cfg.get("bell")
         clean = sanitize_private_sdr_sensor(sec)
         if clean:
             out[proto_key] = {
@@ -1202,6 +1245,156 @@ def _sdr_from_cfg(grabber_cfg: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def build_grabber_processes(
+    ports: Any,
+    device_index: int = 0,
+    ppm: int = 0,
+    gain: Any = "auto",
+) -> List[Dict[str, Any]]:
+    """Builds canonical Grabber worker process descriptor entries from ports/device/ppm/gain."""
+    clean_ports: List[int] = []
+    if isinstance(ports, str):
+        raw_items = [p.strip() for p in ports.split(",") if p.strip()]
+    elif isinstance(ports, (list, tuple)):
+        raw_items = list(ports)
+    else:
+        raw_items = []
+    for item in raw_items:
+        try:
+            clean_ports.append(int(item))
+        except (ValueError, TypeError):
+            pass
+    try:
+        dev_i = max(0, int(device_index if device_index is not None else 0))
+    except (ValueError, TypeError):
+        dev_i = 0
+    try:
+        ppm_i = int(ppm if ppm is not None else 0)
+    except (ValueError, TypeError):
+        ppm_i = 0
+    gain_s = str(gain) if gain is not None else "auto"
+    return [
+        {
+            "index": idx,
+            "device": dev_i,
+            "ppm": ppm_i,
+            "gain": gain_s,
+            "zmq_port": port,
+        }
+        for idx, port in enumerate(clean_ports)
+    ]
+
+
+def normalize_unified_config(cfg: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Canonicalizes legacy/redundant keys in-place and recomputes derived fields:
+      - Moves legacy top-level 'bell' section into 'vox'.
+      - Unifies grabber channels/chans/locked_channels -> 'chans', procs/ports -> 'ports',
+        frequency_correction -> 'ppm', bias_t -> 'bias_tee', and drops redundant device mirrors.
+      - Auto-generates grabber 'process_count', 'base_zmq_port', and 'processes'.
+    """
+    if not isinstance(cfg, dict):
+        return cfg
+
+    # 1. Replace legacy 'bell' section with canonical 'vox'
+    bell_sec = cfg.pop("bell", None)
+    if isinstance(bell_sec, dict):
+        vox_sec = cfg.get("vox")
+        if not isinstance(vox_sec, dict):
+            cfg["vox"] = bell_sec
+        else:
+            for k, v in bell_sec.items():
+                vox_sec.setdefault(k, v)
+
+    grab = cfg.get("grabber")
+    if isinstance(grab, dict):
+        # 2. Migrate redundant auxiliary device mirrors into dedicated sections
+        for mirror_k, sec_k in (
+            ("atcs_device", "latch"),
+            ("fred_device", "fred"),
+            ("bell_device", "vox"),
+            ("vox_device", "vox"),
+        ):
+            if mirror_k in grab:
+                val = grab.pop(mirror_k)
+                sec = cfg.get(sec_k)
+                if isinstance(sec, dict) and sec.get("device") is None:
+                    sec["device"] = val
+
+        # 3. Channels canonicalization: single 'chans' string preserves lock markers (e.g. '101., 102')
+        old_ch_list = grab.pop("channels", None)
+        old_locked = grab.pop("locked_channels", None)
+        if not str(grab.get("chans") or "").strip() and isinstance(old_ch_list, (list, tuple)) and old_ch_list:
+            locked_set: Set[int] = set()
+            if isinstance(old_locked, (list, tuple)):
+                for c in old_locked:
+                    try:
+                        locked_set.add(int(c))
+                    except (ValueError, TypeError):
+                        pass
+            tokens = []
+            for c in old_ch_list:
+                try:
+                    ci = int(c)
+                    tokens.append(f"{ci}." if ci in locked_set else str(ci))
+                except (ValueError, TypeError):
+                    pass
+            if tokens:
+                grab["chans"] = ", ".join(tokens)
+
+        # 4. Worker ports canonicalization: single 'ports' int list (drop redundant 'procs')
+        old_procs = grab.pop("procs", None)
+        ports_val = grab.get("ports")
+        if not isinstance(ports_val, list) or not ports_val:
+            parsed_ports: List[int] = []
+            if isinstance(ports_val, str):
+                raw_p = [x.strip() for x in ports_val.split(",") if x.strip()]
+            elif old_procs:
+                raw_p = [x.strip() for x in str(old_procs).split(",") if x.strip()]
+            else:
+                raw_p = []
+            for x in raw_p:
+                try:
+                    parsed_ports.append(int(x))
+                except (ValueError, TypeError):
+                    pass
+            if parsed_ports:
+                grab["ports"] = parsed_ports
+        else:
+            clean_p: List[int] = []
+            for x in ports_val:
+                try:
+                    clean_p.append(int(x))
+                except (ValueError, TypeError):
+                    pass
+            grab["ports"] = clean_p
+
+        # 5. PPM & Bias-T canonicalization
+        old_fc = grab.pop("frequency_correction", None)
+        if "ppm" not in grab and old_fc is not None:
+            grab["ppm"] = old_fc
+        old_bt = grab.pop("bias_t", None)
+        if "bias_tee" not in grab and old_bt is not None:
+            grab["bias_tee"] = 1 if bool(old_bt) else 0
+
+        # 6. Auto-generated / derived Grabber parameters
+        ports_list = grab.get("ports") if isinstance(grab.get("ports"), list) else []
+        if ports_list:
+            grab["process_count"] = len(ports_list)
+            grab["base_zmq_port"] = int(ports_list[0])
+            grab["processes"] = build_grabber_processes(
+                ports_list,
+                device_index=grab.get("device", 0),
+                ppm=grab.get("ppm", 0),
+                gain=grab.get("gain", "auto"),
+            )
+        elif "ports" in grab:
+            grab["process_count"] = 0
+            grab["processes"] = []
+
+    return cfg
+
+
 def generate_unified_config(
     deployment_mode: str = "cloud",  # "local", "cloud", or "engines_viewers"
     banc_location: str = "remote",   # "local" or "remote"
@@ -1218,10 +1411,13 @@ def generate_unified_config(
     device_index: int = 0,
     atcs_device_index: int = DEFAULT_ATCS_DEVICE,
     fred_device_index: int = DEFAULT_FRED_DEVICE,
+    vox_device_index: Optional[int] = None,
     latch_enabled: bool = True,
     latch_chans: str = "BCP1,BCP2,BCP3,BCP4,BCP5,BCP6",
     fred_enabled: bool = True,
     fred_chans: str = "EOT,DPU3,DPU4",
+    vox_enabled: Optional[bool] = None,
+    vox_chans: Optional[str] = None,
     ppm: int = 0,
     gain: str = "auto",
     sdr: Optional[Dict[str, Any]] = None,
@@ -1237,12 +1433,22 @@ def generate_unified_config(
     grabber_region: Optional[Dict[str, Any]] = None,
     latch_region: Optional[Dict[str, Any]] = None,
     fred_region: Optional[Dict[str, Any]] = None,
+    vox_region: Optional[Dict[str, Any]] = None,
     latch_gain: Optional[str] = None,
     latch_ppm: Optional[int] = None,
     fred_gain: Optional[str] = None,
     fred_ppm: Optional[int] = None,
+    vox_gain: Optional[str] = None,
+    vox_ppm: Optional[int] = None,
     parsers: Optional[List[str]] = None,
     spy_rules: Optional[List[str]] = None,
+    # Legacy keyword aliases retained for smooth transition of callers
+    bell_device_index: Optional[int] = None,
+    bell_enabled: Optional[bool] = None,
+    bell_chans: Optional[str] = None,
+    bell_region: Optional[Dict[str, Any]] = None,
+    bell_gain: Optional[str] = None,
+    bell_ppm: Optional[int] = None,
 ) -> Dict[str, Any]:
     """
     Generates the unified configuration dictionary.
@@ -1251,6 +1457,18 @@ def generate_unified_config(
     identity is uniquely generated per installation so that nodes do not collide on Banc.
     """
     raw_chans_str, clean_channels, locked_channels = parse_channels_with_locks(channels)
+    if vox_device_index is None:
+        vox_device_index = bell_device_index if bell_device_index is not None else DEFAULT_VOX_DEVICE
+    if vox_enabled is None:
+        vox_enabled = bool(bell_enabled) if bell_enabled is not None else True
+    if vox_chans is None:
+        vox_chans = bell_chans if bell_chans is not None else DEFAULT_VOX_CHANS
+    if vox_region is None:
+        vox_region = bell_region
+    if vox_gain is None:
+        vox_gain = bell_gain
+    if vox_ppm is None:
+        vox_ppm = bell_ppm
     ip_ver = detect_ip_version(banc_host)
     sdr = sdr or {"mode": "auto", "rtl_sdr_bin": None, "rtl_tcp_bin": None, "rtlsdr_dll_dir": None}
     chosen_sdr_mode = str(sdr_mode if sdr_mode is not None else (sdr.get("mode") if sdr else "auto") or "auto").strip().lower()
@@ -1267,6 +1485,7 @@ def generate_unified_config(
     device_index = max(0, int(device_index))
     atcs_device_index = max(0, int(atcs_device_index))
     fred_device_index = max(0, int(fred_device_index))
+    vox_device_index = max(0, int(vox_device_index))
     grab_gain_str = str(gain).strip() if (gain is not None and str(gain).strip()) else "auto"
     grab_ppm_int = int(ppm)
     latch_gain_str = str(latch_gain).strip() if (latch_gain is not None and str(latch_gain).strip()) else grab_gain_str
@@ -1279,6 +1498,11 @@ def generate_unified_config(
         fred_ppm_int = int(fred_ppm) if (fred_ppm is not None and str(fred_ppm).strip() != "") else grab_ppm_int
     except (ValueError, TypeError):
         fred_ppm_int = grab_ppm_int
+    vox_gain_str = str(vox_gain).strip() if (vox_gain is not None and str(vox_gain).strip()) else grab_gain_str
+    try:
+        vox_ppm_int = int(vox_ppm) if (vox_ppm is not None and str(vox_ppm).strip() != "") else grab_ppm_int
+    except (ValueError, TypeError):
+        vox_ppm_int = grab_ppm_int
     if not identity or identity == "ApexNode_01":
         node_identity = generate_unique_identity()
     else:
@@ -1310,15 +1534,12 @@ def generate_unified_config(
 
     # Note: Grabber will automatically re-arrange channels for each proc at runtime,
     # so there is no need to create a config of channels per proc.
-    proc_allocations = []
-    for idx, port in enumerate(worker_ports):
-        proc_allocations.append({
-            "index": idx,
-            "device": device_index,
-            "ppm": int(ppm),
-            "gain": str(gain) if gain is not None else "auto",
-            "zmq_port": port,
-        })
+    proc_allocations = build_grabber_processes(
+        worker_ports,
+        device_index=device_index,
+        ppm=ppm,
+        gain=gain,
+    )
 
     dep_mode_low = str(deployment_mode or "").lower().strip()
     is_engines_viewers = dep_mode_low in ("engines_viewers", "client", "display", "viewer_only", "engine_viewer")
@@ -1388,23 +1609,16 @@ def generate_unified_config(
             },
         },
         "grabber": {
-            "channels": clean_channels,
             "chans": raw_chans_str,
-            "locked_channels": sorted(list(locked_channels)),
             "process_count": len(worker_ports),
-            "procs": procs_arg,
             "ports": worker_ports,
             "base_zmq_port": worker_ports[0] if worker_ports else 18077,
             "sample_rate": int(sample_rate),
             "gain": str(gain) if gain is not None else "auto",
             "ppm": int(ppm),
-            "frequency_correction": int(ppm),
             "auto_tune": False,
-            "bias_t": True,
             "bias_tee": 1,
             "device": device_index,
-            "atcs_device": atcs_device_index,
-            "fred_device": fred_device_index,
             "sdr_mode": chosen_sdr_mode,
             "rtl_sdr_bin": sdr.get("rtl_sdr_bin"),
             "rtl_tcp_bin": sdr.get("rtl_tcp_bin"),
@@ -1442,6 +1656,18 @@ def generate_unified_config(
             "bias_tee": 0,
             "sdr_mode": chosen_sdr_mode,
         },
+        "vox": {
+            "enabled": bool(vox_enabled),
+            "device": vox_device_index,
+            "chans": str(vox_chans or DEFAULT_VOX_CHANS).strip(),
+            "zmq_port": DEFAULT_VOX_ZMQ_PORT,
+            "chroma_port": DEFAULT_VOX_CHROMA_PORT,
+            "ctrl_port": DEFAULT_VOX_CTRL_PORT,
+            "gain": vox_gain_str,
+            "ppm": vox_ppm_int,
+            "bias_tee": 0,
+            "sdr_mode": chosen_sdr_mode,
+        },
         "flux": {
             "sources": flux_sources_str,
             "command_port": 56781,
@@ -1463,6 +1689,7 @@ def generate_unified_config(
             "time_scale": 360.0,
             "inferred_timeout_sec": 120,
             "train_logic_interval_sec": 7.0,
+            **get_default_emp_engine_config(),
             "parsers": list(parsers) if parsers is not None else list(DEFAULT_ENGINE_PARSERS),
             "connections": {
                 "mcast_group": engine_mcast_grp,
@@ -1539,6 +1766,12 @@ def generate_unified_config(
     _priv_fred = sanitize_private_sdr_sensor(fred_region)
     if _priv_fred:
         cfg["fred"].update(_priv_fred)
+    _clean_vox_reg = sanitize_sdr_region(vox_region, default_radius_mi=DEFAULT_VOX_RX_RADIUS_MI)
+    if _clean_vox_reg:
+        cfg["vox"].update(_clean_vox_reg)
+    _priv_vox = sanitize_private_sdr_sensor(vox_region)
+    if _priv_vox:
+        cfg["vox"].update(_priv_vox)
 
     return cfg
 
@@ -1584,6 +1817,7 @@ def get_aux_demod_ports(cfg_or_path: Any = None) -> Dict[str, Dict[str, int]]:
     grab = cfg.get("grabber", {}) if isinstance(cfg.get("grabber"), dict) else {}
     latch = cfg.get("latch", {}) if isinstance(cfg.get("latch"), dict) else {}
     fred = cfg.get("fred", {}) if isinstance(cfg.get("fred"), dict) else {}
+    vox = cfg.get("vox") if isinstance(cfg.get("vox"), dict) else (cfg.get("bell") if isinstance(cfg.get("bell"), dict) else {})
 
     def _safe_int(val: Any, default: int) -> int:
         try:
@@ -1627,6 +1861,16 @@ def get_aux_demod_ports(cfg_or_path: Any = None) -> Dict[str, Dict[str, int]]:
             "chroma_port": _safe_int(fred.get("chroma_port"), DEFAULT_FRED_CHROMA_PORT),
             "ctrl_port": _safe_int(fred.get("ctrl_port"), DEFAULT_FRED_CTRL_PORT),
         },
+        "vox": {
+            "enabled": bool(vox.get("enabled", True)),
+            "device": _safe_int(vox.get("device", grab.get("vox_device", grab.get("bell_device"))), DEFAULT_VOX_DEVICE),
+            "chans": str(vox.get("chans") or DEFAULT_VOX_CHANS),
+            "gain": _safe_gain(vox.get("gain"), grab.get("gain"), "28.0"),
+            "ppm": _safe_int(vox.get("ppm"), _safe_int(grab.get("ppm"), 0)),
+            "zmq_port": _safe_int(vox.get("zmq_port"), DEFAULT_VOX_ZMQ_PORT),
+            "chroma_port": _safe_int(vox.get("chroma_port"), DEFAULT_VOX_CHROMA_PORT),
+            "ctrl_port": _safe_int(vox.get("ctrl_port"), DEFAULT_VOX_CTRL_PORT),
+        },
     }
 
 
@@ -1659,6 +1903,19 @@ def generate_template_config() -> Dict[str, Any]:
     keys that a newer version introduced; it never overrides a user's existing values.
     """
     return generate_unified_config(deployment_mode="local", auth_secret="", encryption_key="")
+
+
+def preserve_emp_config(existing: Optional[Dict[str, Any]], cfg: Dict[str, Any]) -> Dict[str, Any]:
+    """Copies any user-customized EMP settings from existing['engine'] into cfg['engine']."""
+    if not isinstance(existing, dict) or not isinstance(cfg, dict):
+        return cfg
+    ex_eng = existing.get("engine")
+    dst_eng = cfg.get("engine")
+    if isinstance(ex_eng, dict) and isinstance(dst_eng, dict):
+        for key in get_default_emp_engine_config().keys():
+            if key in ex_eng:
+                dst_eng[key] = copy.deepcopy(ex_eng[key])
+    return cfg
 
 
 def parse_version(ver: Any) -> Tuple[int, ...]:
@@ -1710,8 +1967,15 @@ def migrate_unified_config(
     Returns (merged_config, report{"added": [...], "notes": [...], "old_version", "new_version"}).
     """
     merged = copy.deepcopy(current)
+    normalize_unified_config(merged)
     added: List[str] = []
     notes: List[str] = []
+    eng_sec = merged.get("engine")
+    if isinstance(eng_sec, dict):
+        if "emp_tracked_msg_ids" in eng_sec and "emp_tracked_message_ids" not in eng_sec:
+            eng_sec["emp_tracked_message_ids"] = eng_sec.pop("emp_tracked_msg_ids")
+        eng_sec.pop("emp_private_msg_ids", None)
+        eng_sec.pop("emp_track_private_messages", None)
     _merge_into(merged, defaults, "", added, prev_defaults=prev_defaults)
 
     old_version = str(current.get("version", ""))
@@ -1760,6 +2024,7 @@ def migrate_unified_config(
                 flux_sec["cloud_server"] = b_host
             flux_sec["cloud_port"] = b_port
 
+    normalize_unified_config(merged)
     return merged, {"added": added, "notes": notes, "old_version": old_version, "new_version": VERSION}
 
 
@@ -1794,7 +2059,7 @@ def _load_defaults(config_path: str, defaults_path: Optional[str] = None) -> Dic
                 with open(cp, "r", encoding="utf-8") as f:
                     data = json.load(f)
                 if isinstance(data, dict):
-                    return data
+                    return normalize_unified_config(data)
             except Exception:
                 continue
     return generate_template_config()

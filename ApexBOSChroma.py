@@ -590,10 +590,12 @@ PKT_TYPE_COLORS = {
     "HOT": (255, 200, 65),
     "DPU": (255, 145, 45),
     "RLC": (205, 115, 255),
+    "BELL": (255, 225, 65),
 }
 
 # Multi-band profiles allowing Chroma to inspect 220 MHz PTC (Grabber),
-# 900 MHz ATCS (ApexBOSLatch), or 450 MHz EOT/HOT/DPU/RLC (ApexBOSFred)
+# 900 MHz ATCS (ApexBOSLatch), 450 MHz EOT/HOT/DPU/RLC (ApexBOSFred),
+# or 160 MHz AAR VHF Voice & DTMF crossings/switches (ApexBOSVox)
 BAND_PROFILES: Dict[str, Dict[str, Any]] = {
     "ptc": {
         "label": "PTC 220",
@@ -669,11 +671,25 @@ BAND_PROFILES: Dict[str, Dict[str, Any]] = {
             11: (452968750, "RLC5"),
         },
     },
+    "vox": {
+        "label": "VOX 160",
+        "iq_port": 18499,
+        "ctrl_port": 18498,
+        "worker_ports": [18401],
+        "center_hz": 160890000,
+        "rate_hz": 1920000,
+        "channels": {
+            ch: (160215000 + (ch - 7) * 15000, f"A{ch:02d}")
+            for ch in range(7, 98)
+        },
+    },
 }
 
 
 def classify_blip_category(type_name: str, pkt_type: int) -> str:
     tn = (type_name or "").upper()
+    if "BELL" in tn or "DTMF" in tn:
+        return "BELL"
     if "EOT" in tn:
         return "EOT"
     if "HOT" in tn:
@@ -811,7 +827,10 @@ class PacketRuleEnricher:
         cat = classify_blip_category(type_name, pkt_type)
         rr = self.lookup_railroad(wiu or src)
 
-        if cat == "EOT" and meta.get("unit_id") is not None:
+        if cat == "BELL":
+            dcode = str(meta.get("dtmf_code") or meta.get("code") or "").strip()
+            short_lbl = f"BELL '{dcode}'" if dcode else "BELL DTMF"
+        elif cat == "EOT" and meta.get("unit_id") is not None:
             psi = meta.get("pressure_psi", "?")
             short_lbl = f"EOT #{int(meta['unit_id']):05d} {psi}PSI"
         elif cat == "HOT" and meta.get("unit_id") is not None:
@@ -937,6 +956,9 @@ class PacketBlipSubscriber:
             elif en["category"] in ("EOT", "HOT", "DPU", "RLC"):
                 scroll_s = str(meta.get("_scroll_ptc_") or en["short_label"])
                 self.last_aux_summary["fred"] = (t_m, scroll_s)
+            elif en["category"] == "BELL":
+                scroll_s = str(meta.get("_scroll_ptc_") or en["short_label"])
+                self.last_aux_summary["vox"] = (t_m, scroll_s)
             if ch > 0:
                 st = self.channel_stats.setdefault(ch, {"times": collections.deque(maxlen=300), "last_rssi": rssi, "last_df": df_hz, "last_wiu": ""})
                 st["times"].append(t_m)
@@ -1571,34 +1593,69 @@ class StandaloneSDRThread:
             sig = noise
 
             # PPM shifts apparent signal frequencies slightly
-            ppm_shift_hz = self.ppm * 221.0
-            for idx, (ch, amp, df, ptype, tname, tel, rate_lbl) in enumerate(mock_sites):
-                # Intermittent PTC bursts (base channel fires more often)
-                duty = 0.45 if ptype == 0x02 else 0.14
-                if rng.random() < duty:
-                    f_off = float(itc_channel_frequency(ch) - self.center_freq) + df + ppm_shift_hz
-                    if abs(f_off) < self.sample_rate * 0.48:
-                        # Band-limited ~16 kHz modulated burst envelope
-                        bw_mod = np.exp(1j * np.cumsum(rng.choice([-0.025, 0.025], size=n_samps).astype(np.float32)))
-                        carrier = np.exp(2j * np.pi * f_off * t).astype(np.complex64)
-                        sig += carrier * bw_mod * float(amp * 36.0 * gain_scale)
-                        if self.blip_sub is not None and (frame_idx % 2 == 0):
-                            rssi_est = -32.0 + 18.0 * math.log10(max(0.1, amp * gain_scale))
-                            self.blip_sub.add_blip({
-                                "channel": ch,
-                                "freq_hz": itc_channel_frequency(ch),
-                                "freq_offset_hz": round(df + ppm_shift_hz, 1),
-                                "rssi_dbfs": round(rssi_est, 1),
-                                "snr_db": round(max(5.0, rssi_est + 45.0), 1),
-                                "rate": rate_lbl,
-                                "type": ptype,
-                                "type_name": tname,
-                                "sync_errors": int(rng.integers(0, 3)),
-                                "length": 38,
-                                "hex": f"490026{ptype:02X}00" + "A5" * 16,
-                                "timestamp": time.strftime("%H:%M:%S"),
-                                "telemetry": dict(tel),
-                            })
+            ppm_shift_hz = self.ppm * (float(self.center_freq) / 1e6)
+            if 158000000 <= self.center_freq <= 164000000:
+                bell_sites = [
+                    (14, 0.50, 45.0, "*123"),
+                    (28, 0.42, -30.0, "#123"),
+                    (42, 0.60, 15.0, "*401"),
+                    (66, 0.46, -20.0, "8821"),
+                ]
+                for b_ch, b_amp, b_df, b_code in bell_sites:
+                    if rng.random() < 0.22:
+                        b_freq = 160215000 + (b_ch - 7) * 15000
+                        f_off = float(b_freq - self.center_freq) + b_df + ppm_shift_hz
+                        if abs(f_off) < self.sample_rate * 0.48:
+                            bw_mod = np.exp(1j * np.cumsum(rng.choice([-0.012, 0.012], size=n_samps).astype(np.float32)))
+                            carrier = np.exp(2j * np.pi * f_off * t).astype(np.complex64)
+                            sig += carrier * bw_mod * float(b_amp * 36.0 * gain_scale)
+                            if self.blip_sub is not None and (frame_idx % 4 == 0):
+                                rssi_est = -32.0 + 18.0 * math.log10(max(0.1, b_amp * gain_scale))
+                                self.blip_sub.add_blip({
+                                    "protocol": "bell",
+                                    "channel": b_ch,
+                                    "freq_hz": b_freq,
+                                    "freq_offset_hz": round(b_df + ppm_shift_hz, 1),
+                                    "rssi_dbfs": round(rssi_est, 1),
+                                    "snr_db": round(max(5.0, rssi_est + 45.0), 1),
+                                    "rate": "DTMF",
+                                    "type": 0,
+                                    "type_name": "BELL_DTMF",
+                                    "dtmf_code": b_code,
+                                    "code": b_code,
+                                    "length": len(b_code),
+                                    "hex": b_code.encode("ascii").hex().upper(),
+                                    "timestamp": time.strftime("%H:%M:%S"),
+                                    "_scroll_ptc_": f"[BELL AAR{b_ch:03d}] DTMF '{b_code}' ({b_freq/1e6:.4f} MHz)",
+                                })
+            else:
+                for idx, (ch, amp, df, ptype, tname, tel, rate_lbl) in enumerate(mock_sites):
+                    # Intermittent PTC bursts (base channel fires more often)
+                    duty = 0.45 if ptype == 0x02 else 0.14
+                    if rng.random() < duty:
+                        f_off = float(itc_channel_frequency(ch) - self.center_freq) + df + ppm_shift_hz
+                        if abs(f_off) < self.sample_rate * 0.48:
+                            # Band-limited ~16 kHz modulated burst envelope
+                            bw_mod = np.exp(1j * np.cumsum(rng.choice([-0.025, 0.025], size=n_samps).astype(np.float32)))
+                            carrier = np.exp(2j * np.pi * f_off * t).astype(np.complex64)
+                            sig += carrier * bw_mod * float(amp * 36.0 * gain_scale)
+                            if self.blip_sub is not None and (frame_idx % 2 == 0):
+                                rssi_est = -32.0 + 18.0 * math.log10(max(0.1, amp * gain_scale))
+                                self.blip_sub.add_blip({
+                                    "channel": ch,
+                                    "freq_hz": itc_channel_frequency(ch),
+                                    "freq_offset_hz": round(df + ppm_shift_hz, 1),
+                                    "rssi_dbfs": round(rssi_est, 1),
+                                    "snr_db": round(max(5.0, rssi_est + 45.0), 1),
+                                    "rate": rate_lbl,
+                                    "type": ptype,
+                                    "type_name": tname,
+                                    "sync_errors": int(rng.integers(0, 3)),
+                                    "length": 38,
+                                    "hex": f"490026{ptype:02X}00" + "A5" * 16,
+                                    "timestamp": time.strftime("%H:%M:%S"),
+                                    "telemetry": dict(tel),
+                                })
 
             i_u8 = np.clip(np.round(sig.real + 127.5), 0, 255).astype(np.uint8)
             q_u8 = np.clip(np.round(sig.imag + 127.5), 0, 255).astype(np.uint8)
@@ -1674,6 +1731,8 @@ class ApexBOSChromaApp:
 
         self._explicit_band: bool = (band is not None)
         self.band: str = str(band or "ptc").strip().lower()
+        if self.band == "bell":
+            self.band = "vox"
         if self.band not in BAND_PROFILES:
             self.band = "ptc"
         self._band_profile = BAND_PROFILES[self.band]
@@ -1819,17 +1878,19 @@ class ApexBOSChromaApp:
                 self.set_toast(f"Waiting for {self._band_profile['label']} IQ tap... (Click 'Standalone' to open SDR directly)")
 
     def _effective_blip_ports(self) -> List[int]:
-        """Returns active band worker ports plus any auto-detected running ATCS/FRED ZMQ PUB ports."""
+        """Returns active band worker ports plus any auto-detected running ATCS/FRED/VOX ZMQ PUB ports."""
         ports = list(self.worker_ports)
-        for bk in ("atcs", "fred"):
-            if bk in self.detected_bands:
+        for bk in ("atcs", "fred", "vox"):
+            if bk in self.detected_bands and bk in self.aux_ports_cfg:
                 zp = int(self.aux_ports_cfg[bk]["zmq_port"])
                 if zp not in ports:
                     ports.append(zp)
         return ports
 
     def _apply_band_profile(self, band_key: str):
-        """Applies band frequency/port profile for 'ptc', 'atcs', or 'fred'."""
+        """Applies band frequency/port profile for 'ptc', 'atcs', 'fred', or 'vox'."""
+        if band_key == "bell":
+            band_key = "vox"
         self.band = band_key if band_key in BAND_PROFILES else "ptc"
         self._band_profile = BAND_PROFILES[self.band]
         if self.band == "ptc":
@@ -1841,10 +1902,16 @@ class ApexBOSChromaApp:
                 ex_ports = [int(p.strip()) for p in str(grab_cfg["procs"]).split(",") if p.strip().isdigit()]
             self.worker_ports = [int(p) for p in ex_ports] if ex_ports else [18071]
         else:
-            aux_k = "atcs" if self.band in ("atcs", "atcs_mcp") else "fred"
-            self.iq_port = int(self.aux_ports_cfg[aux_k]["chroma_port"])
-            self.ctrl_port = int(self.aux_ports_cfg[aux_k]["ctrl_port"])
-            self.worker_ports = [int(self.aux_ports_cfg[aux_k]["zmq_port"])]
+            if self.band in ("atcs", "atcs_mcp"):
+                aux_k = "atcs"
+            elif self.band in ("vox", "bell"):
+                aux_k = "vox"
+            else:
+                aux_k = "fred"
+            aux_entry = self.aux_ports_cfg.get(aux_k) or (self.aux_ports_cfg.get("bell") if aux_k == "vox" else {}) or {}
+            self.iq_port = int(aux_entry.get("chroma_port", self._band_profile["iq_port"]))
+            self.ctrl_port = int(aux_entry.get("ctrl_port", self._band_profile["ctrl_port"]))
+            self.worker_ports = [int(aux_entry.get("zmq_port", self._band_profile["worker_ports"][0]))]
         self.engine.clear_waterfall()
         self.engine.center_freq = int(self._band_profile["center_hz"])
         self.engine.sample_rate = int(self._band_profile["rate_hz"])
@@ -1872,7 +1939,9 @@ class ApexBOSChromaApp:
         ptc_ctrl = int(self.aux_ports_cfg["ptc"]["ctrl_port"])
         if config_loader.is_tcp_port_open("127.0.0.1", ptc_ctrl, timeout=0.08):
             detected.add("ptc")
-        for bk in ("atcs", "fred"):
+        for bk in ("atcs", "fred", "vox"):
+            if bk not in self.aux_ports_cfg:
+                continue
             z_p = int(self.aux_ports_cfg[bk]["zmq_port"])
             c_p = int(self.aux_ports_cfg[bk]["ctrl_port"])
             if config_loader.is_tcp_port_open("127.0.0.1", z_p, timeout=0.08) or config_loader.is_tcp_port_open("127.0.0.1", c_p, timeout=0.08):
@@ -1886,6 +1955,8 @@ class ApexBOSChromaApp:
                 self._apply_band_profile("atcs")
             elif "fred" in detected:
                 self._apply_band_profile("fred")
+            elif "vox" in detected:
+                self._apply_band_profile("vox")
 
         if not initial and detected != prev:
             self.blip_sub.update_ports(self._effective_blip_ports())
@@ -2135,6 +2206,9 @@ class ApexBOSChromaApp:
             return int(self.aux_ports_cfg.get("atcs", {}).get("device", self.device_idx))
         if bk in ("fred", "fred452"):
             return int(self.aux_ports_cfg.get("fred", {}).get("device", self.device_idx))
+        if bk in ("vox", "bell"):
+            vox_cfg = self.aux_ports_cfg.get("vox") or self.aux_ports_cfg.get("bell") or {}
+            return int(vox_cfg.get("device", self.device_idx))
         return int(self.device_idx)
 
     def _start_standalone_for_active_band(self, use_mock: bool = False):
@@ -2191,7 +2265,7 @@ class ApexBOSChromaApp:
         )
 
     def _cycle_band(self):
-        order = ["ptc", "atcs", "atcs_mcp", "fred", "fred452"] if self.mode in ("standalone", "mock") else ["ptc", "atcs", "fred"]
+        order = ["ptc", "atcs", "atcs_mcp", "fred", "fred452", "vox"] if self.mode in ("standalone", "mock") else ["ptc", "atcs", "fred", "vox"]
         nxt = order[(order.index(self.band) + 1) % len(order)] if self.band in order else "ptc"
         self._explicit_band = True
         self._apply_band_profile(nxt)
@@ -2816,11 +2890,11 @@ class ApexBOSChromaApp:
         agc_tag = f" | AGC-Stab:{self.engine.agc_comp_db:+.1f}dB" if (self.gain_db <= 0.0 and self.mode != "mock") else ""
         aux_parts: List[str] = []
         if self.detected_bands:
-            aux_live = [b.upper() for b in ("ptc", "atcs", "fred") if b in self.detected_bands]
-            if any(b in self.detected_bands for b in ("atcs", "fred")):
+            aux_live = [b.upper() for b in ("ptc", "atcs", "fred", "vox") if b in self.detected_bands]
+            if any(b in self.detected_bands for b in ("atcs", "fred", "vox")):
                 aux_parts.append(f"Live:[{'/'.join(aux_live)}]")
         with self.blip_sub.lock:
-            for ak in ("atcs", "fred"):
+            for ak in ("atcs", "fred", "vox"):
                 ent = self.blip_sub.last_aux_summary.get(ak)
                 if ent and (time.monotonic() - ent[0]) < 120.0:
                     aux_parts.append(ent[1][:54])
@@ -2970,7 +3044,7 @@ def build_chroma_cli_parser() -> argparse.ArgumentParser:
         description=f"ApexBOSChroma ({VERSION}) - PTC 220 MHz Spectrum Analyzer & Waterfall"
     )
     parser.add_argument("--config", default=None, help="Path to unified config.json")
-    parser.add_argument("--band", default=None, choices=["ptc", "atcs", "atcs_mcp", "fred", "fred452"], help="RF band profile (auto-detects PTC/ATCS/FRED if omitted)")
+    parser.add_argument("--band", default=None, choices=["ptc", "atcs", "atcs_mcp", "fred", "fred452", "vox", "bell"], help="RF band profile (auto-detects PTC/ATCS/FRED/VOX if omitted)")
     parser.add_argument("--chroma-port", type=int, default=DEFAULT_CHROMA_IQ_PORT, help=f"Demodulator XPUB IQ tap port (default: {DEFAULT_CHROMA_IQ_PORT})")
     parser.add_argument("--ctrl-port", type=int, default=DEFAULT_CHROMA_CTRL_PORT, help=f"Grabber REP control port (default: {DEFAULT_CHROMA_CTRL_PORT})")
     parser.add_argument("--wideband", action="store_true", default=False, help="Automatically expand Grabber to 2.304 MS/s wideband on connect")

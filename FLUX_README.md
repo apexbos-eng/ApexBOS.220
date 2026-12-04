@@ -5,7 +5,7 @@
 
 **ApexBOSFlux** (formerly MosFET) is an asynchronous telemetry ingestion daemon, local UDP multicast relay, and secure cloud bursting uplink designed for the **ApexBOS** Railroad Dispatcher & Trackside Simulation ecosystem.
 
-Operating at the critical junction between RF physical receivers and dispatcher visualization systems, ApexBOSFlux aggregates real-time multi-band telemetry streams from **ApexBOSGrabber** (220 MHz PTC, `18071–18131`), **ApexBOSLatch** (900 MHz ATCS, `18201`), and **ApexBOSFred** (450 MHz EOT/HOT/DPU/RLC, `18301`) via ZeroMQ PUB/SUB sockets, distributes them locally across low-latency UDP multicast for real-time dispatching, and packages, encrypts, and bursts historical telemetry (along with optional opt-in private sensor anchors for Banc k>=3 RF triangulation) to **ApexBOSBanc Cloud** over IPv4 or IPv6. On non-ANSI consoles (Legacy Windows Console, `TERM=dumb`, or redirected pipes), Flux automatically falls back to clean plain-text scroll mode (`--no-tui --no-color`).
+Operating at the critical junction between RF physical receivers and dispatcher visualization systems, ApexBOSFlux aggregates real-time multi-band telemetry streams from **ApexBOSGrabber** (220 MHz PTC, `18071–18131`), **ApexBOSLatch** (900 MHz ATCS, `18201`), **ApexBOSFred** (450 MHz EOT/HOT/DPU/RLC, `18301`), and **ApexBOSVox** (160 MHz AAR VHF DTMF crossings, `18401`, `PKT_PROTO_BELL`) via ZeroMQ PUB/SUB sockets, distributes them locally across low-latency UDP multicast for real-time dispatching, and packages, encrypts, and bursts historical telemetry (along with optional opt-in private sensor anchors for Banc k>=3 RF triangulation) to **ApexBOSBanc Cloud** over IPv4 or IPv6 (`v26.1205.10`, Python 3.6+ compatible). With high-throughput **binary-payload fast-path extraction** (`b'I'`, `b'A{'`, `b'E{'`, `b'B{'`), pre-compiled hot-path regexes, and batch cloud-burst queue draining, Flux cuts CPU overhead while sustaining peak burst rates. On non-ANSI consoles (Legacy Windows Console, `TERM=dumb`, or redirected pipes), Flux automatically falls back to clean plain-text scroll mode (`--no-tui --no-color`).
 
 ---
 
@@ -273,7 +273,7 @@ ApexBOSFlux supports both modern unified `config.json` files and standalone lega
 ### Modern Unified Structure (`config.json`):
 ```json
 {
-  "version": "v26.1127.14",
+  "version": "v26.1205.10",
   "common": {
     "deployment_mode": "cloud",
     "banc": {

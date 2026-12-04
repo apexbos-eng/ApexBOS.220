@@ -1,0 +1,344 @@
+[
+    {
+        "type": "u8",
+        "name": "_ptc_"
+    },
+    {
+        "type": "u16",
+        "name": "_size_"
+    },
+    {
+        "type": "int_bits",
+        "name": "_msb_type_",
+        "length": 4,
+        "format": "i",
+        "expected_in": [5, 7]
+    },
+    {
+        "type": "int_bits",
+        "name": "_lsb_type_",
+        "length": 4,
+        "format": "i"
+    },
+    {
+        "type": "calc",
+        "name": "_type_",
+        "expression": "(_msb_type_ << 4) + _lsb_type_",
+        "format": "x"
+    },
+    {
+        "type": "u8",
+        "name": "_flags_"
+    },
+    {
+        "type": "int_bits",
+        "name": "_src_",
+        "length": 24,
+        "format": "i"
+    },
+    {
+        "type": "int_bits",
+        "name": "_dst_",
+        "length": 24,
+        "format": "i"
+    },
+    {
+        "type": "u8",
+        "name": "_ser_no_"
+    },
+    {
+        "type": "u8",
+        "name": "_seq_",
+        "expected": 0
+    },
+    {
+        "type": "u8",
+        "name": "_pri_sgm_"
+    },
+    {
+        "type": "calc",
+        "name": "_emp_pri_",
+        "expression": "(_pri_sgm_ >> 4) & 15"
+    },
+    {
+        "type": "calc",
+        "name": "_emp_pkt_type_",
+        "expression": "_pri_sgm_ & 15"
+    },
+    {
+        "type": "int_bits",
+        "name": "_src_n_",
+        "length": 24,
+        "format": "i"
+    },
+    {
+        "type": "int_bits",
+        "name": "_dst_n_",
+        "length": 24,
+        "format": "i"
+    },
+    {
+        "type": "u8",
+        "name": "_emp_hdr_0_"
+    },
+    {
+        "type": "u8",
+        "name": "_emp_f2_"
+    },
+    {
+        "type": "u8",
+        "name": "_emp_net_byte_"
+    },
+    {
+        "type": "u8",
+        "name": "_emp_hops_"
+    },
+    {
+        "type": "u8",
+        "name": "_emp_b24_"
+    },
+    {
+        "type": "calc",
+        "name": "_is_emp_init_",
+        "expression": "int(((_emp_b24_ >= 97 and _emp_b24_ <= 122) and ((_pri_sgm_ & 15) == 14)) or ((_emp_b24_ < 97 or _emp_b24_ > 122) and (((_emp_net_byte_ & 15) == 14) or ((_pri_sgm_ & 15) == 14))))",
+        "expected": 1
+    },
+    {
+        "type": "calc",
+        "name": "_emp_th_b1_",
+        "expression": "0"
+    },
+    {
+        "type": "calc",
+        "name": "_emp_to_",
+        "expression": "''"
+    },
+    {
+        "type": "branch",
+        "condition": "_emp_b24_ >= 97 and _emp_b24_ <= 122",
+        "rules": [
+            {
+                "type": "string_0",
+                "name": "_emp_to_tail_"
+            },
+            {
+                "type": "calc",
+                "name": "_emp_to_",
+                "expression": "chr(_emp_b24_) + _emp_to_tail_"
+            }
+        ]
+    },
+    {
+        "type": "branch",
+        "condition": "_emp_b24_ < 97 or _emp_b24_ > 122",
+        "rules": [
+            {
+                "type": "u8",
+                "name": "_emp_size_lo_"
+            },
+            {
+                "type": "u8",
+                "name": "_emp_th_b0_"
+            },
+            {
+                "type": "u8",
+                "name": "_emp_th_b1_"
+            },
+            {
+                "type": "skip",
+                "length": 5
+            },
+            {
+                "type": "string_0",
+                "name": "_emp_to_"
+            }
+        ]
+    },
+    {
+        "type": "string_0",
+        "name": "_emp_from_"
+    },
+    {
+        "type": "branch",
+        "condition": "(_emp_th_b1_ & 128) != 0",
+        "rules": [
+            {
+                "type": "u16",
+                "name": "_emp_split_id_"
+            },
+            {
+                "type": "u16",
+                "name": "_emp_split_idx_"
+            },
+            {
+                "type": "string_0",
+                "name": "_emp_split_name_"
+            },
+            {
+                "type": "u16",
+                "name": "_emp_split_cnt_"
+            },
+            {
+                "type": "calc",
+                "name": "_emp_to_",
+                "expression": "(_emp_to_[:-1] + _emp_split_name_) if (_emp_to_.endswith('~') and _emp_split_name_) else _emp_to_"
+            }
+        ]
+    },
+    {
+        "type": "branch",
+        "condition": "(_emp_th_b1_ & 8) != 0",
+        "rules": [
+            {
+                "type": "u16",
+                "name": "_emp_ev_len_"
+            },
+            {
+                "type": "skip",
+                "length": "_emp_ev_len_"
+            }
+        ]
+    },
+    {
+        "type": "u8",
+        "name": "_emp_ever_"
+    },
+    {
+        "type": "u16",
+        "name": "_emsg_",
+        "format": "i"
+    },
+    {
+        "type": "branch",
+        "condition": "(__pkt_len__ - __cur_byte__) >= 5",
+        "rules": [
+            {
+                "type": "u8",
+                "name": "_emp_mver_"
+            },
+            {
+                "type": "u8",
+                "name": "_emp_mflags_"
+            },
+            {
+                "type": "int_bits",
+                "name": "_emp_len_",
+                "length": 24,
+                "format": "i"
+            },
+            {
+                "type": "array",
+                "name": "_emp_rest_bytes_",
+                "item_type": "uint8",
+                "length": "end"
+            }
+        ]
+    },
+    {
+        "type": "printf",
+        "name": "_emsg_str_",
+        "format": "{_emsg_}"
+    },
+    {
+        "type": "calc",
+        "name": "_emsg_name_",
+        "expression": "_emsg_",
+        "lookup": {
+            "0": "Keep-Alive",
+            "520": "BOS Config / Info",
+            "1001": "Train ID List",
+            "1030": "Consist Update",
+            "1033": "Consist Confirm",
+            "1041": "Track Bulletin",
+            "1071": "Authority Violation",
+            "1072": "Violation Cleared",
+            "1087": "Fault Ack",
+            "1200": "Route / Session",
+            "1208": "Onboard Advisory",
+            "1500": "WIU Subscribe",
+            "1501": "WIU Unsubscribe",
+            "2010": "System State",
+            "2020": "Poll Registration",
+            "2031": "Consist Ack",
+            "2032": "Train Consist",
+            "2070": "Violation Alert",
+            "2071": "Violation Ack",
+            "2073": "Clearance Ack",
+            "2080": "Position Report",
+            "2081": "Braking / Penalty",
+            "2082": "Screen Interaction",
+            "2083": "PTC Warning",
+            "2084": "Enforcement Alert",
+            "2087": "Loco Fault Report",
+            "2088": "Diagnostic Alert",
+            "2202": "System Notice",
+            "2210": "Critical Alert",
+            "2500": "WIU Req",
+            "2501": "WIU Req Ack",
+            "3011": "Telemetry Info",
+            "3587": "Wayside Notice",
+            "3588": "Movement Notice",
+            "3592": "Alert 3592",
+            "3593": "Alert 3593",
+            "3594": "Alert 3594",
+            "3844": "Telemetry 3844",
+            "3845": "Telemetry 3845",
+            "3853": "Notice 3853",
+            "3855": "Notice 3855",
+            "3856": "Notice 3856",
+            "3860": "Notice 3860",
+            "5100": "WIU Status",
+            "6005": "Critical Fault 6005",
+            "6010": "Critical Alert 6010",
+            "6012": "Critical Alert 6012",
+            "7006": "Track Info 7006",
+            "10209": "Loco Diagnostics"
+        }
+    },
+    {
+        "type": "calc",
+        "name": "_from_l_idx_",
+        "expression": "_emp_from_.find('l.')"
+    },
+    {
+        "type": "calc",
+        "name": "_to_l_idx_",
+        "expression": "_emp_to_.find('l.')"
+    },
+    {
+        "type": "calc",
+        "name": "_loco_idx_",
+        "expression": "0 if _from_l_idx_ >= 0 else (1 if _to_l_idx_ >= 0 else -1)"
+    },
+    {
+        "type": "calc",
+        "name": "is_locomotive",
+        "expression": "_loco_idx_ >= 0"
+    },
+    {
+        "type": "branch",
+        "condition": "is_locomotive",
+        "rules": [
+            {
+                "type": "calc",
+                "name": "_loco_raw_",
+                "expression": "_emp_from_[_from_l_idx_:] if _from_l_idx_ >= 0 else _emp_to_[_to_l_idx_:]"
+            },
+            {
+                "type": "calc",
+                "name": "_loco_md_",
+                "expression": "_loco_raw_.split('.')[2] if _loco_raw_.count('.') >= 2 else ''"
+            },
+            {
+                "type": "calc",
+                "name": "_loco_",
+                "expression": "(_loco_md_.split('+', 1)[0].upper() + _loco_md_.split('+', 1)[1]) if '+' in _loco_md_ else ((_loco_raw_.split('.')[1].upper() + _loco_md_) if _loco_md_.isdigit() else _loco_md_.upper())"
+            }
+        ]
+    },
+    {
+        "type": "printf",
+        "name": "_scroll_ptc_",
+        "format": "EMP {_emsg_}: {_emp_from_} -> {_emp_to_}"
+    }
+]

@@ -414,6 +414,8 @@ DEFAULT_SPY_PARSER_RULES = [
     "x06_rules.json",
     "x04_rules.json",
     "ctc_rules.json",
+    "emp_rules.json",
+    "loco_rules.json",
     "x70_rules.json",
 ]
 

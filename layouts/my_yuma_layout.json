@@ -1,0 +1,3967 @@
+{
+  "version": "v26.1127.14",
+  "layout_filename": "my_yuma_layout.json",
+  "thanks_text": "Special thanks to the PTC 220 MHz community, field contributors, and testers supporting ApexBOS.220!",
+  "rrdata": {},
+  "inferred_timeout_sec": 180,
+  "train_logic_interval_sec": 7.0,
+  "packet_cache_size": 1000,
+  "elements": [
+    {
+      "id": "T1",
+      "elem_type": "track",
+      "x": 0,
+      "y": 3.5,
+      "label": "",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        34.05942,
+        -117.286113
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "orientation": "E-W",
+      "length_miles": 0.5,
+      "neighbors": {
+        "E": [
+          "T11"
+        ],
+        "W": [
+          "T86"
+        ]
+      },
+      "parallel_track_id": "T2",
+      "has_occ_bit": false,
+      "occ_bit_offset": null,
+      "railroads": "UP:802",
+      "subdivisions": "YUMA:359"
+    },
+    {
+      "id": "T2",
+      "elem_type": "track",
+      "x": 0,
+      "y": -1,
+      "label": "",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        34.059458,
+        -117.286107
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "orientation": "E-W",
+      "length_miles": 0.5,
+      "neighbors": {
+        "E": [
+          "T10"
+        ],
+        "W": [
+          "T85"
+        ]
+      },
+      "parallel_track_id": "T1",
+      "has_occ_bit": false,
+      "occ_bit_offset": null,
+      "railroads": "UP:802",
+      "subdivisions": "YUMA:359"
+    },
+    {
+      "id": "T10",
+      "elem_type": "track",
+      "x": 4,
+      "y": -1,
+      "label": "",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        34.059214,
+        -117.284313
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "orientation": "E-W",
+      "length_miles": 0.5,
+      "neighbors": {
+        "E": [
+          "W4"
+        ],
+        "W": [
+          "T2"
+        ]
+      },
+      "parallel_track_id": "T11",
+      "has_occ_bit": false,
+      "occ_bit_offset": null,
+      "railroads": "UP:802",
+      "subdivisions": "YUMA:359"
+    },
+    {
+      "id": "T11",
+      "elem_type": "track",
+      "x": 7,
+      "y": 3.5,
+      "label": "",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        34.059165,
+        -117.284316
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "orientation": "E-W",
+      "length_miles": 2.0,
+      "neighbors": {
+        "E": [
+          "T38"
+        ],
+        "W": [
+          "T1"
+        ]
+      },
+      "parallel_track_id": "T10",
+      "has_occ_bit": false,
+      "occ_bit_offset": null,
+      "railroads": "UP:802",
+      "subdivisions": "YUMA:359"
+    },
+    {
+      "id": "W4",
+      "elem_type": "turnout",
+      "x": 8,
+      "y": -1,
+      "label": "",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        34.059138,
+        -117.283838
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "common_neighbor": "T10",
+      "normal_neighbor": "T12",
+      "reverse_neighbor": "T14",
+      "orientation": "E",
+      "normal_dir": "E",
+      "reverse_dir": "SE",
+      "cmd_bit_offset": 0,
+      "has_occ_bit": false,
+      "occ_bit_offset": null,
+      "guarded_by_signals": [
+        "S2",
+        "S3",
+        "S42",
+        "S45"
+      ]
+    },
+    {
+      "id": "T12",
+      "elem_type": "track",
+      "x": 15.5,
+      "y": -1,
+      "label": "",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        34.059034,
+        -117.283071
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "orientation": "E-W",
+      "length_miles": 2.39,
+      "neighbors": {
+        "E": [
+          "W7"
+        ],
+        "W": [
+          "W4"
+        ]
+      },
+      "parallel_track_id": "T38",
+      "has_occ_bit": false,
+      "occ_bit_offset": null,
+      "railroads": "UP:802",
+      "subdivisions": "YUMA:359"
+    },
+    {
+      "id": "T14",
+      "elem_type": "track",
+      "x": 10,
+      "y": 1,
+      "label": "",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        34.059003,
+        -117.28309
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "orientation": "NW-SE",
+      "length_miles": 0.5,
+      "neighbors": {
+        "NW": [
+          "W4"
+        ],
+        "SE": [
+          "W5"
+        ]
+      },
+      "parallel_track_id": "T15",
+      "has_occ_bit": false,
+      "occ_bit_offset": null,
+      "railroads": "UP:802",
+      "subdivisions": "YUMA:359"
+    },
+    {
+      "id": "W5",
+      "elem_type": "turnout",
+      "x": 12.5,
+      "y": 3.5,
+      "label": "",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        34.058914,
+        -117.282685
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "common_neighbor": "T38",
+      "normal_neighbor": "T11",
+      "reverse_neighbor": "T14",
+      "orientation": "W",
+      "normal_dir": "W",
+      "reverse_dir": "NW",
+      "cmd_bit_offset": 0,
+      "has_occ_bit": false,
+      "occ_bit_offset": null,
+      "guarded_by_signals": [
+        "S45",
+        "S44",
+        "S40",
+        "S41",
+        "S43"
+      ]
+    },
+    {
+      "id": "W6",
+      "elem_type": "turnout",
+      "x": 18,
+      "y": 3.5,
+      "label": "",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        34.058863,
+        -117.282358
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "common_neighbor": "T38",
+      "normal_neighbor": "T18",
+      "reverse_neighbor": "T15",
+      "orientation": "E",
+      "normal_dir": "E",
+      "reverse_dir": "NE",
+      "cmd_bit_offset": 0,
+      "has_occ_bit": false,
+      "occ_bit_offset": null,
+      "guarded_by_signals": [
+        "S45",
+        "S44",
+        "S41",
+        "S3"
+      ]
+    },
+    {
+      "id": "T15",
+      "elem_type": "track",
+      "x": 20.5,
+      "y": 1,
+      "label": "",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        34.058816,
+        -117.281717
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "orientation": "NE-SW",
+      "length_miles": 0.5,
+      "neighbors": {
+        "NE": [
+          "W7"
+        ],
+        "SW": [
+          "W6"
+        ]
+      },
+      "parallel_track_id": "T14",
+      "has_occ_bit": false,
+      "occ_bit_offset": null,
+      "railroads": "UP:802",
+      "subdivisions": "YUMA:359"
+    },
+    {
+      "id": "T16",
+      "elem_type": "track",
+      "x": 24.5,
+      "y": -1,
+      "label": "",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        34.05868,
+        -117.280647
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "orientation": "E-W",
+      "length_miles": 0.5,
+      "neighbors": {
+        "W": [
+          "W7"
+        ]
+      },
+      "parallel_track_id": "T18",
+      "has_occ_bit": false,
+      "occ_bit_offset": null,
+      "railroads": "UP:802",
+      "subdivisions": "YUMA:359"
+    },
+    {
+      "id": "W7",
+      "elem_type": "turnout",
+      "x": 22.5,
+      "y": -1,
+      "label": "",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        34.058769,
+        -117.281189
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "common_neighbor": "T16",
+      "normal_neighbor": "T12",
+      "reverse_neighbor": "T15",
+      "orientation": "W",
+      "normal_dir": "W",
+      "reverse_dir": "SW",
+      "cmd_bit_offset": 0,
+      "has_occ_bit": false,
+      "occ_bit_offset": null,
+      "guarded_by_signals": [
+        "S42",
+        "S43",
+        "S2",
+        "S40"
+      ]
+    },
+    {
+      "id": "T18",
+      "elem_type": "track",
+      "x": 22,
+      "y": 3.5,
+      "label": "",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        34.058634,
+        -117.280628
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "orientation": "E-W",
+      "length_miles": 1.25,
+      "neighbors": {
+        "W": [
+          "W6"
+        ]
+      },
+      "parallel_track_id": "T16",
+      "has_occ_bit": false,
+      "occ_bit_offset": null,
+      "railroads": "UP:802",
+      "subdivisions": "YUMA:359"
+    },
+    {
+      "id": "S2",
+      "elem_type": "signal",
+      "x": 6,
+      "y": -4.5,
+      "label": "",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        34.059171,
+        -117.284796
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "position": "top",
+      "direction": "E",
+      "protects_element": "W4",
+      "rear_element": "T10",
+      "governed_route": null,
+      "sig_bit_offset": 0,
+      "has_occ_bit": false,
+      "occ_bit_offset": null,
+      "signal_rules": "",
+      "signal_override": ""
+    },
+    {
+      "id": "S3",
+      "elem_type": "signal",
+      "x": 6,
+      "y": -3.5,
+      "label": "",
+      "label_pos": "bottom",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        34.059171,
+        -117.284796
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "position": "bottom",
+      "direction": "E",
+      "protects_element": "T10",
+      "rear_element": "W4",
+      "governed_route": null,
+      "sig_bit_offset": 0,
+      "has_occ_bit": false,
+      "occ_bit_offset": null,
+      "signal_rules": "",
+      "signal_override": ""
+    },
+    {
+      "id": "S40",
+      "elem_type": "signal",
+      "x": 5,
+      "y": 5.5,
+      "label": "",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        34.059171,
+        -117.284796
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "position": "bottom",
+      "direction": "E",
+      "protects_element": "W5",
+      "rear_element": "T11",
+      "governed_route": null,
+      "sig_bit_offset": null,
+      "has_occ_bit": false,
+      "occ_bit_offset": null,
+      "signal_rules": "",
+      "signal_override": ""
+    },
+    {
+      "id": "S41",
+      "elem_type": "signal",
+      "x": 5,
+      "y": 6.5,
+      "label": "",
+      "label_pos": "bottom",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        34.059171,
+        -117.284796
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "position": "top",
+      "direction": "E",
+      "protects_element": "W5",
+      "rear_element": "T11",
+      "governed_route": null,
+      "sig_bit_offset": null,
+      "has_occ_bit": false,
+      "occ_bit_offset": null,
+      "signal_rules": "",
+      "signal_override": ""
+    },
+    {
+      "id": "S42",
+      "elem_type": "signal",
+      "x": 24,
+      "y": -4.5,
+      "label": "",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        34.058813,
+        -117.281033
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "position": "top",
+      "direction": "W",
+      "protects_element": "W7",
+      "rear_element": "T16",
+      "governed_route": null,
+      "sig_bit_offset": null,
+      "has_occ_bit": false,
+      "occ_bit_offset": null,
+      "signal_rules": "",
+      "signal_override": ""
+    },
+    {
+      "id": "S43",
+      "elem_type": "signal",
+      "x": 24,
+      "y": -3.5,
+      "label": "",
+      "label_pos": "bottom",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        34.058813,
+        -117.281033
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "position": "bottom",
+      "direction": "W",
+      "protects_element": "T16",
+      "rear_element": "W7",
+      "governed_route": null,
+      "sig_bit_offset": null,
+      "has_occ_bit": false,
+      "occ_bit_offset": null,
+      "signal_rules": "",
+      "signal_override": ""
+    },
+    {
+      "id": "S44",
+      "elem_type": "signal",
+      "x": 25,
+      "y": 6.5,
+      "label": "",
+      "label_pos": "bottom",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        34.059064,
+        -117.284013
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "position": "top",
+      "direction": "W",
+      "protects_element": "W6",
+      "rear_element": "T18",
+      "governed_route": null,
+      "sig_bit_offset": null,
+      "has_occ_bit": false,
+      "occ_bit_offset": null,
+      "signal_rules": "",
+      "signal_override": ""
+    },
+    {
+      "id": "S45",
+      "elem_type": "signal",
+      "x": 25,
+      "y": 5.5,
+      "label": "",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        34.059064,
+        -117.284013
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "position": "bottom",
+      "direction": "W",
+      "protects_element": "W6",
+      "rear_element": "T18",
+      "governed_route": null,
+      "sig_bit_offset": null,
+      "has_occ_bit": false,
+      "occ_bit_offset": null,
+      "signal_rules": "",
+      "signal_override": ""
+    },
+    {
+      "id": "T38",
+      "elem_type": "track",
+      "x": 16,
+      "y": 3.5,
+      "label": "",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        34.059165,
+        -117.284316
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "orientation": "E-W",
+      "length_miles": 0.5,
+      "neighbors": {
+        "E": [
+          "W6"
+        ],
+        "W": [
+          "W5"
+        ]
+      },
+      "parallel_track_id": "T12",
+      "has_occ_bit": false,
+      "occ_bit_offset": null,
+      "railroads": "UP:802",
+      "subdivisions": "YUMA:359"
+    },
+    {
+      "id": "TL2",
+      "elem_type": "train_scroller",
+      "x": -3.5,
+      "y": 14,
+      "label": "",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": null,
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "extra_info": "10",
+      "width": 430,
+      "height": 150
+    },
+    {
+      "id": "T40",
+      "elem_type": "track",
+      "x": 28.5,
+      "y": -1,
+      "label": "",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        34.05868,
+        -117.280647
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "orientation": "E-W",
+      "length_miles": 0.5,
+      "neighbors": {
+        "W": [
+          "T16"
+        ]
+      },
+      "parallel_track_id": "T42",
+      "has_occ_bit": false,
+      "occ_bit_offset": null,
+      "railroads": "UP:802",
+      "subdivisions": "YUMA:359"
+    },
+    {
+      "id": "T42",
+      "elem_type": "track",
+      "x": 28.5,
+      "y": 3.5,
+      "label": "",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        34.058086,
+        -117.277321
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "orientation": "E-W",
+      "length_miles": 0.5,
+      "neighbors": {
+        "W": [
+          "T18"
+        ]
+      },
+      "parallel_track_id": "T40",
+      "has_occ_bit": false,
+      "occ_bit_offset": null,
+      "railroads": "UP:802",
+      "subdivisions": "YUMA:359"
+    },
+    {
+      "id": "S46",
+      "elem_type": "signal",
+      "x": 39,
+      "y": -3,
+      "label": "",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        34.054562,
+        -117.251961
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "position": "top",
+      "direction": "E",
+      "protects_element": "T46",
+      "rear_element": "T43",
+      "governed_route": null,
+      "sig_bit_offset": null,
+      "has_occ_bit": false,
+      "occ_bit_offset": null,
+      "signal_rules": "",
+      "signal_override": ""
+    },
+    {
+      "id": "S47",
+      "elem_type": "signal",
+      "x": 40.5,
+      "y": 6,
+      "label": "",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        34.054562,
+        -117.251961
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "position": "top",
+      "direction": "W",
+      "protects_element": "T44",
+      "rear_element": "T45",
+      "governed_route": null,
+      "sig_bit_offset": null,
+      "has_occ_bit": false,
+      "occ_bit_offset": null,
+      "signal_rules": "",
+      "signal_override": ""
+    },
+    {
+      "id": "T43",
+      "elem_type": "track",
+      "x": 38.5,
+      "y": -1,
+      "label": "",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        34.0545,
+        -117.251971
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "orientation": "E-W",
+      "length_miles": 0.5,
+      "neighbors": {
+        "E": [
+          "T46"
+        ],
+        "W": [
+          "T40"
+        ]
+      },
+      "parallel_track_id": "T44",
+      "has_occ_bit": false,
+      "occ_bit_offset": null,
+      "railroads": "UP:802",
+      "subdivisions": "YUMA:359"
+    },
+    {
+      "id": "T44",
+      "elem_type": "track",
+      "x": 38.5,
+      "y": 3.5,
+      "label": "",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        34.0545,
+        -117.251971
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "orientation": "E-W",
+      "length_miles": 0.5,
+      "neighbors": {
+        "E": [
+          "T45"
+        ],
+        "W": [
+          "T42"
+        ]
+      },
+      "parallel_track_id": "T43",
+      "has_occ_bit": false,
+      "occ_bit_offset": null,
+      "railroads": "UP:802",
+      "subdivisions": "YUMA:359"
+    },
+    {
+      "id": "T45",
+      "elem_type": "track",
+      "x": 47,
+      "y": 3.5,
+      "label": "",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        34.0545,
+        -117.251971
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "orientation": "E-W",
+      "length_miles": 3.12,
+      "neighbors": {
+        "E": [
+          "T48"
+        ]
+      },
+      "parallel_track_id": null,
+      "has_occ_bit": false,
+      "occ_bit_offset": null,
+      "railroads": "UP:802",
+      "subdivisions": "YUMA:359"
+    },
+    {
+      "id": "T46",
+      "elem_type": "track",
+      "x": 46.5,
+      "y": -1,
+      "label": "",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        34.0545,
+        -117.251971
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "orientation": "E-W",
+      "length_miles": 3.0,
+      "neighbors": {
+        "W": [
+          "T43"
+        ],
+        "E": [
+          "T47"
+        ]
+      },
+      "parallel_track_id": "T45",
+      "has_occ_bit": false,
+      "occ_bit_offset": null,
+      "railroads": "UP:802",
+      "subdivisions": "YUMA:359"
+    },
+    {
+      "id": "X5",
+      "elem_type": "crossing",
+      "x": 46,
+      "y": -1.5,
+      "label": "Whitier",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        34.046328,
+        -117.230479
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "monitored_tracks": [
+        "T46"
+      ]
+    },
+    {
+      "id": "X6",
+      "elem_type": "crossing",
+      "x": 46,
+      "y": 4,
+      "label": "",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        34.046328,
+        -117.230479
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "monitored_tracks": [
+        "T45"
+      ]
+    },
+    {
+      "id": "S48",
+      "elem_type": "signal",
+      "x": 52,
+      "y": -3,
+      "label": "",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        34.045199,
+        -117.2273
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "position": "top",
+      "direction": "E",
+      "protects_element": "T47",
+      "rear_element": "T46",
+      "governed_route": null,
+      "sig_bit_offset": null,
+      "has_occ_bit": false,
+      "occ_bit_offset": null,
+      "signal_rules": "",
+      "signal_override": ""
+    },
+    {
+      "id": "S49",
+      "elem_type": "signal",
+      "x": 53,
+      "y": 6,
+      "label": "",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        34.045199,
+        -117.2273
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "position": "bottom",
+      "direction": "E",
+      "protects_element": "T48",
+      "rear_element": "T45",
+      "governed_route": null,
+      "sig_bit_offset": null,
+      "has_occ_bit": false,
+      "occ_bit_offset": null,
+      "signal_rules": "",
+      "signal_override": ""
+    },
+    {
+      "id": "S50",
+      "elem_type": "signal",
+      "x": 54.5,
+      "y": 6,
+      "label": "",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        34.045199,
+        -117.2273
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "position": "bottom",
+      "direction": "W",
+      "protects_element": "T45",
+      "rear_element": "T48",
+      "governed_route": null,
+      "sig_bit_offset": null,
+      "has_occ_bit": false,
+      "occ_bit_offset": null,
+      "signal_rules": "",
+      "signal_override": ""
+    },
+    {
+      "id": "S51",
+      "elem_type": "signal",
+      "x": 53.5,
+      "y": -3,
+      "label": "",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        34.045199,
+        -117.2273
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "position": "top",
+      "direction": "W",
+      "protects_element": "T46",
+      "rear_element": "T47",
+      "governed_route": null,
+      "sig_bit_offset": null,
+      "has_occ_bit": false,
+      "occ_bit_offset": null,
+      "signal_rules": "",
+      "signal_override": ""
+    },
+    {
+      "id": "S54",
+      "elem_type": "signal",
+      "x": 40.5,
+      "y": -3,
+      "label": "",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        34.045199,
+        -117.2273
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "position": "top",
+      "direction": "W",
+      "protects_element": "T43",
+      "rear_element": "T46",
+      "governed_route": null,
+      "sig_bit_offset": null,
+      "has_occ_bit": false,
+      "occ_bit_offset": null,
+      "signal_rules": "",
+      "signal_override": ""
+    },
+    {
+      "id": "S56",
+      "elem_type": "signal",
+      "x": 39,
+      "y": 6,
+      "label": "",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        34.045199,
+        -117.2273
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "position": "top",
+      "direction": "E",
+      "protects_element": "T45",
+      "rear_element": "T44",
+      "governed_route": null,
+      "sig_bit_offset": null,
+      "has_occ_bit": false,
+      "occ_bit_offset": null,
+      "signal_rules": "",
+      "signal_override": ""
+    },
+    {
+      "id": "T47",
+      "elem_type": "track",
+      "x": 57.5,
+      "y": -1,
+      "label": "",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        34.045181,
+        -117.227316
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "orientation": "E-W",
+      "length_miles": 2.16,
+      "neighbors": {
+        "E": [
+          "T49"
+        ],
+        "W": [
+          "T46"
+        ]
+      },
+      "parallel_track_id": "T48",
+      "has_occ_bit": false,
+      "occ_bit_offset": null,
+      "railroads": "UP:802",
+      "subdivisions": "YUMA:359"
+    },
+    {
+      "id": "T48",
+      "elem_type": "track",
+      "x": 59,
+      "y": 3.5,
+      "label": "",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        34.045181,
+        -117.227316
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "orientation": "E-W",
+      "length_miles": 2.37,
+      "neighbors": {
+        "W": [
+          "T45"
+        ],
+        "E": [
+          "T50"
+        ]
+      },
+      "parallel_track_id": "T47",
+      "has_occ_bit": false,
+      "occ_bit_offset": null,
+      "railroads": "UP:802",
+      "subdivisions": "YUMA:359"
+    },
+    {
+      "id": "X7",
+      "elem_type": "crossing",
+      "x": 58,
+      "y": -1.5,
+      "label": "Beamont",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        34.037498,
+        -117.219734
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "monitored_tracks": [
+        "T48",
+        "T47"
+      ]
+    },
+    {
+      "id": "X8",
+      "elem_type": "crossing",
+      "x": 58,
+      "y": 4,
+      "label": "",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        34.037498,
+        -117.219734
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "monitored_tracks": [
+        "T48"
+      ]
+    },
+    {
+      "id": "T49",
+      "elem_type": "track",
+      "x": 65.5,
+      "y": -1,
+      "label": "",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        34.031196,
+        -117.208407
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "orientation": "E-W",
+      "length_miles": 0.5,
+      "neighbors": {
+        "W": [
+          "T47"
+        ]
+      },
+      "parallel_track_id": "T50",
+      "has_occ_bit": false,
+      "occ_bit_offset": null,
+      "railroads": "UP:802",
+      "subdivisions": "YUMA:359"
+    },
+    {
+      "id": "T50",
+      "elem_type": "track",
+      "x": 65.5,
+      "y": 3.5,
+      "label": "",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        34.031196,
+        -117.208407
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "orientation": "E-W",
+      "length_miles": 0.5,
+      "neighbors": {
+        "W": [
+          "T48"
+        ]
+      },
+      "parallel_track_id": "T49",
+      "has_occ_bit": false,
+      "occ_bit_offset": null,
+      "railroads": "UP:802",
+      "subdivisions": "YUMA:359"
+    },
+    {
+      "id": "S59",
+      "elem_type": "signal",
+      "x": 64,
+      "y": -3,
+      "label": "",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        34.031419,
+        -117.208638
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "position": "top",
+      "direction": "E",
+      "protects_element": "T49",
+      "rear_element": "T47",
+      "governed_route": null,
+      "sig_bit_offset": null,
+      "has_occ_bit": false,
+      "occ_bit_offset": null,
+      "signal_rules": "",
+      "signal_override": ""
+    },
+    {
+      "id": "S60",
+      "elem_type": "signal",
+      "x": 64,
+      "y": 6,
+      "label": "",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        34.031316,
+        -117.208723
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "position": "top",
+      "direction": "E",
+      "protects_element": "T50",
+      "rear_element": "T48",
+      "governed_route": null,
+      "sig_bit_offset": null,
+      "has_occ_bit": false,
+      "occ_bit_offset": null,
+      "signal_rules": "",
+      "signal_override": ""
+    },
+    {
+      "id": "X9",
+      "elem_type": "crossing",
+      "x": 69,
+      "y": -1.5,
+      "label": "San Tmto",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        34.03121,
+        -117.208428
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "monitored_tracks": [
+        "T50"
+      ]
+    },
+    {
+      "id": "X10",
+      "elem_type": "crossing",
+      "x": 69,
+      "y": 4,
+      "label": "",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        34.03121,
+        -117.208428
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "monitored_tracks": [
+        "T50"
+      ]
+    },
+    {
+      "id": "S61",
+      "elem_type": "signal",
+      "x": 65.5,
+      "y": 6,
+      "label": "",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        34.031316,
+        -117.208723
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "position": "top",
+      "direction": "W",
+      "protects_element": "T48",
+      "rear_element": "T50",
+      "governed_route": null,
+      "sig_bit_offset": null,
+      "has_occ_bit": false,
+      "occ_bit_offset": null,
+      "signal_rules": "",
+      "signal_override": ""
+    },
+    {
+      "id": "S62",
+      "elem_type": "signal",
+      "x": 65.5,
+      "y": -3,
+      "label": "",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        34.031316,
+        -117.208723
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "position": "top",
+      "direction": "W",
+      "protects_element": "T47",
+      "rear_element": "T49",
+      "governed_route": null,
+      "sig_bit_offset": null,
+      "has_occ_bit": false,
+      "occ_bit_offset": null,
+      "signal_rules": "",
+      "signal_override": ""
+    },
+    {
+      "id": "S63",
+      "elem_type": "signal",
+      "x": 94,
+      "y": -3.5,
+      "label": "",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        34.059171,
+        -117.284796
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "position": "top",
+      "direction": "W",
+      "protects_element": "W8",
+      "rear_element": "T59",
+      "governed_route": null,
+      "sig_bit_offset": null,
+      "has_occ_bit": false,
+      "occ_bit_offset": null,
+      "signal_rules": "",
+      "signal_override": ""
+    },
+    {
+      "id": "T52",
+      "elem_type": "track",
+      "x": 78,
+      "y": -1,
+      "label": "",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        34.01603,
+        -117.18292
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "orientation": "E-W",
+      "length_miles": 1.25,
+      "neighbors": {
+        "E": [
+          "W9"
+        ]
+      },
+      "parallel_track_id": "T55",
+      "has_occ_bit": false,
+      "occ_bit_offset": null,
+      "railroads": "UP:802",
+      "subdivisions": "YUMA:359"
+    },
+    {
+      "id": "W8",
+      "elem_type": "turnout",
+      "x": 87.5,
+      "y": -1,
+      "label": "",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        34.014367,
+        -117.181319
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "common_neighbor": "T54",
+      "normal_neighbor": "T59",
+      "reverse_neighbor": "T57",
+      "orientation": "E",
+      "normal_dir": "E",
+      "reverse_dir": "SE",
+      "cmd_bit_offset": 0,
+      "has_occ_bit": false,
+      "occ_bit_offset": null,
+      "guarded_by_signals": [
+        "S63",
+        "S68",
+        "S69",
+        "S65"
+      ]
+    },
+    {
+      "id": "T53",
+      "elem_type": "track",
+      "x": 99,
+      "y": -1,
+      "label": "",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        34.01313,
+        -117.180289
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "orientation": "E-W",
+      "length_miles": 0.5,
+      "neighbors": {
+        "W": [
+          "T59"
+        ]
+      },
+      "parallel_track_id": "T58",
+      "has_occ_bit": false,
+      "occ_bit_offset": null,
+      "railroads": "UP:802",
+      "subdivisions": "YUMA:359"
+    },
+    {
+      "id": "T54",
+      "elem_type": "track",
+      "x": 85,
+      "y": -1,
+      "label": "",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        34.014342,
+        -117.181367
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "orientation": "E-W",
+      "length_miles": 0.5,
+      "neighbors": {
+        "W": [
+          "W9"
+        ],
+        "E": [
+          "W8"
+        ]
+      },
+      "parallel_track_id": "T60",
+      "has_occ_bit": false,
+      "occ_bit_offset": null,
+      "railroads": "UP:802",
+      "subdivisions": "YUMA:359"
+    },
+    {
+      "id": "T55",
+      "elem_type": "track",
+      "x": 76,
+      "y": 3.5,
+      "label": "",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        34.015978,
+        -117.182993
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "orientation": "E-W",
+      "length_miles": 0.5,
+      "neighbors": {
+        "E": [
+          "W10"
+        ],
+        "W": [
+          "T61"
+        ]
+      },
+      "parallel_track_id": "T52",
+      "has_occ_bit": false,
+      "occ_bit_offset": null,
+      "railroads": "UP:802",
+      "subdivisions": "YUMA:359"
+    },
+    {
+      "id": "S64",
+      "elem_type": "signal",
+      "x": 76,
+      "y": 6.5,
+      "label": "",
+      "label_pos": "bottom",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        34.015935,
+        -117.182894
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "position": "top",
+      "direction": "E",
+      "protects_element": "W10",
+      "rear_element": "T55",
+      "governed_route": null,
+      "sig_bit_offset": null,
+      "has_occ_bit": false,
+      "occ_bit_offset": null,
+      "signal_rules": "",
+      "signal_override": ""
+    },
+    {
+      "id": "T56",
+      "elem_type": "track",
+      "x": 80,
+      "y": 1.5,
+      "label": "",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        34.015527,
+        -117.182491
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "orientation": "NE-SW",
+      "length_miles": 0.5,
+      "neighbors": {
+        "SW": [
+          "W10"
+        ],
+        "NE": [
+          "W9"
+        ]
+      },
+      "parallel_track_id": "T57",
+      "has_occ_bit": false,
+      "occ_bit_offset": null,
+      "railroads": "UP:802",
+      "subdivisions": "YUMA:359"
+    },
+    {
+      "id": "T57",
+      "elem_type": "track",
+      "x": 90,
+      "y": 1.5,
+      "label": "",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        34.013849,
+        -117.18097
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "orientation": "NW-SE",
+      "length_miles": 0.5,
+      "neighbors": {
+        "SE": [
+          "W11"
+        ],
+        "NW": [
+          "W8"
+        ]
+      },
+      "parallel_track_id": "T56",
+      "has_occ_bit": false,
+      "occ_bit_offset": null,
+      "railroads": "UP:802",
+      "subdivisions": "YUMA:359"
+    },
+    {
+      "id": "S65",
+      "elem_type": "signal",
+      "x": 76,
+      "y": 5.5,
+      "label": "",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        34.015971,
+        -117.182835
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "position": "bottom",
+      "direction": "E",
+      "protects_element": "W10",
+      "rear_element": "T55",
+      "governed_route": null,
+      "sig_bit_offset": null,
+      "has_occ_bit": false,
+      "occ_bit_offset": null,
+      "signal_rules": "",
+      "signal_override": ""
+    },
+    {
+      "id": "T58",
+      "elem_type": "track",
+      "x": 99,
+      "y": 3.5,
+      "label": "",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        34.013084,
+        -117.180331
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "orientation": "E-W",
+      "length_miles": 0.5,
+      "neighbors": {
+        "W": [
+          "T62"
+        ]
+      },
+      "parallel_track_id": "T53",
+      "has_occ_bit": false,
+      "occ_bit_offset": null,
+      "railroads": "UP:802",
+      "subdivisions": "YUMA:359"
+    },
+    {
+      "id": "W9",
+      "elem_type": "turnout",
+      "x": 82.5,
+      "y": -1,
+      "label": "",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        34.015201,
+        -117.182169
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "common_neighbor": "T54",
+      "normal_neighbor": "T52",
+      "reverse_neighbor": "T56",
+      "orientation": "W",
+      "normal_dir": "W",
+      "reverse_dir": "SW",
+      "cmd_bit_offset": 0,
+      "has_occ_bit": false,
+      "occ_bit_offset": null,
+      "guarded_by_signals": [
+        "S63",
+        "S68",
+        "S69",
+        "S65"
+      ]
+    },
+    {
+      "id": "T59",
+      "elem_type": "track",
+      "x": 93,
+      "y": -1,
+      "label": "",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        34.013448,
+        -117.18059
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "orientation": "E-W",
+      "length_miles": 2.0,
+      "neighbors": {
+        "W": [
+          "W8"
+        ],
+        "E": [
+          "T53"
+        ]
+      },
+      "parallel_track_id": "T10",
+      "has_occ_bit": false,
+      "occ_bit_offset": null,
+      "railroads": "UP:802",
+      "subdivisions": "YUMA:359"
+    },
+    {
+      "id": "T60",
+      "elem_type": "track",
+      "x": 85,
+      "y": 3.5,
+      "label": "",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        34.014625,
+        -117.181724
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "orientation": "E-W",
+      "length_miles": 2.39,
+      "neighbors": {
+        "W": [
+          "W10"
+        ],
+        "E": [
+          "W11"
+        ]
+      },
+      "parallel_track_id": "T54",
+      "has_occ_bit": false,
+      "occ_bit_offset": null,
+      "railroads": "UP:802",
+      "subdivisions": "YUMA:359"
+    },
+    {
+      "id": "S66",
+      "elem_type": "signal",
+      "x": 76,
+      "y": -2.5,
+      "label": "",
+      "label_pos": "bottom",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        34.015108,
+        -117.182218
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "position": "bottom",
+      "direction": "E",
+      "protects_element": "W9",
+      "rear_element": "T52",
+      "governed_route": null,
+      "sig_bit_offset": null,
+      "has_occ_bit": false,
+      "occ_bit_offset": null,
+      "signal_rules": "",
+      "signal_override": ""
+    },
+    {
+      "id": "S67",
+      "elem_type": "signal",
+      "x": 94,
+      "y": 5,
+      "label": "",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        34.059171,
+        -117.284796
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "position": "bottom",
+      "direction": "W",
+      "protects_element": "T62",
+      "rear_element": "W11",
+      "governed_route": null,
+      "sig_bit_offset": 0,
+      "has_occ_bit": false,
+      "occ_bit_offset": null,
+      "signal_rules": "",
+      "signal_override": ""
+    },
+    {
+      "id": "W10",
+      "elem_type": "turnout",
+      "x": 78,
+      "y": 3.5,
+      "label": "",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        34.015862,
+        -117.182773
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "common_neighbor": "T55",
+      "normal_neighbor": "T60",
+      "reverse_neighbor": "T56",
+      "orientation": "E",
+      "normal_dir": "E",
+      "reverse_dir": "NE",
+      "cmd_bit_offset": 0,
+      "has_occ_bit": false,
+      "occ_bit_offset": null,
+      "guarded_by_signals": [
+        "S65",
+        "S64",
+        "S70",
+        "S68"
+      ]
+    },
+    {
+      "id": "T61",
+      "elem_type": "track",
+      "x": 72,
+      "y": 3.5,
+      "label": "",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        34.016534,
+        -117.183401
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "orientation": "E-W",
+      "length_miles": 0.5,
+      "neighbors": {
+        "E": [
+          "T55"
+        ],
+        "W": [
+          "T50"
+        ]
+      },
+      "parallel_track_id": "T63",
+      "has_occ_bit": false,
+      "occ_bit_offset": null,
+      "railroads": "UP:802",
+      "subdivisions": "YUMA:359"
+    },
+    {
+      "id": "T62",
+      "elem_type": "track",
+      "x": 96,
+      "y": 3.5,
+      "label": "",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        34.013404,
+        -117.180603
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "orientation": "E-W",
+      "length_miles": 0.5,
+      "neighbors": {
+        "W": [
+          "W11"
+        ],
+        "E": [
+          "T58"
+        ]
+      },
+      "parallel_track_id": "T11",
+      "has_occ_bit": false,
+      "occ_bit_offset": null,
+      "railroads": "UP:802",
+      "subdivisions": "YUMA:359"
+    },
+    {
+      "id": "T63",
+      "elem_type": "track",
+      "x": 72,
+      "y": -1,
+      "label": "",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        34.016569,
+        -117.183344
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "orientation": "E-W",
+      "length_miles": 0.5,
+      "neighbors": {
+        "E": [
+          "T52"
+        ],
+        "W": [
+          "T49"
+        ]
+      },
+      "parallel_track_id": "T61",
+      "has_occ_bit": false,
+      "occ_bit_offset": null,
+      "railroads": "UP:802",
+      "subdivisions": "YUMA:359"
+    },
+    {
+      "id": "S68",
+      "elem_type": "signal",
+      "x": 94,
+      "y": -2.5,
+      "label": "",
+      "label_pos": "bottom",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        34.059171,
+        -117.284796
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "position": "bottom",
+      "direction": "W",
+      "protects_element": "W8",
+      "rear_element": "T59",
+      "governed_route": null,
+      "sig_bit_offset": null,
+      "has_occ_bit": false,
+      "occ_bit_offset": null,
+      "signal_rules": "",
+      "signal_override": ""
+    },
+    {
+      "id": "W11",
+      "elem_type": "turnout",
+      "x": 92,
+      "y": 3.5,
+      "label": "",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        34.013484,
+        -117.180605
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "common_neighbor": "T62",
+      "normal_neighbor": "T60",
+      "reverse_neighbor": "T57",
+      "orientation": "W",
+      "normal_dir": "W",
+      "reverse_dir": "NW",
+      "cmd_bit_offset": 0,
+      "has_occ_bit": false,
+      "occ_bit_offset": null,
+      "guarded_by_signals": [
+        "S67",
+        "S70",
+        "S64",
+        "S66"
+      ]
+    },
+    {
+      "id": "S69",
+      "elem_type": "signal",
+      "x": 76,
+      "y": -3.5,
+      "label": "",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        34.015749,
+        -117.18284
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "position": "top",
+      "direction": "E",
+      "protects_element": "W9",
+      "rear_element": "T52",
+      "governed_route": null,
+      "sig_bit_offset": null,
+      "has_occ_bit": false,
+      "occ_bit_offset": null,
+      "signal_rules": "",
+      "signal_override": ""
+    },
+    {
+      "id": "S70",
+      "elem_type": "signal",
+      "x": 94,
+      "y": 6,
+      "label": "",
+      "label_pos": "bottom",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        34.059171,
+        -117.284796
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "position": "top",
+      "direction": "W",
+      "protects_element": "W11",
+      "rear_element": "T62",
+      "governed_route": null,
+      "sig_bit_offset": 0,
+      "has_occ_bit": false,
+      "occ_bit_offset": null,
+      "signal_rules": "",
+      "signal_override": ""
+    },
+    {
+      "id": "X11",
+      "elem_type": "crossing",
+      "x": 103.5,
+      "y": -1.5,
+      "label": "Aless-do",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        34.013256,
+        -117.180437
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "monitored_tracks": [
+        "T53"
+      ]
+    },
+    {
+      "id": "X12",
+      "elem_type": "crossing",
+      "x": 103.5,
+      "y": 4,
+      "label": "",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        34.013256,
+        -117.180437
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "monitored_tracks": [
+        "T58"
+      ]
+    },
+    {
+      "id": "X13",
+      "elem_type": "crossing",
+      "x": 110,
+      "y": -1.5,
+      "label": "Lv Oak Cn",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        34.001926,
+        -117.165518
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "monitored_tracks": []
+    },
+    {
+      "id": "X14",
+      "elem_type": "crossing",
+      "x": 110,
+      "y": 4,
+      "label": "",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        34.001926,
+        -117.165518
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "monitored_tracks": []
+    },
+    {
+      "id": "S71",
+      "elem_type": "signal",
+      "x": 115.5,
+      "y": -3,
+      "label": "",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        33.994708,
+        -117.15697
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "position": "top",
+      "direction": "E",
+      "protects_element": "T64",
+      "rear_element": "T53",
+      "governed_route": null,
+      "sig_bit_offset": null,
+      "has_occ_bit": false,
+      "occ_bit_offset": null,
+      "signal_rules": "",
+      "signal_override": ""
+    },
+    {
+      "id": "S72",
+      "elem_type": "signal",
+      "x": 117,
+      "y": -3,
+      "label": "",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        33.994708,
+        -117.15697
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "position": "top",
+      "direction": "W",
+      "protects_element": "T53",
+      "rear_element": "T64",
+      "governed_route": null,
+      "sig_bit_offset": null,
+      "has_occ_bit": false,
+      "occ_bit_offset": null,
+      "signal_rules": "",
+      "signal_override": ""
+    },
+    {
+      "id": "S73",
+      "elem_type": "signal",
+      "x": 117,
+      "y": 6,
+      "label": "",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        33.994708,
+        -117.15697
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "position": "top",
+      "direction": "W",
+      "protects_element": "T58",
+      "rear_element": "T65",
+      "governed_route": null,
+      "sig_bit_offset": null,
+      "has_occ_bit": false,
+      "occ_bit_offset": null,
+      "signal_rules": "",
+      "signal_override": ""
+    },
+    {
+      "id": "S74",
+      "elem_type": "signal",
+      "x": 115.5,
+      "y": 6,
+      "label": "",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        33.994708,
+        -117.15697
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "position": "top",
+      "direction": "E",
+      "protects_element": "T65",
+      "rear_element": "T58",
+      "governed_route": null,
+      "sig_bit_offset": null,
+      "has_occ_bit": false,
+      "occ_bit_offset": null,
+      "signal_rules": "",
+      "signal_override": ""
+    },
+    {
+      "id": "T64",
+      "elem_type": "track",
+      "x": 117.5,
+      "y": -1,
+      "label": "",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        33.994663,
+        -117.156954
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "orientation": "E-W",
+      "length_miles": 0.5,
+      "neighbors": {
+        "W": [
+          "T53"
+        ],
+        "E": [
+          "T66"
+        ]
+      },
+      "parallel_track_id": "T65",
+      "has_occ_bit": false,
+      "occ_bit_offset": null,
+      "railroads": "UP:802",
+      "subdivisions": "YUMA:359"
+    },
+    {
+      "id": "T65",
+      "elem_type": "track",
+      "x": 117.5,
+      "y": 3.5,
+      "label": "",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        33.994663,
+        -117.156954
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "orientation": "E-W",
+      "length_miles": 0.5,
+      "neighbors": {
+        "W": [
+          "T58"
+        ],
+        "E": [
+          "T68"
+        ]
+      },
+      "parallel_track_id": "T64",
+      "has_occ_bit": false,
+      "occ_bit_offset": null,
+      "railroads": "UP:802",
+      "subdivisions": "YUMA:359"
+    },
+    {
+      "id": "T66",
+      "elem_type": "track",
+      "x": 124.5,
+      "y": -1,
+      "label": "",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        33.98115,
+        -117.119529
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "orientation": "E-W",
+      "length_miles": 0.5,
+      "neighbors": {
+        "W": [
+          "T64"
+        ],
+        "E": [
+          "T69"
+        ]
+      },
+      "parallel_track_id": "T68",
+      "has_occ_bit": false,
+      "occ_bit_offset": null,
+      "railroads": "UP:802",
+      "subdivisions": "YUMA:359"
+    },
+    {
+      "id": "T68",
+      "elem_type": "track",
+      "x": 124.5,
+      "y": 3.5,
+      "label": "",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        33.98115,
+        -117.119529
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "orientation": "E-W",
+      "length_miles": 0.5,
+      "neighbors": {
+        "W": [
+          "T65"
+        ],
+        "E": [
+          "T70"
+        ]
+      },
+      "parallel_track_id": "T66",
+      "has_occ_bit": false,
+      "occ_bit_offset": null,
+      "railroads": "UP:802",
+      "subdivisions": "YUMA:359"
+    },
+    {
+      "id": "S76",
+      "elem_type": "signal",
+      "x": 122.5,
+      "y": 6,
+      "label": "",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        33.98119,
+        -117.119574
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "position": "top",
+      "direction": "E",
+      "protects_element": "T68",
+      "rear_element": "T65",
+      "governed_route": null,
+      "sig_bit_offset": null,
+      "has_occ_bit": false,
+      "occ_bit_offset": null,
+      "signal_rules": "",
+      "signal_override": ""
+    },
+    {
+      "id": "S77",
+      "elem_type": "signal",
+      "x": 122.5,
+      "y": -3,
+      "label": "",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        33.98119,
+        -117.119574
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "position": "top",
+      "direction": "E",
+      "protects_element": "T66",
+      "rear_element": "T64",
+      "governed_route": null,
+      "sig_bit_offset": null,
+      "has_occ_bit": false,
+      "occ_bit_offset": null,
+      "signal_rules": "",
+      "signal_override": ""
+    },
+    {
+      "id": "S78",
+      "elem_type": "signal",
+      "x": 124,
+      "y": -3,
+      "label": "",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        33.98119,
+        -117.119574
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "position": "top",
+      "direction": "W",
+      "protects_element": "T66",
+      "rear_element": "T64",
+      "governed_route": null,
+      "sig_bit_offset": null,
+      "has_occ_bit": false,
+      "occ_bit_offset": null,
+      "signal_rules": "",
+      "signal_override": ""
+    },
+    {
+      "id": "S79",
+      "elem_type": "signal",
+      "x": 124,
+      "y": 6,
+      "label": "",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        33.98119,
+        -117.119574
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "position": "top",
+      "direction": "W",
+      "protects_element": "T65",
+      "rear_element": "T68",
+      "governed_route": null,
+      "sig_bit_offset": null,
+      "has_occ_bit": false,
+      "occ_bit_offset": null,
+      "signal_rules": "",
+      "signal_override": ""
+    },
+    {
+      "id": "T69",
+      "elem_type": "track",
+      "x": 131,
+      "y": -1,
+      "label": "",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        33.974709,
+        -117.090711
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "orientation": "E-W",
+      "length_miles": 0.5,
+      "neighbors": {
+        "W": [
+          "T66"
+        ]
+      },
+      "parallel_track_id": "T70",
+      "has_occ_bit": false,
+      "occ_bit_offset": null,
+      "railroads": "UP:802",
+      "subdivisions": "YUMA:359"
+    },
+    {
+      "id": "T70",
+      "elem_type": "track",
+      "x": 131,
+      "y": 3.5,
+      "label": "",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        33.974709,
+        -117.090711
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "orientation": "E-W",
+      "length_miles": 0.5,
+      "neighbors": {
+        "W": [
+          "T68"
+        ]
+      },
+      "parallel_track_id": "T68",
+      "has_occ_bit": false,
+      "occ_bit_offset": null,
+      "railroads": "UP:802",
+      "subdivisions": "YUMA:359"
+    },
+    {
+      "id": "S81",
+      "elem_type": "signal",
+      "x": 129,
+      "y": -3,
+      "label": "",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        33.974758,
+        -117.090746
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "position": "top",
+      "direction": "E",
+      "protects_element": "T69",
+      "rear_element": "T66",
+      "governed_route": null,
+      "sig_bit_offset": null,
+      "has_occ_bit": false,
+      "occ_bit_offset": null,
+      "signal_rules": "",
+      "signal_override": ""
+    },
+    {
+      "id": "S82",
+      "elem_type": "signal",
+      "x": 130.5,
+      "y": -3,
+      "label": "",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        33.974758,
+        -117.090746
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "position": "top",
+      "direction": "W",
+      "protects_element": "T66",
+      "rear_element": "T69",
+      "governed_route": null,
+      "sig_bit_offset": null,
+      "has_occ_bit": false,
+      "occ_bit_offset": null,
+      "signal_rules": "",
+      "signal_override": ""
+    },
+    {
+      "id": "S83",
+      "elem_type": "signal",
+      "x": 131,
+      "y": 6,
+      "label": "",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        33.974758,
+        -117.090746
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "position": "top",
+      "direction": "W",
+      "protects_element": "T68",
+      "rear_element": "T70",
+      "governed_route": null,
+      "sig_bit_offset": null,
+      "has_occ_bit": false,
+      "occ_bit_offset": null,
+      "signal_rules": "",
+      "signal_override": ""
+    },
+    {
+      "id": "S84",
+      "elem_type": "signal",
+      "x": 129.5,
+      "y": 6,
+      "label": "",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        33.974758,
+        -117.090746
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "position": "top",
+      "direction": "E",
+      "protects_element": "T70",
+      "rear_element": "T68",
+      "governed_route": null,
+      "sig_bit_offset": null,
+      "has_occ_bit": false,
+      "occ_bit_offset": null,
+      "signal_rules": "",
+      "signal_override": ""
+    },
+    {
+      "id": "S85",
+      "elem_type": "signal",
+      "x": 136,
+      "y": -2.5,
+      "label": "",
+      "label_pos": "bottom",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        34.015108,
+        -117.182218
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "position": "bottom",
+      "direction": "E",
+      "protects_element": "W12",
+      "rear_element": "T71",
+      "governed_route": null,
+      "sig_bit_offset": null,
+      "has_occ_bit": false,
+      "occ_bit_offset": null,
+      "signal_rules": "",
+      "signal_override": ""
+    },
+    {
+      "id": "T71",
+      "elem_type": "track",
+      "x": 138,
+      "y": -1,
+      "label": "",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        33.956774,
+        -117.0631
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "orientation": "E-W",
+      "length_miles": 1.25,
+      "neighbors": {
+        "E": [
+          "W12"
+        ],
+        "W": [
+          "T69"
+        ]
+      },
+      "parallel_track_id": "T77",
+      "has_occ_bit": false,
+      "occ_bit_offset": null,
+      "railroads": "UP:802",
+      "subdivisions": "YUMA:359"
+    },
+    {
+      "id": "S86",
+      "elem_type": "signal",
+      "x": 154,
+      "y": 5,
+      "label": "",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        33.953916,
+        -117.06
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "position": "bottom",
+      "direction": "W",
+      "protects_element": "T72",
+      "rear_element": "W14",
+      "governed_route": null,
+      "sig_bit_offset": 0,
+      "has_occ_bit": false,
+      "occ_bit_offset": null,
+      "signal_rules": "",
+      "signal_override": ""
+    },
+    {
+      "id": "W12",
+      "elem_type": "turnout",
+      "x": 142.5,
+      "y": -1,
+      "label": "",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        33.955512,
+        -117.06169
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "common_neighbor": "T74",
+      "normal_neighbor": "T71",
+      "reverse_neighbor": "T76",
+      "orientation": "W",
+      "normal_dir": "W",
+      "reverse_dir": "SW",
+      "cmd_bit_offset": 0,
+      "has_occ_bit": false,
+      "occ_bit_offset": null,
+      "guarded_by_signals": [
+        "S92",
+        "S89",
+        "S91",
+        "S88"
+      ]
+    },
+    {
+      "id": "T72",
+      "elem_type": "track",
+      "x": 156,
+      "y": 3.5,
+      "label": "",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        33.953774,
+        -117.059799
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "orientation": "E-W",
+      "length_miles": 0.5,
+      "neighbors": {
+        "W": [
+          "W14"
+        ],
+        "E": [
+          "T82"
+        ]
+      },
+      "parallel_track_id": "T73",
+      "has_occ_bit": false,
+      "occ_bit_offset": null,
+      "railroads": "UP:802",
+      "subdivisions": "YUMA:359"
+    },
+    {
+      "id": "T73",
+      "elem_type": "track",
+      "x": 153,
+      "y": -1,
+      "label": "",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        33.954136,
+        -117.060137
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "orientation": "E-W",
+      "length_miles": 2.0,
+      "neighbors": {
+        "W": [
+          "W13"
+        ],
+        "E": [
+          "T80"
+        ]
+      },
+      "parallel_track_id": "T72",
+      "has_occ_bit": false,
+      "occ_bit_offset": null,
+      "railroads": "UP:802",
+      "subdivisions": "YUMA:359"
+    },
+    {
+      "id": "S87",
+      "elem_type": "signal",
+      "x": 136,
+      "y": 6.5,
+      "label": "",
+      "label_pos": "bottom",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        34.015935,
+        -117.182894
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "position": "top",
+      "direction": "E",
+      "protects_element": "W15",
+      "rear_element": "T77",
+      "governed_route": null,
+      "sig_bit_offset": null,
+      "has_occ_bit": false,
+      "occ_bit_offset": null,
+      "signal_rules": "",
+      "signal_override": ""
+    },
+    {
+      "id": "T74",
+      "elem_type": "track",
+      "x": 145,
+      "y": -1,
+      "label": "",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        33.955398,
+        -117.06155
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "orientation": "E-W",
+      "length_miles": 0.5,
+      "neighbors": {
+        "W": [
+          "W12"
+        ],
+        "E": [
+          "W13"
+        ]
+      },
+      "parallel_track_id": "T78",
+      "has_occ_bit": false,
+      "occ_bit_offset": null,
+      "railroads": "UP:802",
+      "subdivisions": "YUMA:359"
+    },
+    {
+      "id": "S88",
+      "elem_type": "signal",
+      "x": 136,
+      "y": 5.5,
+      "label": "",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        34.015971,
+        -117.182835
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "position": "bottom",
+      "direction": "E",
+      "protects_element": "W15",
+      "rear_element": "T77",
+      "governed_route": null,
+      "sig_bit_offset": null,
+      "has_occ_bit": false,
+      "occ_bit_offset": null,
+      "signal_rules": "",
+      "signal_override": ""
+    },
+    {
+      "id": "S89",
+      "elem_type": "signal",
+      "x": 154,
+      "y": -2.5,
+      "label": "",
+      "label_pos": "bottom",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        33.953978,
+        -117.05989
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "position": "bottom",
+      "direction": "W",
+      "protects_element": "W13",
+      "rear_element": "T73",
+      "governed_route": null,
+      "sig_bit_offset": null,
+      "has_occ_bit": false,
+      "occ_bit_offset": null,
+      "signal_rules": "",
+      "signal_override": ""
+    },
+    {
+      "id": "S90",
+      "elem_type": "signal",
+      "x": 154,
+      "y": 6,
+      "label": "",
+      "label_pos": "bottom",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        33.953916,
+        -117.060008
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "position": "top",
+      "direction": "W",
+      "protects_element": "W14",
+      "rear_element": "T72",
+      "governed_route": null,
+      "sig_bit_offset": 0,
+      "has_occ_bit": false,
+      "occ_bit_offset": null,
+      "signal_rules": "",
+      "signal_override": ""
+    },
+    {
+      "id": "W13",
+      "elem_type": "turnout",
+      "x": 147.5,
+      "y": -1,
+      "label": "",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        33.9551,
+        -117.061218
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "common_neighbor": "T74",
+      "normal_neighbor": "T73",
+      "reverse_neighbor": "T75",
+      "orientation": "E",
+      "normal_dir": "E",
+      "reverse_dir": "SE",
+      "cmd_bit_offset": 0,
+      "has_occ_bit": false,
+      "occ_bit_offset": null,
+      "guarded_by_signals": [
+        "S92",
+        "S89",
+        "S91",
+        "S88"
+      ]
+    },
+    {
+      "id": "W14",
+      "elem_type": "turnout",
+      "x": 152,
+      "y": 3.5,
+      "label": "",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        33.95405,
+        -117.060083
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "common_neighbor": "T72",
+      "normal_neighbor": "T78",
+      "reverse_neighbor": "T75",
+      "orientation": "W",
+      "normal_dir": "W",
+      "reverse_dir": "NW",
+      "cmd_bit_offset": 0,
+      "has_occ_bit": false,
+      "occ_bit_offset": null,
+      "guarded_by_signals": [
+        "S86",
+        "S90",
+        "S87",
+        "S85"
+      ]
+    },
+    {
+      "id": "T75",
+      "elem_type": "track",
+      "x": 150,
+      "y": 1.5,
+      "label": "",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        33.954562,
+        -117.060649
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "orientation": "NW-SE",
+      "length_miles": 0.5,
+      "neighbors": {
+        "SE": [
+          "W14"
+        ],
+        "NW": [
+          "W13"
+        ]
+      },
+      "parallel_track_id": "T76",
+      "has_occ_bit": false,
+      "occ_bit_offset": null,
+      "railroads": "UP:802",
+      "subdivisions": "YUMA:359"
+    },
+    {
+      "id": "S91",
+      "elem_type": "signal",
+      "x": 136,
+      "y": -3.5,
+      "label": "",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        34.015749,
+        -117.18284
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "position": "top",
+      "direction": "E",
+      "protects_element": "W12",
+      "rear_element": "T71",
+      "governed_route": null,
+      "sig_bit_offset": null,
+      "has_occ_bit": false,
+      "occ_bit_offset": null,
+      "signal_rules": "",
+      "signal_override": ""
+    },
+    {
+      "id": "T76",
+      "elem_type": "track",
+      "x": 140,
+      "y": 1.5,
+      "label": "",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        33.956014,
+        -117.062339
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "orientation": "NE-SW",
+      "length_miles": 0.5,
+      "neighbors": {
+        "SW": [
+          "W15"
+        ],
+        "NE": [
+          "W12"
+        ]
+      },
+      "parallel_track_id": "T75",
+      "has_occ_bit": false,
+      "occ_bit_offset": null,
+      "railroads": "UP:802",
+      "subdivisions": "YUMA:359"
+    },
+    {
+      "id": "S92",
+      "elem_type": "signal",
+      "x": 154,
+      "y": -3.5,
+      "label": "",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        33.954014,
+        -117.059884
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "position": "top",
+      "direction": "W",
+      "protects_element": "W13",
+      "rear_element": "T73",
+      "governed_route": null,
+      "sig_bit_offset": null,
+      "has_occ_bit": false,
+      "occ_bit_offset": null,
+      "signal_rules": "",
+      "signal_override": ""
+    },
+    {
+      "id": "T77",
+      "elem_type": "track",
+      "x": 136,
+      "y": 3.5,
+      "label": "",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        33.956877,
+        -117.063353
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "orientation": "E-W",
+      "length_miles": 0.5,
+      "neighbors": {
+        "E": [
+          "W15"
+        ],
+        "W": [
+          "T70"
+        ]
+      },
+      "parallel_track_id": "T71",
+      "has_occ_bit": false,
+      "occ_bit_offset": null,
+      "railroads": "UP:802",
+      "subdivisions": "YUMA:359"
+    },
+    {
+      "id": "T78",
+      "elem_type": "track",
+      "x": 145,
+      "y": 3.5,
+      "label": "",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        33.955655,
+        -117.061955
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "orientation": "E-W",
+      "length_miles": 2.39,
+      "neighbors": {
+        "W": [
+          "W15"
+        ],
+        "E": [
+          "W14"
+        ]
+      },
+      "parallel_track_id": "T74",
+      "has_occ_bit": false,
+      "occ_bit_offset": null,
+      "railroads": "UP:802",
+      "subdivisions": "YUMA:359"
+    },
+    {
+      "id": "W15",
+      "elem_type": "turnout",
+      "x": 138,
+      "y": 3.5,
+      "label": "",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        33.956421,
+        -117.062849
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "common_neighbor": "T77",
+      "normal_neighbor": "T78",
+      "reverse_neighbor": "T76",
+      "orientation": "E",
+      "normal_dir": "E",
+      "reverse_dir": "NE",
+      "cmd_bit_offset": 0,
+      "has_occ_bit": false,
+      "occ_bit_offset": null,
+      "guarded_by_signals": [
+        "S87",
+        "S88",
+        "S90",
+        "S89"
+      ]
+    },
+    {
+      "id": "X15",
+      "elem_type": "crossing",
+      "x": 133,
+      "y": -1.5,
+      "label": "Snt Tmto 2",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        33.972923,
+        -117.084759
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "monitored_tracks": [
+        "T69",
+        "T71"
+      ]
+    },
+    {
+      "id": "X16",
+      "elem_type": "crossing",
+      "x": 133,
+      "y": 4,
+      "label": "",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        33.972923,
+        -117.084759
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "monitored_tracks": [
+        "T69",
+        "T71"
+      ]
+    },
+    {
+      "id": "L1",
+      "elem_type": "label",
+      "x": 144.5,
+      "y": -8,
+      "label": "<fn+2>Hinda",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": null,
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "extra_info": "",
+      "width": 0,
+      "height": 0
+    },
+    {
+      "id": "L2",
+      "elem_type": "label",
+      "x": 84.5,
+      "y": -8,
+      "label": "<fn+2>Ordway",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": null,
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "extra_info": "",
+      "width": 0,
+      "height": 0
+    },
+    {
+      "id": "L3",
+      "elem_type": "label",
+      "x": 14.5,
+      "y": -7.5,
+      "label": "<fn+2>Loma Linda",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": null,
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "extra_info": "",
+      "width": 0,
+      "height": 0
+    },
+    {
+      "id": "T80",
+      "elem_type": "track",
+      "x": 160.5,
+      "y": -1,
+      "label": "",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        33.942691,
+        -117.037386
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "orientation": "E-W",
+      "length_miles": 0.5,
+      "neighbors": {
+        "W": [
+          "T73"
+        ],
+        "E": [
+          "T83"
+        ]
+      },
+      "parallel_track_id": "T82",
+      "has_occ_bit": false,
+      "occ_bit_offset": null,
+      "railroads": "UP:802",
+      "subdivisions": "YUMA:359"
+    },
+    {
+      "id": "T82",
+      "elem_type": "track",
+      "x": 160.5,
+      "y": 3.5,
+      "label": "",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        33.942691,
+        -117.037386
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "orientation": "E-W",
+      "length_miles": 0.5,
+      "neighbors": {
+        "W": [
+          "T72"
+        ],
+        "E": [
+          "T84"
+        ]
+      },
+      "parallel_track_id": "T80",
+      "has_occ_bit": false,
+      "occ_bit_offset": null,
+      "railroads": "UP:802",
+      "subdivisions": "YUMA:359"
+    },
+    {
+      "id": "S93",
+      "elem_type": "signal",
+      "x": 158.5,
+      "y": -2.5,
+      "label": "",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        33.942751,
+        -117.0374
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "position": "top",
+      "direction": "E",
+      "protects_element": "T80",
+      "rear_element": "T73",
+      "governed_route": null,
+      "sig_bit_offset": null,
+      "has_occ_bit": false,
+      "occ_bit_offset": null,
+      "signal_rules": "",
+      "signal_override": ""
+    },
+    {
+      "id": "S94",
+      "elem_type": "signal",
+      "x": 160,
+      "y": -2.5,
+      "label": "",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        33.942751,
+        -117.0374
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "position": "top",
+      "direction": "W",
+      "protects_element": "T73",
+      "rear_element": "T80",
+      "governed_route": null,
+      "sig_bit_offset": null,
+      "has_occ_bit": false,
+      "occ_bit_offset": null,
+      "signal_rules": "",
+      "signal_override": ""
+    },
+    {
+      "id": "S95",
+      "elem_type": "signal",
+      "x": 160.5,
+      "y": 5,
+      "label": "",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        33.942751,
+        -117.0374
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "position": "top",
+      "direction": "W",
+      "protects_element": "T72",
+      "rear_element": "T82",
+      "governed_route": null,
+      "sig_bit_offset": null,
+      "has_occ_bit": false,
+      "occ_bit_offset": null,
+      "signal_rules": "",
+      "signal_override": ""
+    },
+    {
+      "id": "S96",
+      "elem_type": "signal",
+      "x": 159,
+      "y": 5,
+      "label": "",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        33.942751,
+        -117.0374
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "position": "top",
+      "direction": "E",
+      "protects_element": "T82",
+      "rear_element": "T72",
+      "governed_route": null,
+      "sig_bit_offset": null,
+      "has_occ_bit": false,
+      "occ_bit_offset": null,
+      "signal_rules": "",
+      "signal_override": ""
+    },
+    {
+      "id": "T83",
+      "elem_type": "track",
+      "x": 164.5,
+      "y": -1,
+      "label": "",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        33.943481,
+        -117.007204
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "orientation": "E-W",
+      "length_miles": 0.5,
+      "neighbors": {
+        "W": [
+          "T80"
+        ]
+      },
+      "parallel_track_id": "T84",
+      "has_occ_bit": false,
+      "occ_bit_offset": null,
+      "railroads": "UP:802",
+      "subdivisions": "YUMA:359"
+    },
+    {
+      "id": "T84",
+      "elem_type": "track",
+      "x": 164.5,
+      "y": 3.5,
+      "label": "",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        33.943481,
+        -117.007204
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "orientation": "E-W",
+      "length_miles": 0.5,
+      "neighbors": {
+        "W": [
+          "T82"
+        ]
+      },
+      "parallel_track_id": "T83",
+      "has_occ_bit": false,
+      "occ_bit_offset": null,
+      "railroads": "UP:802",
+      "subdivisions": "YUMA:359"
+    },
+    {
+      "id": "S97",
+      "elem_type": "signal",
+      "x": 163,
+      "y": -2.5,
+      "label": "",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        33.943514,
+        -117.007204
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "position": "top",
+      "direction": "E",
+      "protects_element": "T83",
+      "rear_element": "T80",
+      "governed_route": null,
+      "sig_bit_offset": null,
+      "has_occ_bit": false,
+      "occ_bit_offset": null,
+      "signal_rules": "",
+      "signal_override": ""
+    },
+    {
+      "id": "S98",
+      "elem_type": "signal",
+      "x": 164.5,
+      "y": -2.5,
+      "label": "",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        33.943514,
+        -117.007204
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "position": "top",
+      "direction": "W",
+      "protects_element": "T80",
+      "rear_element": "T83",
+      "governed_route": null,
+      "sig_bit_offset": null,
+      "has_occ_bit": false,
+      "occ_bit_offset": null,
+      "signal_rules": "",
+      "signal_override": ""
+    },
+    {
+      "id": "S99",
+      "elem_type": "signal",
+      "x": 163,
+      "y": 5,
+      "label": "",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        33.943416,
+        -117.007201
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "position": "top",
+      "direction": "E",
+      "protects_element": "T84",
+      "rear_element": "T82",
+      "governed_route": null,
+      "sig_bit_offset": null,
+      "has_occ_bit": false,
+      "occ_bit_offset": null,
+      "signal_rules": "",
+      "signal_override": ""
+    },
+    {
+      "id": "S100",
+      "elem_type": "signal",
+      "x": 164.5,
+      "y": 5,
+      "label": "",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        33.943416,
+        -117.007201
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "position": "top",
+      "direction": "W",
+      "protects_element": "T82",
+      "rear_element": "T84",
+      "governed_route": null,
+      "sig_bit_offset": null,
+      "has_occ_bit": false,
+      "occ_bit_offset": null,
+      "signal_rules": "",
+      "signal_override": ""
+    },
+    {
+      "id": "T85",
+      "elem_type": "track",
+      "x": -14.5,
+      "y": -1,
+      "label": "",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        34.066704,
+        -117.335622
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "orientation": "E-W",
+      "length_miles": 0.5,
+      "neighbors": {
+        "E": [
+          "T2"
+        ]
+      },
+      "parallel_track_id": "T86",
+      "has_occ_bit": false,
+      "occ_bit_offset": null,
+      "railroads": "UP:802",
+      "subdivisions": ""
+    },
+    {
+      "id": "T86",
+      "elem_type": "track",
+      "x": -14.5,
+      "y": 3.5,
+      "label": "",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        34.066704,
+        -117.335622
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "orientation": "E-W",
+      "length_miles": 0.5,
+      "neighbors": {
+        "E": [
+          "T1"
+        ]
+      },
+      "parallel_track_id": "T85",
+      "has_occ_bit": false,
+      "occ_bit_offset": null,
+      "railroads": "UP:802",
+      "subdivisions": ""
+    },
+    {
+      "id": "S101",
+      "elem_type": "signal",
+      "x": -14.5,
+      "y": -2,
+      "label": "",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        34.066684,
+        -117.335539
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "position": "top",
+      "direction": "E",
+      "protects_element": "T85",
+      "rear_element": "T2",
+      "governed_route": null,
+      "sig_bit_offset": null,
+      "has_occ_bit": false,
+      "occ_bit_offset": null,
+      "signal_rules": "",
+      "signal_override": ""
+    },
+    {
+      "id": "S102",
+      "elem_type": "signal",
+      "x": -13,
+      "y": -2,
+      "label": "",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        34.066684,
+        -117.335539
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "position": "top",
+      "direction": "W",
+      "protects_element": "T2",
+      "rear_element": "T85",
+      "governed_route": null,
+      "sig_bit_offset": null,
+      "has_occ_bit": false,
+      "occ_bit_offset": null,
+      "signal_rules": "",
+      "signal_override": ""
+    },
+    {
+      "id": "S103",
+      "elem_type": "signal",
+      "x": -12.5,
+      "y": 5,
+      "label": "",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        34.066684,
+        -117.335539
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "position": "top",
+      "direction": "W",
+      "protects_element": "T86",
+      "rear_element": "T1",
+      "governed_route": null,
+      "sig_bit_offset": null,
+      "has_occ_bit": false,
+      "occ_bit_offset": null,
+      "signal_rules": "",
+      "signal_override": ""
+    },
+    {
+      "id": "S104",
+      "elem_type": "signal",
+      "x": -14,
+      "y": 5,
+      "label": "",
+      "label_pos": "top",
+      "wiu_id": null,
+      "radio_id": null,
+      "gps": [
+        34.066684,
+        -117.335539
+      ],
+      "mile_marker": null,
+      "ctc_id": "",
+      "ctc_rules": "",
+      "position": "top",
+      "direction": "E",
+      "protects_element": "T1",
+      "rear_element": "T86",
+      "governed_route": null,
+      "sig_bit_offset": null,
+      "has_occ_bit": false,
+      "occ_bit_offset": null,
+      "signal_rules": "",
+      "signal_override": ""
+    }
+  ],
+  "scroller": {
+    "x": -12,
+    "y": 16,
+    "max_len": 15,
+    "width": 580,
+    "height": 195
+  },
+  "address_table": {
+    "x": 63,
+    "y": -6,
+    "max_len": 100,
+    "width": 450,
+    "height": 1024
+  },
+  "train_scroller": {
+    "x": -3.5,
+    "y": 14,
+    "max_len": 10,
+    "width": 430,
+    "height": 150
+  },
+  "chat": {
+    "x": 3,
+    "y": -11,
+    "max_len": 25,
+    "width": 700,
+    "height": 220
+  }
+}

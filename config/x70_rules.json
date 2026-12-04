@@ -38,6 +38,17 @@
         "format": "i"
     },
     {
+        "type": "calc",
+        "name": "_src_",
+        "expression": "_node_id_"
+    },
+    {
+        "type": "array",
+        "name": "_emp_tail_",
+        "item_type": "uint8",
+        "length": "end"
+    },
+    {
         "type": "printf",
         "name": "_scroll_ptc_",
         "format": "--------- EMP 0x{_type_}: {_node_id_} ---------"

@@ -1504,8 +1504,6 @@ def apply_scan_results_to_config(
     grabber_cfg = cfg.setdefault("grabber", {})
 
     sorted_chans = sorted(set(int(c) for c in active_channels))
-    grabber_cfg["channels"] = sorted_chans
-
     if locked_channels is not None:
         locked_set = set(int(c) for c in locked_channels) & set(sorted_chans)
     else:
@@ -1514,26 +1512,23 @@ def apply_scan_results_to_config(
     chans_tokens = [f"{c}." if c in locked_set else str(c) for c in sorted_chans]
     chans_str = ", ".join(chans_tokens)
     grabber_cfg["chans"] = chans_str
-    grabber_cfg["locked_channels"] = sorted(locked_set)
     grabber_cfg["ppm"] = int(recommended_ppm)
-    grabber_cfg["frequency_correction"] = int(recommended_ppm)
     if recommended_gain is not None:
         grabber_cfg["gain"] = float(recommended_gain)
 
-    # Recalculate worker procs & ports based on active channels
+    # Recalculate worker ports based on active channels
     existing_procs = int(grabber_cfg.get("process_count", 2) or 2)
     worker_count = min(existing_procs, max(1, len(sorted_chans)))
     ports, _ = config_loader.calculate_grabber_procs(sorted_chans, worker_count)
     grabber_cfg["ports"] = ports
-    procs_str = ",".join(str(p) for p in ports)
-    grabber_cfg["procs"] = procs_str
     grabber_cfg["process_count"] = len(ports)
+    config_loader.normalize_unified_config(cfg)
+    procs_str = ",".join(str(p) for p in ports)
 
     # Synchronize Flux relay sources if present
     flux_cfg = cfg.get("flux")
     if isinstance(flux_cfg, dict):
-        flux_cfg["sources"] = [f"tcp://127.0.0.1:{p}" for p in ports]
-        flux_cfg["ports"] = list(ports)
+        flux_cfg["sources"] = ", ".join(f"127.0.0.1:{p}" for p in ports)
 
     config_loader.save_unified_config(cfg, cfg_file)
     config_loader.sync_legacy_configs(cfg, os.path.dirname(os.path.abspath(cfg_file)))

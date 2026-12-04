@@ -163,7 +163,7 @@ The Engine host interface ([ApexBOS.220.py](ApexBOS.220.py)) provides a high-den
 The dashboard is structured into nine operational zones:
 
 1. **Pinned Header & Operator Action Bar (Row 0)**:
-   - Version identifier: `ApexBOS.220 Dispatcher Engine Host (v26.1127.14)`.
+   - Version identifier: `ApexBOS.220 Dispatcher Engine Host (v26.1205.10)`.
    - Active layout file: `Layout: arrow_layout.json`.
    - Single-key commands: `'o' Load Banc`, `'i' Src [MCAST]`, `'d' Dedup (0.40s)`, `'p' Scroll [OFF]`, `'r' Reload`, `'R' Parsers`, `'s' Save`, `'b' Broadcast`.
 2. **Network & Engine Endpoints Bar (Row 1, Cyan)**:
@@ -588,12 +588,22 @@ The curses dashboard provides single-keystroke controls for all primary maintena
 | `d` / `D` | **Adjust Dedup TTL** | Prompts to update the packet deduplication window in seconds. |
 | `p` / `P` | **Toggle Packet Scroll** | Toggles real-time decoded packet logging (`[ON]` / `[OFF]`). |
 | `r` | **Reload Layout** | Re-reads whichever layout is **currently active in the Viewer** (including layouts switched via Viewer or loaded from Banc—not just the startup layout) and refreshes state. |
-| `R` | **Reload Parsers** | Re-compiles all JSON rule files in `config/` (including `ctc_rules.json`, `atcs_rules.json`, `dpu_rules.json`, and `rlc_rules.json`) without restarting. |
+: `R` | **Reload Parsers** | Re-compiles all JSON rule files in `config/` (including `ctc_rules.json`, `atcs_rules.json`, `dpu_rules.json`, `rlc_rules.json`, and `loco_rules.json`) without restarting. |
 | `s` / `S` | **Save Layout** | Saves current element states and layouts to disk. |
 | `b` / `B` | **Force Broadcast** | Forces an immediate state frame transmission to all Viewers. |
 | `c` / `C` | **Clear Log Buffer** | Wipes the message workspace buffer. |
-| `:` | **Command Line** | Opens the interactive command prompt (`dedup`, `save`, `status`, `reload`, `help`, `quit`). |
+| `:` | **Command Line** | Opens the interactive command prompt (`dedup`, `save`, `status`, `reload`, `help`, `quit`, `emp on`, `emp off`). |
 | `q` / `Q` | **Quit** | Gracefully shuts down the Engine, closing network sockets. |
+
+---
+
+## New Capabilities in `v26.1205.10`
+
+- **Simple Monitoring Mode vs. WIU/CTC Research Mode (`SET_RESEARCH_MODE 0|1`)**: Defaults to fast **Monitoring Mode** (minimal bit-history recording and low CPU overhead for live train tracking and packet display), and switches dynamically to **Research Mode** (`F2` in Viewer) when operators inspect live WIU/CTC bit transitions, observed trains, or interlockings.
+- **Observed Train & Signal WIU/CTC Discovery (`dispatcher_engine.py`)**: Evaluates active train corridors, infers turnout/interlocking plant WIU & CTC bindings from observed train legs and 1/2/3-head signal observations (`Parse` + cross-train corroboration), supports `[Apply]` overrides, exports layout-tied `<layout_stem>_wiu_discovery.json`, and resets cleanly via `RESET_DISCOVERY`.
+- **Locomotive Packet Parser (`config/loco_rules.json`) & Crossing DTMF (`ApexBOSVox`)**: Decodes locomotive road/unit packets into the Train Board alongside EOT/HOT/DPU telemetry, and ingests 160 MHz AAR VHF DTMF tones (`b'B{...}'`) from `ApexBOSVox` to trigger/clear trackside crossings.
+- **Privacy-Preserving Class D EMP Tracking (`emp_panel.py` / `config/emp_rules.json`)**: Monitors non-private Class D EMP conversations (alert tiers, multi-fragment reassembly, Train Board enrichment, and GPS extraction) whenever the active layout includes an **EMP Panel** (toggleable at runtime via `emp on` / `emp off` and configured via `emp_*` settings in `config.json`). Strict built-in privacy censorship permanently blocks private/crew/employee EMP IDs and redacts personal/foreman/EIC/TAT names from raw logs, packet cache, scroller, and state exports.
+- **High-Efficiency Binary-Delta State Transport (`ABBD`, `ABD1`, `ABD2` + `ABZ1`/`ABL1`)**: Uses compressed binary state & incremental delta frames between Engine and Viewers with cooperative event-loop yielding for responsive multi-client delivery.
 
 ---
 
