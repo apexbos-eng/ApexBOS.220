@@ -48,6 +48,13 @@ try:
 except ImportError:
     lz4_frame = None
 
+try:
+    from install_utils import invoke_file_dialog_with_pump, normalize_dropped_file_path, open_native_file_dialog
+except Exception:
+    invoke_file_dialog_with_pump = None
+    normalize_dropped_file_path = None
+    open_native_file_dialog = None
+
 from collections import deque
 from typing import Dict, Optional, Tuple, Any, List
 
@@ -2376,6 +2383,7 @@ class DispatcherPygameRenderer:
         self.local_layout_suggestions: List[str] = []
         self.local_layout_selected_idx: int = -1
         self.local_layout_suggestion_rects: List[Tuple[pygame.Rect, str]] = []
+        self.local_layout_browse_rect: pygame.Rect = pygame.Rect(0, 0, 0, 0)
         self._local_layout_last_click_cand: Optional[str] = None
         self._local_layout_last_click_ts: float = 0.0
 
@@ -2874,9 +2882,107 @@ class DispatcherPygameRenderer:
                     pass
         return sorted(list(local_files), key=lambda s: s.lower())
 
+    def _parse_layout_file(self, filepath: str) -> Tuple[dict, str]:
+        """Reads and normalizes a .json, .itcvl, or .lay layout file into (layout_dict, layout_filename)."""
+        low = filepath.lower()
+        stem = os.path.splitext(os.path.basename(filepath))[0]
+        if low.endswith(".itcvl"):
+            import itcvl_converter
+            data = itcvl_converter.convert_itcvl_file(filepath, output_layout_path=None, frags_dir=None)
+            return data, f"{stem}.json"
+        if low.endswith(".lay"):
+            import atcs_converter
+            data = atcs_converter.convert_atcs_file(filepath, output_layout_path=None, frags_dir=None)
+            return data, f"{stem}.json"
+        with open(filepath, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            raise ValueError("Layout JSON root must be an object")
+        return data, os.path.basename(filepath)
+
+    def load_layout_file(self, filepath: str) -> bool:
+        """Loads an explicit layout file path into Engine (and/or locally into Viewer)."""
+        expanded = os.path.abspath(os.path.expanduser(str(filepath or "").strip()))
+        if not expanded or not os.path.isfile(expanded):
+            self.status_toast = f"[ERROR] Layout file not found: '{filepath}'"
+            return False
+
+        low = expanded.lower()
+        try:
+            data, fname = self._parse_layout_file(expanded)
+        except Exception as exc:
+            self.status_toast = f"[ERROR] Failed to read layout '{os.path.basename(expanded)}': {exc}"
+            return False
+
+        if not (low.endswith(".json") or low.endswith(".itcvl") or low.endswith(".lay")):
+            if not any(k in data for k in ("elements", "layout_filename", "tracks", "switches")):
+                self.status_toast = f"[ERROR] Unsupported dropped file '{os.path.basename(expanded)}' (expected layout .json/.itcvl/.lay)"
+                return False
+
+        payload_line = json.dumps({
+            "layout_filename": fname,
+            "filepath": expanded,
+            "layout": data,
+        })
+        try:
+            with socket.create_connection((self.engine_host, self.engine_port), timeout=6.0) as sock:
+                sock.sendall(f"LOAD_LAYOUT_DATA {payload_line}\n".encode("utf-8"))
+                chunks = []
+                while True:
+                    chunk = sock.recv(65536)
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+            resp = json.loads(b"".join(chunks).decode("utf-8"))
+            if resp.get("ok"):
+                self._fetch_remote_layout_from_engine()
+                self.status_toast = f"Loaded layout '{fname}' into Engine!"
+                self.close_local_layout_prompt()
+                return True
+            err = str(resp.get("error", "Unknown error"))
+            self.status_toast = f"Engine error: {err}"
+            return False
+        except Exception:
+            try:
+                self.raw_layout = data
+                self._seed_from_layout_dict(data, fname)
+                self.status_toast = f"Loaded layout '{fname}' locally (Engine not connected)"
+                self.close_local_layout_prompt()
+                return True
+            except Exception as fexc:
+                self.status_toast = f"Failed to load layout '{fname}': {fexc}"
+                return False
+
+    def handle_dropped_file(self, raw_path: Any) -> bool:
+        """Handles a layout file dragged and dropped onto the Viewer window (Windows/Linux/macOS)."""
+        norm_fn = normalize_dropped_file_path
+        if callable(norm_fn):
+            path = norm_fn(raw_path)
+        else:
+            path = os.path.normpath(str(raw_path or "").strip()) if raw_path else None
+        if not path or not os.path.isfile(path):
+            self.status_toast = f"[ERROR] Dropped file not found: '{path or raw_path}'"
+            return False
+
+        self.close_local_layout_prompt()
+        self.close_banc_coverage_modal()
+        self.show_coverage_map = False
+        self.renaming_active = False
+        return self.load_layout_file(path)
+
     def load_local_layout_via_engine(self, layout_name: str) -> bool:
-        """Sends command to DispatcherEngine to switch to a local layout from the layouts subfolder."""
-        clean_name = os.path.basename(layout_name.strip())
+        """Sends command to DispatcherEngine to switch to a local layout from the layouts subfolder or explicit path."""
+        raw_input = (layout_name or "").strip()
+        if not raw_input:
+            self.status_toast = "No layout name specified"
+            return False
+
+        if os.path.isabs(raw_input) or "/" in raw_input or "\\" in raw_input:
+            exp_path = os.path.abspath(os.path.expanduser(raw_input))
+            if os.path.isfile(exp_path):
+                return self.load_layout_file(exp_path)
+
+        clean_name = os.path.basename(raw_input)
         if not clean_name:
             self.status_toast = "No layout name specified"
             return False
@@ -2933,11 +3039,12 @@ class DispatcherPygameRenderer:
         self.local_layout_buffer = default_buffer
         self.local_layout_selected_idx = -1
         self.local_layout_suggestion_rects = []
+        self.local_layout_browse_rect = pygame.Rect(0, 0, 0, 0)
         self._local_layout_last_click_cand = None
         self._local_layout_last_click_ts = 0.0
         self.local_layout_all_files = self.fetch_local_layouts_from_engine()
         self._update_local_layout_suggestions()
-        self.status_toast = "Local Layout: Type name, Tab to complete, Up/Down to select, Click/Dbl-Click or Enter to load, Esc to cancel"
+        self.status_toast = "Local Layout: Type name, click Browse..., Tab to complete, Enter to load, Esc to cancel"
 
     def close_local_layout_prompt(self):
         """Closes the local layout selection prompt."""
@@ -2945,6 +3052,7 @@ class DispatcherPygameRenderer:
         self.local_layout_suggestions = []
         self.local_layout_selected_idx = -1
         self.local_layout_suggestion_rects = []
+        self.local_layout_browse_rect = pygame.Rect(0, 0, 0, 0)
         self._local_layout_last_click_cand = None
         self._local_layout_last_click_ts = 0.0
 
@@ -3028,9 +3136,65 @@ class DispatcherPygameRenderer:
         if target_name:
             self.load_local_layout_via_engine(target_name)
 
+    def _browse_local_layout(self) -> bool:
+        """Opens the native OS file dialog to browse and load a layout file in Viewer."""
+        if not callable(open_native_file_dialog):
+            self.status_toast = "[ERROR] Native file dialog helper unavailable."
+            return False
+
+        buf = (self.local_layout_buffer or "").strip()
+        init_dir = None
+        init_file = None
+        if buf:
+            exp = os.path.expanduser(buf)
+            if os.path.isdir(exp):
+                init_dir = exp
+            else:
+                cand_d = os.path.dirname(exp)
+                if cand_d and os.path.isdir(cand_d):
+                    init_dir = cand_d
+                init_file = os.path.basename(exp) or None
+        if not init_dir:
+            for cand in (
+                os.path.join(os.getcwd(), "layouts"),
+                os.path.join(os.path.dirname(os.path.abspath(__file__)), "layouts"),
+            ):
+                if os.path.isdir(cand):
+                    init_dir = cand
+                    break
+        if not init_dir:
+            init_dir = os.getcwd()
+
+        dlg_runner = invoke_file_dialog_with_pump if callable(invoke_file_dialog_with_pump) else (lambda fn, pygame_mod=None, **kw: fn(**kw))
+        selected = dlg_runner(
+            open_native_file_dialog,
+            pygame_mod=pygame,
+            mode="open",
+            title="Open Layout File",
+            initial_dir=init_dir,
+            initial_file=init_file,
+            filetypes=[
+                ("Layout Files", "*.json *.itcvl *.lay"),
+                ("ApexBOS Layout JSON", "*.json"),
+                ("ITCVL Layout", "*.itcvl"),
+                ("ATCS Layout", "*.lay"),
+                ("All Files", "*.*"),
+            ],
+        )
+
+        if not selected:
+            return False
+
+        self.local_layout_buffer = selected
+        return self.load_layout_file(selected)
+
     def _handle_local_layout_prompt_mouse_down(self, pos: Tuple[int, int]) -> bool:
-        """Handles mouse selection (and double-click immediate load) on local layout suggestions popup."""
+        """Handles mouse selection on the Browse button and local layout suggestions popup."""
         mx, my = pos
+        br = getattr(self, "local_layout_browse_rect", pygame.Rect(0, 0, 0, 0))
+        if br.width > 0 and br.collidepoint(mx, my):
+            self._browse_local_layout()
+            return True
         for r, cand in getattr(self, "local_layout_suggestion_rects", []):
             if r.collidepoint(mx, my):
                 now = time.time()
@@ -4306,6 +4470,8 @@ class DispatcherPygameRenderer:
             elif event.type == pygame.VIDEORESIZE:
                 self.width, self.height = event.w, event.h
                 self.screen = pygame.display.set_mode((self.width, self.height), pygame.RESIZABLE)
+            elif event.type == getattr(pygame, "DROPFILE", -1):
+                self.handle_dropped_file(getattr(event, "file", None))
             elif event.type == pygame.KEYDOWN:
                 if self.local_layout_prompt_active:
                     self._handle_local_layout_prompt_keydown(event)
@@ -13212,12 +13378,31 @@ class DispatcherPygameRenderer:
         self.screen.blit(foot_surf, (0, self.height - footer_h))
 
         if self.local_layout_prompt_active:
+            btn_w = 104
+            btn_h = 24
+            btn_x = max(14, self.width - btn_w - 14)
+            btn_y = self.height - footer_h + (footer_h - btn_h) // 2
+            browse_rect = pygame.Rect(btn_x, btn_y, btn_w, btn_h)
+            self.local_layout_browse_rect = browse_rect
+            mx_p, my_p = pygame.mouse.get_pos()
+            hov = browse_rect.collidepoint(mx_p, my_p)
+            pygame.draw.rect(self.screen, (48, 108, 168) if hov else (34, 76, 122), browse_rect, border_radius=4)
+            pygame.draw.rect(self.screen, COLOR_EDIT_ACCENT if hov else (95, 155, 215), browse_rect, 1, border_radius=4)
+            br_lbl = self.font_sm_bold.render("Browse...", True, (245, 250, 255))
+            self.screen.blit(br_lbl, (browse_rect.centerx - br_lbl.get_width() // 2, browse_rect.centery - br_lbl.get_height() // 2))
+
             prompt = f"LOAD LOCAL LAYOUT > {self.local_layout_buffer}_   (Enter=Load in Engine, Esc=Cancel, Tab=Complete, Ctrl+BS=Clear)"
+            clip_w = max(40, btn_x - 24)
+            prev_clip = self.screen.get_clip()
+            self.screen.set_clip(pygame.Rect(14, self.height - footer_h, clip_w, footer_h))
             self.screen.blit(self.font_md.render(prompt, True, COLOR_EDIT_ACCENT), (14, self.height - 25))
+            self.screen.set_clip(prev_clip)
         elif self.renaming_active and self.selected_id:
+            self.local_layout_browse_rect = pygame.Rect(0, 0, 0, 0)
             prompt = f"RENAME [{self.selected_id}] > {self.rename_buffer}_   (Enter=Save, Esc=Cancel, Ctrl+BS=Clear)"
             self.screen.blit(self.font_md.render(prompt, True, COLOR_EDIT_ACCENT), (14, self.height - 25))
         elif self.selected_id and state:
+            self.local_layout_browse_rect = pygame.Rect(0, 0, 0, 0)
             target = self._lookup_any_element(state, self.selected_id)
             if target:
                 lx, ly = self.get_elem_logical_pos(target)
@@ -13229,6 +13414,7 @@ class DispatcherPygameRenderer:
                 )
                 self.screen.blit(self.font_sm_bold.render(info, True, COLOR_SELECT_RING), (14, self.height - 23))
         else:
+            self.local_layout_browse_rect = pygame.Rect(0, 0, 0, 0)
             if getattr(self, "research_mode", False):
                 help_txt = f"[{VERSION}] [RESEARCH MODE] {self.status_toast}  |  P=WIU Bits | C=CTC Bits | T=Timeline | F2=Monitor Mode"
             else:

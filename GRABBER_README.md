@@ -275,9 +275,9 @@ Reference guide matching the fields shown in [`GrabberMainScreen.png`](images/Gr
 
 ### 1. Header Bar
 ```
-ApexBOSGrabber (v26.1205.10) | Elapsed: 00:04:12 | SDR: PIPE | Rate: 960000 S/s [AUTO] | Gain: AGC | Bias: ON | PPM: 6 | Err: 8 | Center: 220.4875 MHz
+ApexBOSGrabber (v26.1210.03) | Elapsed: 00:04:12 | SDR: PIPE | Rate: 960000 S/s [AUTO] | Gain: AGC | Bias: ON | PPM: 6 | Err: 8 | Center: 220.4875 MHz
 ```
-- **`v26.1205.10`**: Active unified ApexBOS release version (from `version.py`).
+- **`v26.1210.03`**: Active unified ApexBOS release version (from `version.py`).
 - **`Elapsed: 00:04:12`**: Elapsed execution time since Grabber launched (`HH:MM:SS`).
 - **`SDR: PIPE`**: Active ingestion mode (`PIPE`, `TCP`, `RTLSDR`, `RSPTCP`, `SOAPY`, or `STDIN`).
 - **`Rate: 960000 S/s [AUTO]`**: Hardware sampling rate. `[AUTO]` denotes that Grabber automatically expanded the sample rate from 192 kS/s to 960 kS/s to span all requested channels.
@@ -287,7 +287,7 @@ ApexBOSGrabber (v26.1205.10) | Elapsed: 00:04:12 | SDR: PIPE | Rate: 960000 S/s 
 - **`Err: 8`**: Active maximum unique word Hamming bit error tolerance (`-E`, modifiable on-the-fly via `e <err>`).
 - **`Center: 220.4875 MHz`**: Tuner RF local oscillator center frequency.
 
-### 2. I/Q Flow & Global Metrics (`v26.1205.10` Optimizations)
+### 2. I/Q Flow & Global Metrics (`v26.1210.03` Optimizations)
 ```
 I/O Flow: [RECEIVING SDR I/Q] PIPE @ 0.960 MS/s (2222.7 MB buffered)
 Bursts: 938895  Pending Banks: 6  Peak RSSI: 1.5 dBFS  Packets: 15518  PPM: 693 (Raw: 13,753)  Dropped: 0

@@ -163,7 +163,7 @@ The Engine host interface ([ApexBOS.220.py](ApexBOS.220.py)) provides a high-den
 The dashboard is structured into nine operational zones:
 
 1. **Pinned Header & Operator Action Bar (Row 0)**:
-   - Version identifier: `ApexBOS.220 Dispatcher Engine Host (v26.1205.10)`.
+   - Version identifier: `ApexBOS.220 Dispatcher Engine Host (v26.1210.03)`.
    - Active layout file: `Layout: arrow_layout.json`.
    - Single-key commands: `'o' Load Banc`, `'i' Src [MCAST]`, `'d' Dedup (0.40s)`, `'p' Scroll [OFF]`, `'r' Reload`, `'R' Parsers`, `'s' Save`, `'b' Broadcast`.
 2. **Network & Engine Endpoints Bar (Row 1, Cyan)**:

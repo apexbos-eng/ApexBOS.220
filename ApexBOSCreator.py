@@ -43,6 +43,13 @@ import sqlite3
 import subprocess
 import tempfile
 import time
+
+try:
+    from install_utils import invoke_file_dialog_with_pump, normalize_dropped_file_path, open_native_file_dialog
+except Exception:
+    invoke_file_dialog_with_pump = None
+    normalize_dropped_file_path = None
+    open_native_file_dialog = None
 import threading
 import queue
 import urllib.request
@@ -3587,20 +3594,28 @@ class FragmentPickerModal:
         pygame.draw.rect(screen, (22, 30, 42), foot_rect, border_bottom_left_radius=8, border_bottom_right_radius=8)
         pygame.draw.line(screen, (45, 65, 95), (mx, fy), (mx + mw, fy), 1)
 
-        btn_w_load = 140
-        btn_w_ref = 85
-        btn_w_canc = 85
+        btn_w_load = 128
+        btn_w_ref = 78
+        btn_w_canc = 78
+        btn_w_browse = 96
         btn_h = 32
-        btn_gap = 10
+        btn_gap = 8
         btn_y = fy + 10
 
         bx_load = mx + mw - 16 - btn_w_load
         bx_ref = bx_load - btn_gap - btn_w_ref
         bx_canc = bx_ref - btn_gap - btn_w_canc
+        bx_browse = bx_canc - btn_gap - btn_w_browse
 
+        self.btn_rects["browse"] = pygame.Rect(bx_browse, btn_y, btn_w_browse, btn_h)
         self.btn_rects["cancel"] = pygame.Rect(bx_canc, btn_y, btn_w_canc, btn_h)
         self.btn_rects["refresh"] = pygame.Rect(bx_ref, btn_y, btn_w_ref, btn_h)
         self.btn_rects["load"] = pygame.Rect(bx_load, btn_y, btn_w_load, btn_h)
+
+        pygame.draw.rect(screen, (36, 82, 128), self.btn_rects["browse"], border_radius=4)
+        pygame.draw.rect(screen, COLOR_EDIT_ACCENT, self.btn_rects["browse"], 1, border_radius=4)
+        br_ts = font_sm_bold.render("Browse...", True, (240, 248, 255))
+        screen.blit(br_ts, (self.btn_rects["browse"].centerx - br_ts.get_width() // 2, self.btn_rects["browse"].centery - br_ts.get_height() // 2))
 
         pygame.draw.rect(screen, (105, 38, 42), self.btn_rects["cancel"], border_radius=4)
         pygame.draw.rect(screen, COLOR_HUD_BORDER, self.btn_rects["cancel"], 1, border_radius=4)
@@ -3754,6 +3769,20 @@ class FragmentPickerModal:
 
         if self.btn_rects.get("cancel", pygame.Rect(0, 0, 0, 0)).collidepoint(mx, my):
             if self.on_close_cb: self.on_close_cb()
+            return None
+        if self.btn_rects.get("browse", pygame.Rect(0, 0, 0, 0)).collidepoint(mx, my):
+            if callable(open_native_file_dialog):
+                dlg_runner = invoke_file_dialog_with_pump if callable(invoke_file_dialog_with_pump) else (lambda fn, pygame_mod=None, **kw: fn(**kw))
+                selected = dlg_runner(
+                    open_native_file_dialog,
+                    pygame_mod=pygame,
+                    mode="open",
+                    title="Browse Layout Fragment",
+                    initial_dir=self.frags_dir,
+                    filetypes=[("Fragment / Layout JSON", "*.json"), ("All Files", "*.*")],
+                )
+                if selected:
+                    return selected
             return None
         if self.btn_rects.get("refresh", pygame.Rect(0, 0, 0, 0)).collidepoint(mx, my):
             self.refresh()
@@ -4649,6 +4678,7 @@ class ApexBOSCreatorApp:
         self.file_prompt_suggestions: List[str] = []
         self.file_prompt_selected_idx: int = -1
         self.file_prompt_suggestion_rects: List[Tuple[pygame.Rect, str]] = []
+        self.file_prompt_browse_rect: pygame.Rect = pygame.Rect(0, 0, 0, 0)
         self._last_suggest_mode: Optional[Any] = None
         self._file_prompt_last_click_cand: Optional[str] = None
         self._file_prompt_last_click_ts: float = 0.0
@@ -5616,8 +5646,17 @@ class ApexBOSCreatorApp:
         self.status_toast = f"Enter fragment name to save {scope} to '{FRAGS_DIR}'."
 
     def save_fragment(self, frag_name: str) -> Optional[Tuple[str, str]]:
-        os.makedirs(FRAGS_DIR, exist_ok=True)
-        clean_name = os.path.basename(frag_name.strip())
+        raw_input = (frag_name or "").strip()
+        has_explicit_dir = bool(raw_input and (os.path.isabs(raw_input) or "/" in raw_input or "\\" in raw_input))
+        if has_explicit_dir:
+            expanded = os.path.abspath(os.path.expanduser(raw_input))
+            target_dir = os.path.dirname(expanded) or FRAGS_DIR
+            clean_name = os.path.basename(expanded)
+        else:
+            target_dir = FRAGS_DIR
+            clean_name = os.path.basename(raw_input)
+
+        os.makedirs(target_dir, exist_ok=True)
         if clean_name.lower().endswith(".json"):
             clean_name = clean_name[:-5]
         if not clean_name:
@@ -5632,8 +5671,8 @@ class ApexBOSCreatorApp:
             self.status_toast = "[ERROR] No elements to save as fragment."
             return None
 
-        json_path = os.path.join(FRAGS_DIR, f"{clean_name}.json")
-        png_path = os.path.join(FRAGS_DIR, f"{clean_name}.png")
+        json_path = os.path.join(target_dir, f"{clean_name}.json")
+        png_path = os.path.join(target_dir, f"{clean_name}.png")
 
         frag_data = {
             "version": getattr(self.engine, "version", CREATOR_VERSION),
@@ -5650,7 +5689,8 @@ class ApexBOSCreatorApp:
             pygame.image.save(thumb_surf, png_path)
 
             self.last_saved_frag_name = clean_name
-            self.status_toast = f"Saved fragment '{clean_name}' ({len(target_elements)} elements) & thumbnail to 'frags/'."
+            loc_label = f"'{target_dir}'" if has_explicit_dir else "'frags/'"
+            self.status_toast = f"Saved fragment '{clean_name}' ({len(target_elements)} elements) & thumbnail to {loc_label}."
             return (json_path, png_path)
         except Exception as exc:
             self.status_toast = f"[ERROR] Failed to save fragment '{clean_name}': {exc}"
@@ -7023,6 +7063,8 @@ class ApexBOSCreatorApp:
             elif event.type == pygame.VIDEORESIZE:
                 self.width, self.height = event.w, event.h
                 self.screen = pygame.display.set_mode((self.width, self.height), pygame.RESIZABLE)
+            elif event.type == getattr(pygame, "DROPFILE", -1):
+                self.handle_dropped_file(getattr(event, "file", None))
             elif event.type == pygame.MOUSEWHEEL:
                 mx, my = pygame.mouse.get_pos()
                 if self.confirm_exit_modal or self.confirm_new_modal or self.confirm_load_modal or getattr(self, "confirm_discovery_modal", False): continue
@@ -7467,6 +7509,7 @@ class ApexBOSCreatorApp:
         self.file_prompt_mode = None
         self.file_prompt_suggestions = []
         self.file_prompt_selected_idx = -1
+        self.file_prompt_browse_rect = pygame.Rect(0, 0, 0, 0)
         self._file_prompt_last_click_cand = None
         self._file_prompt_last_click_ts = 0.0
         if target_path:
@@ -7482,7 +7525,13 @@ class ApexBOSCreatorApp:
             elif mode == "save_frag":
                 self.save_fragment(target_path)
             elif mode == "load":
-                self.request_load_layout(target_path)
+                low_p = target_path.lower()
+                if low_p.endswith(".itcvl"):
+                    self.request_import_itcvl(target_path)
+                elif low_p.endswith(".lay"):
+                    self.request_import_atcs(target_path)
+                else:
+                    self.request_load_layout(target_path)
             elif mode == "import_itcvl":
                 self.import_itcvl_layout(target_path)
             elif mode == "import_atcs":
@@ -7501,9 +7550,126 @@ class ApexBOSCreatorApp:
                 except ValueError:
                     self.status_toast = f"[ERROR] Invalid number for map radius: '{target_path}'"
 
+    def handle_dropped_file(self, raw_path: Any) -> bool:
+        """Handles a layout file dragged and dropped onto the Creator window (Windows/Linux/macOS)."""
+        norm_fn = normalize_dropped_file_path
+        if callable(norm_fn):
+            path = norm_fn(raw_path)
+        else:
+            path = os.path.normpath(str(raw_path or "").strip()) if raw_path else None
+        if not path or not os.path.isfile(path):
+            self.status_toast = f"[ERROR] Dropped file not found: '{path or raw_path}'"
+            return False
+
+        # Dismiss transient prompts/pickers before opening the dropped layout
+        self.file_prompt_mode = None
+        self.file_prompt_suggestions = []
+        self.file_prompt_selected_idx = -1
+        self.file_prompt_browse_rect = pygame.Rect(0, 0, 0, 0)
+        self.frag_picker_modal = None
+        self.gps_picker_modal = None
+        self.inplace_editor = None
+
+        low = path.lower()
+        if low.endswith(".itcvl"):
+            self.request_import_itcvl(path)
+            return True
+        if low.endswith(".lay"):
+            self.request_import_atcs(path)
+            return True
+        if low.endswith(".json"):
+            self.request_load_layout(path)
+            return True
+
+        # Fallback: verify if extensionless/other file is valid JSON layout data
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                probe = json.load(f)
+            if isinstance(probe, dict) and any(k in probe for k in ("elements", "layout_filename", "tracks", "switches")):
+                self.request_load_layout(path)
+                return True
+        except Exception:
+            pass
+
+        self.status_toast = f"[ERROR] Unsupported dropped file '{os.path.basename(path)}' (drop .json, .itcvl, or .lay)."
+        return False
+
+    def _browse_active_file_prompt(self) -> bool:
+        """Opens the native OS file dialog for the active Creator file prompt and applies selection."""
+        mode = self.file_prompt_mode
+        if not mode or mode == "set_map_radius":
+            return False
+        if not callable(open_native_file_dialog):
+            self.status_toast = "[ERROR] Native file dialog helper unavailable."
+            return False
+
+        buf = (self.file_prompt_buffer or "").strip()
+        init_dir = None
+        init_file = None
+        if buf:
+            exp_buf = os.path.expanduser(buf)
+            if os.path.isdir(exp_buf):
+                init_dir = exp_buf
+            else:
+                cand_dir = os.path.dirname(exp_buf)
+                if cand_dir and os.path.isdir(cand_dir):
+                    init_dir = cand_dir
+                init_file = os.path.basename(exp_buf) or None
+
+        if not init_dir:
+            if mode == "save_frag":
+                os.makedirs(FRAGS_DIR, exist_ok=True)
+                init_dir = FRAGS_DIR
+            elif mode == "load_log":
+                init_dir = tempfile.gettempdir()
+            elif getattr(self, "layout_filepath", None) and os.path.isdir(os.path.dirname(os.path.abspath(self.layout_filepath))):
+                init_dir = os.path.dirname(os.path.abspath(self.layout_filepath))
+            else:
+                cand_layouts = os.path.join(os.getcwd(), "layouts")
+                init_dir = cand_layouts if os.path.isdir(cand_layouts) else os.getcwd()
+
+        dlg_mode = "save" if mode in ("save_as", "save_frag") else "open"
+        default_ext = ".json" if mode in ("save_as", "save_frag") else None
+        specs = {
+            "save_as": ("Save Layout As", [("ApexBOS Layout JSON", "*.json"), ("All Files", "*.*")]),
+            "save_frag": ("Save Layout Fragment", [("Fragment JSON", "*.json"), ("All Files", "*.*")]),
+            "load": ("Open Layout File", [("Layout Files", "*.json *.itcvl *.lay"), ("ApexBOS Layout JSON", "*.json"), ("ITCVL Layout", "*.itcvl"), ("ATCS Layout", "*.lay"), ("All Files", "*.*")]),
+            "import_itcvl": ("Import ITCVL Layout", [("ITCVL Layout", "*.itcvl"), ("All Files", "*.*")]),
+            "import_atcs": ("Import ATCS (.lay) Layout", [("ATCS Layout", "*.lay"), ("All Files", "*.*")]),
+            "merge": ("Merge Layout File", [("ApexBOS Layout JSON", "*.json"), ("All Files", "*.*")]),
+            "load_log": ("Open Raw Packet Log", [("Packet Log Files", "*.log *.jsonl *.txt"), ("All Files", "*.*")]),
+        }
+        title, filetypes = specs.get(mode, ("Select File", [("All Files", "*.*")]))
+        if mode == "save_as" and not init_file and getattr(self, "layout_filepath", None):
+            init_file = os.path.basename(self.layout_filepath)
+
+        dlg_runner = invoke_file_dialog_with_pump if callable(invoke_file_dialog_with_pump) else (lambda fn, pygame_mod=None, **kw: fn(**kw))
+        selected = dlg_runner(
+            open_native_file_dialog,
+            pygame_mod=pygame,
+            mode=dlg_mode,
+            title=title,
+            initial_dir=init_dir,
+            initial_file=init_file,
+            default_ext=default_ext,
+            filetypes=filetypes,
+        )
+
+        if not selected:
+            return False
+
+        self.file_prompt_buffer = selected
+        self._submit_file_prompt()
+        return True
+
     def _handle_file_prompt_mouse_down(self, pos: Tuple[int, int]) -> bool:
-        """Handles mouse clicks (and double-click immediate apply on files) on the file prompt suggestions."""
+        """Handles mouse clicks on the Browse button and file prompt suggestions."""
         mx, my = pos
+        if self.file_prompt_mode and self.file_prompt_mode != "set_map_radius":
+            br = getattr(self, "file_prompt_browse_rect", pygame.Rect(0, 0, 0, 0))
+            if br.width > 0 and br.collidepoint(mx, my):
+                self._browse_active_file_prompt()
+                return True
         for r, cand in getattr(self, "file_prompt_suggestion_rects", []):
             if r.collidepoint(mx, my):
                 now = time.time()
@@ -7565,6 +7731,7 @@ class ApexBOSCreatorApp:
             self.file_prompt_mode = None
             self.file_prompt_suggestions = []
             self.file_prompt_selected_idx = -1
+            self.file_prompt_browse_rect = pygame.Rect(0, 0, 0, 0)
             self._file_prompt_last_click_cand = None
             self._file_prompt_last_click_ts = 0.0
             self.pending_post_save_action = None
@@ -10497,15 +10664,37 @@ class ApexBOSCreatorApp:
 
         if self.file_prompt_mode:
             if self.file_prompt_mode == "set_map_radius":
+                self.file_prompt_browse_rect = pygame.Rect(0, 0, 0, 0)
                 prompt = f"ENTER 1X LAYOUT VIEW RADIUS (MILES) > {self.file_prompt_buffer}_   (Enter=Confirm, Esc=Cancel)"
-            elif self.file_prompt_mode == "save_frag":
-                prompt = f"SAVE FRAGMENT NAME > {self.file_prompt_buffer}_   (Saved to frags/, Enter=Confirm, Esc=Cancel, Ctrl+BS=Clear)"
-            elif self.file_prompt_mode == "import_atcs":
-                prompt = f"IMPORT ATCS (.lay) FILEPATH > {self.file_prompt_buffer}_   (Enter=Import, Esc=Cancel, Ctrl+BS=Clear)"
+                self.screen.blit(self.font_md.render(prompt, True, COLOR_EDIT_ACCENT), (14, self.height - 25))
             else:
-                prompt = f"{self.file_prompt_mode.upper()} FILEPATH > {self.file_prompt_buffer}_   (Enter=Confirm, Esc=Cancel, Ctrl+BS=Clear)"
-            self.screen.blit(self.font_md.render(prompt, True, COLOR_EDIT_ACCENT), (14, self.height - 25))
+                btn_w = 104
+                btn_h = 24
+                btn_x = max(14, self.width - btn_w - 14)
+                btn_y = self.height - footer_h + (footer_h - btn_h) // 2
+                browse_rect = pygame.Rect(btn_x, btn_y, btn_w, btn_h)
+                self.file_prompt_browse_rect = browse_rect
+                mx_p, my_p = pygame.mouse.get_pos()
+                hov = browse_rect.collidepoint(mx_p, my_p)
+                pygame.draw.rect(self.screen, (48, 108, 168) if hov else (34, 76, 122), browse_rect, border_radius=4)
+                pygame.draw.rect(self.screen, COLOR_EDIT_ACCENT if hov else (95, 155, 215), browse_rect, 1, border_radius=4)
+                br_lbl = self.font_sm_bold.render("Browse...", True, (245, 250, 255))
+                self.screen.blit(br_lbl, (browse_rect.centerx - br_lbl.get_width() // 2, browse_rect.centery - br_lbl.get_height() // 2))
+
+                if self.file_prompt_mode == "save_frag":
+                    prompt = f"SAVE FRAGMENT NAME > {self.file_prompt_buffer}_   (Saved to frags/, Enter=Confirm, Esc=Cancel, Ctrl+BS=Clear)"
+                elif self.file_prompt_mode == "import_atcs":
+                    prompt = f"IMPORT ATCS (.lay) FILEPATH > {self.file_prompt_buffer}_   (Enter=Import, Esc=Cancel, Ctrl+BS=Clear)"
+                else:
+                    prompt = f"{self.file_prompt_mode.upper()} FILEPATH > {self.file_prompt_buffer}_   (Enter=Confirm, Esc=Cancel, Ctrl+BS=Clear)"
+
+                clip_w = max(40, btn_x - 24)
+                prev_clip = self.screen.get_clip()
+                self.screen.set_clip(pygame.Rect(14, self.height - footer_h, clip_w, footer_h))
+                self.screen.blit(self.font_md.render(prompt, True, COLOR_EDIT_ACCENT), (14, self.height - 25))
+                self.screen.set_clip(prev_clip)
         else:
+            self.file_prompt_browse_rect = pygame.Rect(0, 0, 0, 0)
             mx, my = pygame.mouse.get_pos()
             mlx, mly = self.screen_to_logical(mx, my)
             dirty_tag = " [UNSAVED]" if self.dirty else ""

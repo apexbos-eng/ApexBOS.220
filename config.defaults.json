@@ -1,5 +1,5 @@
 {
-  "version": "v26.1205.10",
+  "version": "v26.1210.03",
   "common": {
     "deployment_mode": "local",
     "packet_source": "flux",
@@ -12,7 +12,7 @@
       "ui_port": 23010,
       "auth_secret": "",
       "encryption_key": "",
-      "identity": "ApexNode_55ab9b52",
+      "identity": "ApexNode_5ceedb71",
       "banc_initial_history_sec": 60
     },
     "multicast": {
@@ -182,7 +182,7 @@
       "banc_port": "none",
       "auth_secret": "",
       "encryption_key": "",
-      "identity": "ApexNode_55ab9b52",
+      "identity": "ApexNode_5ceedb71",
       "banc_initial_history_sec": 60
     }
   },
@@ -197,7 +197,7 @@
     "banc_port": 23009,
     "auth_secret": "",
     "encryption_key": "",
-    "identity": "ApexNode_55ab9b52"
+    "identity": "ApexNode_5ceedb71"
   },
   "creator": {
     "db_path": "wius.db",
@@ -206,7 +206,7 @@
     "banc_port": 23009,
     "auth_secret": "",
     "encryption_key": "",
-    "identity": "ApexNode_55ab9b52"
+    "identity": "ApexNode_5ceedb71"
   },
   "banc": {
     "port": 23009,

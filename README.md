@@ -13,6 +13,20 @@ A minimalist railway dispatching game and trackside board simulator—or maybe s
 
 ---
 
+## What's New in `v26.1210.03` (Since `v26.1205.10`)
+
+- **Automatic GitHub Release Update Check & Direct Download (`ApexBOSLauncher.py` & `update.py`)**:
+  - **One-Shot Startup Check**: On startup, `ApexBOSLauncher.py` checks `apexbos-eng/ApexBOS.220` GitHub Releases once in the background against your installed `version.py` and displays an update notification when a newer version is available.
+  - **Automated Download & Install (`[D]`)**: `update.py` now includes **`[D] Download latest from GitHub`**, downloading the latest release `.zip` and `.sha256` sidecar from GitHub, verifying the SHA-256 checksum automatically, and performing the same safe snapshot, config/rule merge, and rollback-protected install as offline ZIP updates.
+- **Cross-Platform Drag-and-Drop Layout Loading (`ApexBOSCreator.py`, `View_ApexBOS.220.py`, `dispatcher_engine.py`)**:
+  - Drag and drop any layout file (`.json`, `.itcvl`, or `.lay`) directly onto the **ApexBOS Creator** or **ApexBOS Viewer** window across **Windows, Linux (`file://` URI decoding), and macOS**.
+  - **Creator** protects unsaved work with its save/discard/cancel modal before loading; **Viewer** sends arbitrary local paths cleanly to a connected Engine over TCP (`LOAD_LAYOUT_DATA`) or falls back to local Viewer rendering when disconnected.
+- **Native OS `Browse...` File Dialogs on All Load/Save Prompts (`install_utils.py`, Creator & Viewer)**:
+  - Added a clickable **`Browse...`** button to every file Load and Save prompt in **ApexBOS Creator** (`Load`, `Save As`, `Save Frag`, `Import ITCVL`, `Import ATCS`, `Merge`, `Load Log`, plus the `Load Fragment` picker) and **ApexBOS Viewer** (`Layout (O)` prompt).
+  - Runs safely alongside Pygame/SDL2 across all three OSes via an isolated subprocess / native dialog helper (`tkinter.filedialog` on Windows/Linux, native Finder `osascript` on macOS, and automatic `zenity`/`kdialog`/`yad` fallback on minimal Linux systems without `python3-tk`).
+
+---
+
 ## What's New in `v26.1205.10` (Since `v26.1127.14`)
 
 - **New Component — ApexBOSVox ([`ApexBOSVox.py`](ApexBOSVox.py) / [VOX_README.md](VOX_README.md))**: Clean-room **160 MHz AAR VHF (Ch 007–097, `160.215–161.565 MHz`) NFM Live Voice Monitor & DTMF Crossing Receiver**. Uses a **Shared Overlap-Save FFT Channelizer** (~40× speedup, decoding all 10 default or all 91 AAR channels in real time), a **dedicated child `multiprocessing.Process` speaker sink** (`sounddevice`/PortAudio primary with `pygame.mixer` fallback and `mute`/`unmute`/`audio`/`vol` controls), **baked `-6 dB/octave` FM de-emphasis + `275–2800 Hz` voice FIR + STFT Wiener spectral hiss suppression**, and **user-adjustable FM-quieting / RSSI squelch (`sq`)** with hysteresis and hang timer.
@@ -104,12 +118,12 @@ ApexBOS is partitioned into modular, independently executable components. Each c
 | **ApexBOSFlux** | [ApexBOSFlux.py](ApexBOSFlux.py) | [FLUX_README.md](FLUX_README.md) | Asynchronous multi-channel, multi-band telemetry aggregator. Collects ZMQ streams from Grabber, Latch, Fred, and Vox, performs sliding-window deduplication, relays packets locally on UDP multicast (`239.1.1.1:23003`), and uploads encrypted bursts (plus optional opt-in private sensor anchors) to Banc Cloud. |
 | **ApexBOSBanc** | [ApexBOSBanc.py](ApexBOSBanc.py)<br/>[rf_localizer.py](rf_localizer.py) | [BANC_README.md](BANC_README.md) | Dual-stack (IPv4/IPv6) cloud telemetry server. Features SQLite WAL storage, rolling TOTP authentication (`mosfet_auth`), centralized layout distribution, inter-station Foamer Chat relay (TCP `23009`), and a **privacy-preserving multi-SDR RF Triangulation Engine** (`rf_localizer.py`) estimating stationary WIU and moving EOT/HOT/DPU locations under strict k-anonymity. |
 | **Dispatcher Engine** | [ApexBOS.220.py](ApexBOS.220.py)<br/>[dispatcher_engine.py](dispatcher_engine.py) | [ENGINE_README.md](ENGINE_README.md) | The computational heart of the system. Compiles layout geometries, ingests 220/900/450 MHz telemetry from multicast or Banc, resolves WIU & CTC rules (`K`/`C`/letterless/Out-of-Service `; Z...` bits, PTC-over-CTC priority), infers PTC & EOT/HOT/DPU trains, reloads the Viewer's active layout on `'r'`, and broadcasts delta frames (`224.1.1.1:5007`). |
-| **ApexBOS Viewer** | [View_ApexBOS.220.py](View_ApexBOS.220.py) | [VIEWER_README.md](VIEWER_README.md) | Hardware-accelerated Pygame trackside display. Renders glowing clear/route/occupied/dotted-OOS track blocks, multi-head signals, power turnouts, sortable **Train Board** (PTC + EOT/HOT/DPU), minimal labels with `<fn±N>` font sizing, live session-only WIU/Bit/CTC Inspector overrides, right-click GPS mini-map, WIU table, and operator chat. |
-| **ApexBOS Creator** | [ApexBOSCreator.py](ApexBOSCreator.py) | [CREATOR_README.md](CREATOR_README.md) | Graphical layout authoring environment. Features GPS Big Map satellite alignment, Banc RF-estimated WIU hints, 1-cell magnetic track welding, 45-degree batch rotation, Shift-hover relationship leaders, `<fn±N>` label sizing, CTC multi-address/OOS rule editing, legacy ATCS `.lay` import, and 4-state crank simulation. |
+| **ApexBOS Viewer** | [View_ApexBOS.220.py](View_ApexBOS.220.py) | [VIEWER_README.md](VIEWER_README.md) | Hardware-accelerated Pygame trackside display. Renders glowing clear/route/occupied/dotted-OOS track blocks, multi-head signals, power turnouts, sortable **Train Board** (PTC + EOT/HOT/DPU), drag-and-drop & native OS `Browse...` layout loading (`O`), minimal labels with `<fn±N>` font sizing, live session-only WIU/Bit/CTC Inspector overrides, right-click GPS mini-map, WIU table, and operator chat. |
+| **ApexBOS Creator** | [ApexBOSCreator.py](ApexBOSCreator.py) | [CREATOR_README.md](CREATOR_README.md) | Graphical layout authoring environment. Features GPS Big Map satellite alignment, Banc RF-estimated WIU hints, drag-and-drop & native OS `Browse...` dialogs on all file load/save prompts, 1-cell magnetic track welding, 45-degree batch rotation, Shift-hover relationship leaders, `<fn±N>` label sizing, CTC multi-address/OOS rule editing, legacy ATCS `.lay` import, and 4-state crank simulation. |
 | **ApexBOSSpy** | [ApexBOSSpy.py](ApexBOSSpy.py) | [SPY_README.md](SPY_README.md) | Dual-panel ANSI terminal protocol analyzer (with automatic plain-text fallback on non-ANSI terminals). Splits incoming 220/900/450 MHz traffic into Known vs. Unknown packets, validates fields against modular JSON rules (`ctc_rules.json`, `dpu_rules.json`, `atcs_rules.json`, etc.), and supports live rule reloading (`'r'`) without restarting. |
 | **PackFIG** | [PackFIG.py](PackFIG.py) | [PACKFIG_README.md](PACKFIG_README.md) | Interactive visual binary packet disassembler. Features real-time type autocompletion, green/yellow unparsed byte maps, and exports parsing schemas directly to native ApexBOS JSON (`config/*rules.json`) or legacy ITCMon formats (`--alt`). |
 | **Setup Wizard** | [setup_wizard.py](setup_wizard.py)<br/>`setup.bat` / `setup.sh` | [Installation Guide](#installation--setup-paths) | Interactive cross-platform setup wizard. Automates Python dependencies, topology selection, per-SDR independent Gain & PPM configuration (Grabber, Latch, Fred), optional initial 220 MHz channel scan, opt-in private RF localization anchor, and system service installation. |
-| **In-Place Updater** | [update.py](update.py)<br/>`update.bat` / `update.sh` | [Update Guide](#update--maintenance-paths) | Automated in-place software updater with SHA-256 integrity verification, strategic `config/*rules.json` merging, automatic user data preservation, instant rollback, and clean exit prompting manual Launcher restart from the desktop icon. |
+| **In-Place Updater** | [update.py](update.py)<br/>`update.bat` / `update.sh` | [Update Guide](#update--maintenance-paths) | Automated in-place software updater with Launcher GitHub version check, optional `[D]` GitHub release download + SHA-256 integrity verification, strategic `config/*rules.json` merging, automatic user data preservation, instant rollback, and clean exit prompting manual Launcher restart from the desktop icon. |
 
 ---
 
@@ -268,7 +282,7 @@ If you plan to ingest live 220 MHz radio signals:
 
 ### Path A: Automated In-Place Updater (`update.bat` / `update.sh`)
 
-The ApexBOS updater safely updates the codebase while preserving all your custom layouts (`layouts/*.json`), user preferences (`prefs_*.json`), database records (`banc.db`), and customized configuration files:
+The ApexBOS updater safely updates the codebase from local `ApexBOS-v*.zip` packages, via **`[B]` Browse...** / **`[P]` Enter a path**, or directly via **`[D]` Download latest from GitHub** (`apexbos-eng/ApexBOS.220` releases, checked once automatically when `ApexBOSLauncher.py` starts), while preserving all your custom layouts (`layouts/*.json`), user preferences (`prefs_*.json`), database records (`banc.db`), and customized configuration files:
 
 ```bash
 # Windows

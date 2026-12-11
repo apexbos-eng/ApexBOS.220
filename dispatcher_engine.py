@@ -5133,7 +5133,14 @@ class DispatcherEngine:
             self.register_client_subscriber(client_ip)
         try:
             conn.settimeout(3.0)
-            req_raw = conn.recv(4096).decode("utf-8", errors="ignore").strip()
+            req_bytes = conn.recv(4096)
+            if req_bytes.startswith(b"LOAD_LAYOUT_DATA "):
+                while b"\n" not in req_bytes and len(req_bytes) < 10 * 1024 * 1024:
+                    more = conn.recv(65536)
+                    if not more:
+                        break
+                    req_bytes += more
+            req_raw = req_bytes.decode("utf-8", errors="ignore").strip()
             if not req_raw:
                 try: conn.close()
                 except OSError: pass
@@ -5476,6 +5483,29 @@ class DispatcherEngine:
                                 except Exception:
                                     pass
                             payload = self.load_local_layout(lay_name)
+                        except Exception as exc:
+                            payload = {"ok": False, "error": str(exc)}
+                    elif req_raw.startswith("LOAD_LAYOUT_DATA "):
+                        try:
+                            raw_json = req_raw[len("LOAD_LAYOUT_DATA "):].strip()
+                            payload_obj = json.loads(raw_json) if raw_json else {}
+                            lay_dict = payload_obj.get("layout") if isinstance(payload_obj, dict) and "layout" in payload_obj else payload_obj
+                            if not isinstance(lay_dict, dict):
+                                payload = {"ok": False, "error": "Invalid layout payload"}
+                            else:
+                                lay_fname = str((payload_obj.get("layout_filename") if isinstance(payload_obj, dict) else None) or lay_dict.get("layout_filename") or "dropped_layout.json")
+                                lay_fp = (payload_obj.get("filepath") if isinstance(payload_obj, dict) else None) or None
+                                cfg_dir = os.path.dirname(os.path.abspath(lay_fp)) if lay_fp else None
+                                self.load_layout_data(lay_dict, layout_filename=lay_fname, config_dir=cfg_dir, filepath=lay_fp)
+                                state = self.get_render_state()
+                                self.broadcast_state(state)
+                                payload = {
+                                    "ok": True,
+                                    "layout_filename": self.layout_filename,
+                                    "layout_filepath": lay_fp or "",
+                                    "elements_count": len(self.elements),
+                                    "current_state": state,
+                                }
                         except Exception as exc:
                             payload = {"ok": False, "error": str(exc)}
                     elif req_raw.startswith("LOAD_BANC_LAYOUT ") or req_raw.startswith("LOAD_LAYOUT "):

@@ -1461,7 +1461,12 @@ class ProcessManager:
 class ApexBOSLauncherApp:
     """Pygame-based graphical management dashboard."""
 
-    def __init__(self, config_path: Optional[str] = None, start_scanner: bool = True):
+    def __init__(
+        self,
+        config_path: Optional[str] = None,
+        start_scanner: bool = True,
+        check_updates: Optional[bool] = None,
+    ):
         import pygame
         pygame.init()
         pygame.font.init()
@@ -1494,7 +1499,38 @@ class ApexBOSLauncherApp:
         self._dwell_input_text: str = "3.5"
         self._scan_results_pending: Optional[Dict[str, Any]] = None
         self._config_editor_marker: Optional[str] = None
+        self._available_update: Optional[Dict[str, Any]] = None
+        self._update_check_done: bool = False
+        self._update_thread: Optional[threading.Thread] = None
         self._running = True
+
+        if check_updates is None:
+            common_cfg = self.mgr.config.get("common", {}) if isinstance(self.mgr.config.get("common"), dict) else {}
+            cfg_enabled = bool(common_cfg.get("check_updates_on_startup", True))
+            should_check = cfg_enabled and (os.environ.get("SDL_VIDEODRIVER", "").lower() != "dummy")
+        else:
+            should_check = bool(check_updates)
+        if should_check:
+            self._start_startup_update_check()
+
+    def _start_startup_update_check(self):
+        """Checks GitHub once on Launcher startup (no periodic polling)."""
+        def _worker():
+            try:
+                info = install_utils.check_latest_github_release(current_version=VERSION, timeout=4.0)
+                if info and info.get("is_newer"):
+                    self._available_update = info
+                    self.mgr.set_toast(
+                        f"Update available: {info['tag']} (current: {VERSION}) — click 'Update: {info['tag']}' to install."
+                    )
+            except Exception:
+                pass
+            finally:
+                self._update_check_done = True
+
+        t = threading.Thread(target=_worker, name="ApexBOSStartupUpdateCheck", daemon=True)
+        self._update_thread = t
+        t.start()
 
     def shutdown(self):
         """Stops the dashboard loop and its ProcessManager scanner thread."""
@@ -1655,6 +1691,10 @@ class ApexBOSLauncherApp:
         ver_lbl = self.font_sm.render(f"{VERSION}", True, COLOR_ACCENT)
         self.screen.blit(title, (25, 14))
         self.screen.blit(ver_lbl, (self.width - 130, 18))
+        avail_upd = getattr(self, "_available_update", None)
+        if avail_upd and avail_upd.get("tag"):
+            upd_badge = self.font_sm.render(f"Update available: {avail_upd['tag']}!", True, (255, 215, 70))
+            self.screen.blit(upd_badge, (max(500, self.width - 150 - upd_badge.get_width()), 18))
 
         # Status Bar under Header
         dep_mode = self.mgr.config.get("common", {}).get("deployment_mode", "local").upper()
@@ -1988,10 +2028,13 @@ class ApexBOSLauncherApp:
             ux += ubtn_w + 10
 
         y += 38
+        avail_upd = getattr(self, "_available_update", None)
+        upd_label = f"Update: {avail_upd['tag']}!" if (avail_upd and avail_upd.get("tag")) else "Update (ZIP)"
+        upd_bg = (26, 72, 54) if (avail_upd and avail_upd.get("tag")) else COLOR_BTN_BG
         maint_btns = [
             ("config_editor", "Edit Config (TUI)", self._run_config_editor_external, COLOR_BTN_BG),
             ("reload", "Reload config.json", self.mgr.reload_config, COLOR_BTN_BG),
-            ("update", "Update (ZIP)", self._run_update_external, COLOR_BTN_BG),
+            ("update", upd_label, self._run_update_external, upd_bg),
             ("uninstall", "Uninstall", self._run_uninstall_external, COLOR_STOP_BG),
         ]
         if sys.platform == "win32":
@@ -1999,11 +2042,13 @@ class ApexBOSLauncherApp:
         mx = 25
         for mkey, mtext, mfn, mbg in maint_btns:
             mrect = pygame.Rect(mx, y, ubtn_w, 30)
+            mbd = (255, 215, 70) if (mkey == "update" and avail_upd and avail_upd.get("tag")) else COLOR_BORDER
+            mtcol = (255, 225, 100) if (mkey == "update" and avail_upd and avail_upd.get("tag")) else COLOR_TEXT
             pygame.draw.rect(self.screen, mbg, mrect, border_radius=4)
-            pygame.draw.rect(self.screen, COLOR_BORDER, mrect, 1, border_radius=4)
-            mlbl = self.font_sm.render(mtext, True, COLOR_TEXT)
+            pygame.draw.rect(self.screen, mbd, mrect, 1, border_radius=4)
+            mlbl = self.font_sm.render(mtext, True, mtcol)
             if mlbl.get_width() > mrect.width - 6:
-                mlbl = self.font_tiny.render(mtext, True, COLOR_TEXT)
+                mlbl = self.font_tiny.render(mtext, True, mtcol)
             self.screen.blit(mlbl, mlbl.get_rect(center=mrect.center))
             self.buttons[mkey] = ButtonEntry(mrect, mfn, cmd_key=mkey, label=mtext)
             mx += ubtn_w + 10
@@ -2225,8 +2270,7 @@ class ApexBOSLauncherApp:
         return True
 
     def _run_update_external(self):
-        """Stops managed processes, launches update.py in a console, and exits Launcher."""
-        self.mgr.stop_all()
+        """Launches update.py in a console without prematurely stopping processes, and exits Launcher."""
         spawn_in_new_terminal("ApexBOS Updater", "update.py", [])
         self._running = False
 

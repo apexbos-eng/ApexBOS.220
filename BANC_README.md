@@ -169,7 +169,7 @@ Banc instances can form resilient distributed networks using mirror relays:
 - Built-in **hop and loop suppression**: Relayed packets and messages carry cryptographic relay UIDs (`_relayed: True`, `_relay_uid`) to prevent duplicate rebroadcasts.
 - Automatic reconnection with exponential backoff if a peer server temporarily drops.
 
-### 5. Local Console Display, ANSI Fallback, Telnet & 47 U.S.C. § 605 Compliance (`v26.1205.10`)
+### 5. Local Console Display, ANSI Fallback, Telnet & 47 U.S.C. § 605 Compliance (`v26.1210.03`)
 - **47 U.S.C. § 605 Legal Warning Banner**: Upon startup, `ApexBOSBanc` displays a prominent Red & Yellow legal notice reminding operators of federal communications restrictions under **47 U.S.C. § 605**:
   - **Interactive Terminal Launch**: Prompts the operator to press **`Enter`** to acknowledge reading the warning before binding server sockets.
   - **Automatic Boot / Script Detection**: Automatically detects non-interactive execution (`systemd`, cron, `nohup`, Windows Task Scheduler, piped stdin, or `--accept-sec605`) and logs the banner without blocking on `Enter`.
@@ -340,7 +340,7 @@ tail -f ~/ApexBOSBanc/banc.log
 
 Expected log output:
 ```text
-[*] Starting ApexBOSBanc v26.1205.10 (PID: 12450)
+[*] Starting ApexBOSBanc v26.1210.03 (PID: 12450)
 [INFO ] Initializing SQLite database at 'banc.db'...
 [INFO ] Data server listening on [::]:23009 (dual-stack / IPv6)
 [INFO ] Telnet UI server listening on [::1]:23010
