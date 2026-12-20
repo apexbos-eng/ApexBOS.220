@@ -28,8 +28,99 @@ import shutil
 import textwrap
 import re
 from functools import lru_cache
+from typing import Any
 
-_EVAL_GLOBALS = {"int": int, "len": len, "chr": chr}
+_RE_LOCO_ADDR_EXTRACT = re.compile(
+    r"(?:^|[\x00-\x20,;:/(\[\"'\\])"
+    r"([lL]\.([A-Za-z]{1,6})"
+    r"(?:\.([A-Za-z0-9_-]{1,16}))?"
+    r"(?:\+([A-Za-z0-9]{1,8}))?)"
+    r"(?=$|[\x00-\x20.@,;:/)\]\+\"'\\\x7f-\uffff])"
+)
+
+
+def sanitize_loco_name(raw: Any) -> str:
+    """Strips control, non-ASCII, and replacement garbage from decoded locomotive identifiers."""
+    if raw is None:
+        return ""
+    s = str(raw).replace("\ufffd", "")
+    s = re.sub(r"[^A-Za-z0-9_\- ]+", "", s)
+    s = re.sub(r"\s+", " ", s).strip(" _-")
+    return s.upper()
+
+
+def parse_loco_address_match(text: Any, require_digits: bool = False):
+    """
+    Extracts `(loco_id, loco_raw, railroad)` from Class D / EMP locomotive addresses such as:
+      - `l.<rr>+<NNNN>`         (e.g., `l.up+9324` -> `UP9324`)
+      - `l.<rr>.<sub>+<NNNN>`  (e.g., `l.up.up+3321` -> `UP3321`)
+      - `l.<rr>.<NNNN>`        (e.g., `l.up.3321` -> `UP3321`, `l.up.up_2690` -> `UP_2690`)
+    Returns `("", "", "")` if no clean ASCII locomotive address is present.
+    """
+    if not isinstance(text, str) or not text:
+        return ("", "", "")
+    for m in _RE_LOCO_ADDR_EXTRACT.finditer(text):
+        raw_tok = m.group(1)
+        rr = (m.group(2) or "").upper()
+        mid = m.group(3)
+        plus = m.group(4)
+
+        if plus is not None:
+            if mid and mid.isalpha() and mid.lower() not in ("loc", "loco", "unit", "eng", "l"):
+                prefix = mid.upper()
+            else:
+                prefix = rr
+            loco_id = sanitize_loco_name(f"{prefix}{plus}")
+        elif mid is not None:
+            if mid.isdigit():
+                loco_id = sanitize_loco_name(f"{rr}{mid}")
+            else:
+                loco_id = sanitize_loco_name(mid)
+        else:
+            continue
+
+        if not loco_id or not any(c.isalpha() for c in loco_id):
+            continue
+        if require_digits and not any(c.isdigit() for c in loco_id):
+            continue
+        return (loco_id, raw_tok, rr)
+    return ("", "", "")
+
+
+def extract_loco_id(text: Any, require_digits: int = 0) -> str:
+    return parse_loco_address_match(text, require_digits=bool(require_digits))[0]
+
+
+def extract_loco_raw(text: Any, require_digits: int = 0) -> str:
+    return parse_loco_address_match(text, require_digits=bool(require_digits))[1]
+
+
+def extract_loco_from_bytes(data: Any, require_digits: bool = True):
+    """Decodes an iterable of bytes/bytearray cleanly as latin-1 and extracts `(loco_id, loco_raw, rr, clean_addr)`."""
+    if isinstance(data, (bytes, bytearray)):
+        raw_b = bytes(data)
+    elif isinstance(data, (list, tuple)):
+        raw_b = bytes(x & 0xFF for x in data if isinstance(x, int))
+    else:
+        return ("", "", "", "")
+    if b"l." not in raw_b and b"L." not in raw_b:
+        return ("", "", "", "")
+    decoded = raw_b.decode("latin-1", errors="ignore")
+    loco_id, raw_tok, rr = parse_loco_address_match(decoded, require_digits=require_digits)
+    if not loco_id:
+        return ("", "", "", "")
+    clean_addr = re.sub(r"[^\x00\x20-\x7e]", "", decoded).strip("\x00")
+    return (loco_id, raw_tok, rr, clean_addr)
+
+
+_EVAL_GLOBALS = {
+    "int": int,
+    "len": len,
+    "chr": chr,
+    "re": re,
+    "extract_loco_id": extract_loco_id,
+    "extract_loco_raw": extract_loco_raw,
+}
 
 
 @lru_cache(maxsize=512)

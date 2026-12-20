@@ -389,9 +389,13 @@ class ProcessManager:
         self.procs: Dict[str, subprocess.Popen] = {}
         self._live_pids: Dict[str, int] = {}
         self._starting_until: Dict[str, float] = {}
+        self._state_version: int = 0
+        self._config_version: int = 0
         self.monitoring_mode: str = "local"
         self._lock = threading.Lock()
         self._stop_scanner = threading.Event()
+        self._scan_wake = threading.Event()
+        self._fast_scan_until: float = time.monotonic() + 2.0
         self._scanner_thread: Optional[threading.Thread] = None
         if start_scanner:
             self._scanner_thread = threading.Thread(
@@ -407,19 +411,62 @@ class ProcessManager:
         self._scanner_start_time: float = 0.0
         self._scanner_results_applied: bool = False
 
+    def request_fast_scan(self, duration_sec: float = 5.0):
+        """Temporarily speeds up process-table scanning after a launch/stop action, then settles to idle cadence."""
+        deadline = time.monotonic() + max(0.5, float(duration_sec))
+        if deadline > self._fast_scan_until:
+            self._fast_scan_until = deadline
+        self._scan_wake.set()
+
+    def _mark_starting(self, *keys: str, grace_sec: float = 2.5):
+        until = time.time() + float(grace_sec)
+        with self._lock:
+            for k in keys:
+                self._starting_until[k] = until
+            self._state_version += 1
+        self.request_fast_scan(max(5.0, float(grace_sec) + 2.5))
+
+    def has_active_transitions(self) -> bool:
+        """True while any child is in its brief STARTING grace window or scanner exit poll."""
+        if getattr(self, "_scanner_launched", False):
+            return True
+        now = time.time()
+        with self._lock:
+            return any(now < ts for ts in self._starting_until.values())
+
+    def get_visual_state_key(self) -> tuple:
+        """Compact, thread-safe snapshot of everything needed to decide if Launcher UI changed."""
+        now = time.time()
+        with self._lock:
+            live_t = tuple(sorted(self._live_pids.items()))
+            starting_t = tuple(sorted(k for k, ts in self._starting_until.items() if now < ts))
+        proc_t = tuple(sorted((k, p.poll() is None) for k, p in self.procs.items() if p is not None))
+        return (live_t, starting_t, proc_t, self._state_version, self._config_version)
+
     @staticmethod
     def _scan_loop_weak(mgr_ref: "weakref.ref[ProcessManager]", stop_ev: threading.Event):
-        """Polls running processes via a weak reference so GC'd managers stop scanning."""
+        """Polls running processes via a weak reference with adaptive idle cadence."""
         while not stop_ev.is_set():
             mgr = mgr_ref()
             if mgr is None:
                 break
+            wake_ev = getattr(mgr, "_scan_wake", None)
             try:
                 mgr.refresh_live_processes()
             except Exception:
                 pass
+            now_m = time.monotonic()
+            fast_until = float(getattr(mgr, "_fast_scan_until", 0.0) or 0.0)
+            if now_m < fast_until:
+                wait_sec = 0.6
+            else:
+                wait_sec = 2.5 if sys.platform.startswith("linux") else 3.0
             del mgr
-            stop_ev.wait(1.0)
+            if wake_ev is not None:
+                wake_ev.wait(wait_sec)
+                wake_ev.clear()
+            else:
+                stop_ev.wait(wait_sec)
 
     def _scan_loop(self):
         while not self._stop_scanner.is_set():
@@ -427,11 +474,14 @@ class ProcessManager:
                 self.refresh_live_processes()
             except Exception:
                 pass
-            self._stop_scanner.wait(1.0)
+            wait_sec = 0.6 if time.monotonic() < getattr(self, "_fast_scan_until", 0.0) else (2.5 if sys.platform.startswith("linux") else 3.0)
+            self._scan_wake.wait(wait_sec)
+            self._scan_wake.clear()
 
     def shutdown(self):
         """Stops the background process-table scanner thread cleanly."""
         self._stop_scanner.set()
+        self._scan_wake.set()
         th = getattr(self, "_scanner_thread", None)
         if th is not None and th.is_alive() and th is not threading.current_thread():
             th.join(timeout=0.5)
@@ -483,16 +533,20 @@ class ProcessManager:
                         live["engine"] = pid
 
         with self._lock:
-            self._live_pids = live
+            if live != self._live_pids:
+                self._live_pids = live
+                self._state_version += 1
 
     def reload_config(self):
         """Reloads unified configuration from disk."""
         self.config = config_loader.load_unified_config(self.config_path)
+        self._config_version += 1
         self.set_toast("Configuration reloaded.")
 
     def set_toast(self, msg: str):
         self.status_toast = msg
         self.toast_time = time.time()
+        self._state_version += 1
 
     def is_running(self, name: str) -> bool:
         aliases = [name]
@@ -612,6 +666,7 @@ class ProcessManager:
             self.set_toast(f"{name} is not running.")
         else:
             self.set_toast(f"Stopped {name}.")
+        self.request_fast_scan(3.5)
 
     def stop_all(self):
         """Stops all running managed processes."""
@@ -706,8 +761,7 @@ class ProcessManager:
         p = spawn_in_new_terminal(title, "ApexBOSGrabber.py", args, cwd=self.work_dir, stop_marker=marker)
         if p:
             self.procs["grabber"] = p
-            with self._lock:
-                self._starting_until["grabber"] = time.time() + 2.5
+            self._mark_starting("grabber")
             self.set_toast(f"Started ApexBOSGrabber (SDR #{device_idx}, {num_procs} procs, {ch_count} chans).")
 
     def _build_aux_demod_args(self, kind: str) -> List[str]:
@@ -782,8 +836,7 @@ class ProcessManager:
         p = spawn_in_new_terminal(title, "ApexBOSLatch.py", args, cwd=self.work_dir, stop_marker=marker)
         if p:
             self.procs["latch"] = p
-            with self._lock:
-                self._starting_until["latch"] = time.time() + 2.5
+            self._mark_starting("latch")
             self.set_toast(f"Started ApexBOSLatch (ATCS, SDR #{dev_idx}).")
 
     def start_fred(self):
@@ -800,8 +853,7 @@ class ProcessManager:
         p = spawn_in_new_terminal(title, "ApexBOSFred.py", args, cwd=self.work_dir, stop_marker=marker)
         if p:
             self.procs["fred"] = p
-            with self._lock:
-                self._starting_until["fred"] = time.time() + 2.5
+            self._mark_starting("fred")
             self.set_toast(f"Started ApexBOSFred (EOT/HOT/DPU/RLC, SDR #{dev_idx}).")
 
     def start_vox(self):
@@ -818,8 +870,7 @@ class ProcessManager:
         p = spawn_in_new_terminal(title, "ApexBOSVox.py", args, cwd=self.work_dir, stop_marker=marker)
         if p:
             self.procs["vox"] = p
-            with self._lock:
-                self._starting_until["vox"] = time.time() + 2.5
+            self._mark_starting("vox")
             self.set_toast(f"Started ApexBOSVox (AAR 160 MHz Voice+DTMF, SDR #{dev_idx}).")
 
     start_bell = start_vox
@@ -857,8 +908,7 @@ class ProcessManager:
         p = spawn_in_new_terminal(title, "ApexBOSScanner.py", args, cwd=self.work_dir, stop_marker=marker)
         if p:
             self.procs["scanner"] = p
-            with self._lock:
-                self._starting_until["scanner"] = time.time() + 10.0
+            self._mark_starting("scanner", grace_sec=10.0)
             self._scanner_launched = True
             self._scanner_seen = False
             self._scanner_start_time = time.time()
@@ -956,8 +1006,7 @@ class ProcessManager:
         p = spawn_in_new_terminal("ApexBOSFlux Relay", "ApexBOSFlux.py", args, cwd=self.work_dir, stop_marker=marker)
         if p:
             self.procs["flux"] = p
-            with self._lock:
-                self._starting_until["flux"] = time.time() + 2.5
+            self._mark_starting("flux")
             self.set_toast("Started ApexBOSFlux Relay.")
 
     def get_mcast_port(self, pair_idx: int = 1) -> int:
@@ -1066,10 +1115,9 @@ class ProcessManager:
             self.procs[proc_key] = p
             if pair_idx == 1:
                 self.procs["engine"] = p
-            with self._lock:
-                self._starting_until[proc_key] = time.time() + 2.5
-                if pair_idx == 1:
-                    self._starting_until["engine"] = time.time() + 2.5
+                self._mark_starting(proc_key, "engine")
+            else:
+                self._mark_starting(proc_key)
             self.set_toast(f"Started DispatcherEngine (Pair #{pair_idx}, layout: {os.path.basename(layout_path)}).")
 
     def stop_engine(self, pair_idx: int = 1):
@@ -1103,10 +1151,9 @@ class ProcessManager:
         self.procs[proc_key] = p
         if pair_idx == 1:
             self.procs["viewer"] = p
-        with self._lock:
-            self._starting_until[proc_key] = time.time() + 2.5
-            if pair_idx == 1:
-                self._starting_until["viewer"] = time.time() + 2.5
+            self._mark_starting(proc_key, "viewer")
+        else:
+            self._mark_starting(proc_key)
         self.set_toast(f"Started Railroad Viewer (Pair #{pair_idx}, UDP {mcast_port} | TCP {tcp_port}).")
 
     def stop_viewer(self, pair_idx: int = 1):
@@ -1153,8 +1200,7 @@ class ProcessManager:
         p = spawn_in_new_terminal("ApexBOSBanc Cloud Server", "ApexBOSBanc.py", args, cwd=self.work_dir, stop_marker=marker)
         if p:
             self.procs["banc"] = p
-            with self._lock:
-                self._starting_until["banc"] = time.time() + 2.5
+            self._mark_starting("banc")
             self.set_toast("Started ApexBOSBanc Cloud Server.")
 
     def start_creator(self):
@@ -1203,8 +1249,7 @@ class ProcessManager:
         child_env.pop("SDL_VIDEO_WINDOW_POS", None)
         p = subprocess.Popen(cmd, cwd=self.work_dir, env=child_env, stdin=subprocess.DEVNULL)
         self.procs["chroma"] = p
-        with self._lock:
-            self._starting_until["chroma"] = time.time() + 2.5
+        self._mark_starting("chroma")
         self.set_toast("Launched ApexBOSChroma RF Spectrum Analyzer.")
 
     def start_spy(self):
@@ -1475,13 +1520,24 @@ class ApexBOSLauncherApp:
         self.height = 760
         self.screen = pygame.display.set_mode((self.width, self.height))
         pygame.display.set_caption(f"ApexBOS Control Center ({VERSION})")
+        try:
+            from ui_text_editor import TextEditController, enable_key_repeat
+            enable_key_repeat(pygame_mod=pygame)
+            self._text_editor = TextEditController()
+        except Exception:
+            self._text_editor = None
 
         self.clock = pygame.time.Clock()
-        self.font_title = pygame.font.SysFont("Consolas,DejaVu Sans Mono,monospace", 20, bold=True)
-        self.font_h2 = pygame.font.SysFont("Consolas,DejaVu Sans Mono,monospace", 13, bold=True)
-        self.font_body = pygame.font.SysFont("Consolas,DejaVu Sans Mono,monospace", 12)
-        self.font_sm = pygame.font.SysFont("Consolas,DejaVu Sans Mono,monospace", 11)
-        self.font_tiny = pygame.font.SysFont("Consolas,DejaVu Sans Mono,monospace", 10)
+        try:
+            from window_state_utils import safe_sysfont as _sf
+        except Exception:
+            def _sf(pg, nm, sz, bold=False):
+                return pg.font.SysFont(nm, sz, bold=bold)
+        self.font_title = _sf(pygame, "Consolas,DejaVu Sans Mono,monospace", 20, bold=True)
+        self.font_h2 = _sf(pygame, "Consolas,DejaVu Sans Mono,monospace", 13, bold=True)
+        self.font_body = _sf(pygame, "Consolas,DejaVu Sans Mono,monospace", 12)
+        self.font_sm = _sf(pygame, "Consolas,DejaVu Sans Mono,monospace", 11)
+        self.font_tiny = _sf(pygame, "Consolas,DejaVu Sans Mono,monospace", 10)
 
         self.mgr = ProcessManager(config_path, start_scanner=start_scanner)
         latch_on = bool((self.mgr.config.get("latch") or {}).get("enabled", True))
@@ -1497,6 +1553,7 @@ class ApexBOSLauncherApp:
         self.modal_buttons: Dict[str, ButtonEntry] = {}
         self._modal_mode: Optional[str] = None  # None, "dwell_prompt", or "scan_complete"
         self._dwell_input_text: str = "3.5"
+        self._dwell_input_rect = pygame.Rect(0, 0, 0, 0)
         self._scan_results_pending: Optional[Dict[str, Any]] = None
         self._config_editor_marker: Optional[str] = None
         self._available_update: Optional[Dict[str, Any]] = None
@@ -1540,13 +1597,65 @@ class ApexBOSLauncherApp:
 
     close = shutdown
 
+    def _wait_for_events(self, pygame_mod, timeout_ms: int) -> List[Any]:
+        """Waits cleanly on OS/SDL events without busy-spinning when idle."""
+        events = list(pygame_mod.event.get())
+        if events or timeout_ms <= 0:
+            return events
+        try:
+            ev = pygame_mod.event.wait(int(timeout_ms))
+            if ev is not None and getattr(ev, "type", 0) != getattr(pygame_mod, "NOEVENT", 0):
+                events.append(ev)
+                events.extend(pygame_mod.event.get())
+        except TypeError:
+            time.sleep(min(0.1, float(timeout_ms) / 1000.0))
+            events = list(pygame_mod.event.get())
+        return events
+
+    def _compute_render_sig(self) -> tuple:
+        avail_upd = getattr(self, "_available_update", None)
+        avail_tag = avail_upd.get("tag") if isinstance(avail_upd, dict) else None
+        is_dwell = (self._modal_mode == "dwell_prompt")
+        blink_phase = int(time.monotonic() * 2.0) if is_dwell else 0
+        return (
+            self.width,
+            self.height,
+            self._modal_mode,
+            self._dwell_input_text if is_dwell else None,
+            blink_phase,
+            id(self._scan_results_pending),
+            self.mgr.get_visual_state_key(),
+            getattr(self.mgr, "status_toast", ""),
+            avail_tag,
+        )
+
     def run(self):
         import pygame
         self._running = True
+        self._needs_redraw = True
+        self._last_render_sig = None
+        self._active_ui_until = time.monotonic() + 0.5
+        mouse_motion_ev = getattr(pygame, "MOUSEMOTION", -1)
+        no_ev = getattr(pygame, "NOEVENT", -1)
+
+        self._draw()
+        pygame.display.flip()
+        self._last_render_sig = self._compute_render_sig()
+        self._needs_redraw = False
+
         while self._running:
-            self.clock.tick(30)
-            events = pygame.event.get()
+            now_m = time.monotonic()
+            in_text_modal = (self._modal_mode == "dwell_prompt")
+            if in_text_modal or now_m < self._active_ui_until or self.mgr.has_active_transitions():
+                wait_ms = 60
+            else:
+                wait_ms = 350
+
+            events = self._wait_for_events(pygame, wait_ms)
             for event in events:
+                if event.type not in (mouse_motion_ev, no_ev):
+                    self._needs_redraw = True
+                    self._active_ui_until = time.monotonic() + 0.5
                 if event.type == pygame.QUIT:
                     self._running = False
                 elif self._modal_mode == "dwell_prompt":
@@ -1555,12 +1664,26 @@ class ApexBOSLauncherApp:
                             self._modal_mode = None
                         elif event.key in (pygame.K_RETURN, pygame.K_KP_ENTER):
                             self._start_scanner_from_modal()
+                        elif getattr(self, "_text_editor", None) is not None:
+                            new_val, _handled, changed = self._text_editor.handle_key(
+                                event, self._dwell_input_text, key_id="dwell",
+                                max_len=5, char_filter=lambda ch: ch in "0123456789.",
+                            )
+                            if changed:
+                                self._dwell_input_text = new_val
                         elif event.key == pygame.K_BACKSPACE:
                             self._dwell_input_text = self._dwell_input_text[:-1]
                         elif event.unicode and event.unicode in "0123456789." and len(self._dwell_input_text) < 5:
                             self._dwell_input_text += event.unicode
                     elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
-                        self._handle_modal_click(event.pos)
+                        if self._dwell_input_rect.width > 0 and self._dwell_input_rect.collidepoint(event.pos):
+                            if getattr(self, "_text_editor", None) is not None:
+                                self._text_editor.click_in_box(
+                                    "dwell", self._dwell_input_text, event.pos[0],
+                                    font=self.font_title, box_rect=self._dwell_input_rect, pad_x=14,
+                                )
+                        else:
+                            self._handle_modal_click(event.pos)
                 elif self._modal_mode == "scan_complete":
                     if event.type == pygame.KEYDOWN:
                         if event.key in (pygame.K_RETURN, pygame.K_KP_ENTER):
@@ -1597,11 +1720,20 @@ class ApexBOSLauncherApp:
                         self.mgr.set_toast(f"Scanner finished ({ch_count} active chans). Reloaded config.json.")
                     else:
                         self.mgr.set_toast("Scanner finished. Reloaded config.json.")
+                    self._needs_redraw = True
 
-            self._poll_config_editor_exit()
+            if self._poll_config_editor_exit():
+                self._needs_redraw = True
 
-            self._draw()
-            pygame.display.flip()
+            if not self._running:
+                break
+
+            cur_sig = self._compute_render_sig()
+            if self._needs_redraw or cur_sig != self._last_render_sig:
+                self._draw()
+                pygame.display.flip()
+                self._last_render_sig = cur_sig
+                self._needs_redraw = False
 
         pygame.quit()
 
@@ -2109,11 +2241,21 @@ class ApexBOSLauncherApp:
 
         # Input box with text & cursor
         in_r = pygame.Rect(cx + (cw - 160) // 2, cy + 130, 160, 38)
+        self._dwell_input_rect = in_r
         pygame.draw.rect(self.screen, (10, 14, 20), in_r, border_radius=4)
         pygame.draw.rect(self.screen, (80, 170, 255), in_r, 2, border_radius=4)
-        disp_txt = f"{self._dwell_input_text}s"
-        in_lbl = self.font_title.render(disp_txt, True, COLOR_TEXT)
-        self.screen.blit(in_lbl, in_lbl.get_rect(center=in_r.center))
+        if getattr(self, "_text_editor", None) is not None:
+            edit_r = pygame.Rect(in_r.x, in_r.y, max(40, in_r.width - 26), in_r.height)
+            self._text_editor.draw_text_in_box(
+                self.screen, edit_r, self.font_title, self._dwell_input_text, "dwell",
+                is_active=True, text_color=COLOR_TEXT, pad_x=14, text_y=in_r.y + 7,
+            )
+            unit_lbl = self.font_h2.render("s", True, COLOR_TEXT_DIM)
+            self.screen.blit(unit_lbl, (in_r.right - 22, in_r.y + 11))
+        else:
+            disp_txt = f"{self._dwell_input_text}s"
+            in_lbl = self.font_title.render(disp_txt, True, COLOR_TEXT)
+            self.screen.blit(in_lbl, in_lbl.get_rect(center=in_r.center))
 
         # Preset buttons: [2.0s Quick] [3.5s Default] [5.0s Deep] [10.0s Long] [20.0s Max]
         presets = [
@@ -2135,6 +2277,8 @@ class ApexBOSLauncherApp:
             self.screen.blit(pl, pl.get_rect(center=pr.center))
             def _set_dwell(v=pval):
                 self._dwell_input_text = v
+                if getattr(self, "_text_editor", None) is not None:
+                    self._text_editor.activate("dwell", v, select_all=False)
             self.modal_buttons[f"preset_{pval}"] = ButtonEntry(pr, _set_dwell)
 
         # Bottom buttons: [Start Scanner] [Cancel]

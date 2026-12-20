@@ -55,8 +55,26 @@ except Exception:
     normalize_dropped_file_path = None
     open_native_file_dialog = None
 
+try:
+    from window_state_utils import WindowStateManager, safe_sysfont
+except Exception:
+    WindowStateManager = None
+    safe_sysfont = None
+
+
 from collections import deque
-from typing import Dict, Optional, Tuple, Any, List
+from typing import Any, Dict, List, Optional, Set, Tuple
+
+
+def _safe_sysfont(name: Optional[str], size: int, bold: bool = False, italic: bool = False):
+    if safe_sysfont is not None:
+        return safe_sysfont(pygame, name, size, bold=bold, italic=italic)
+    for cand in (name, "monospace", None):
+        try:
+            return pygame.font.SysFont(cand, max(5, int(size)), bold=bool(bold), italic=bool(italic))
+        except Exception:
+            continue
+    return pygame.font.Font(None, max(8, int(size)))
 
 CHUNK_MAGIC_ZLIB = b"ABZ1"
 CHUNK_MAGIC_LZ4 = b"ABL1"
@@ -113,11 +131,13 @@ def _get_signal_chevron_offsets(sz: int) -> Dict[str, Tuple[int, int, int, int, 
 import pygame
 import mosfet_client
 from banc_coverage_modal import BancCoverageMapModal
+from ui_text_editor import TextEditController, enable_key_repeat
 try:
     from dispatcher_engine import (
         DEFAULT_SIGNAL_TABLE,
         TURNOUT_VALUE_DESC,
         analyze_wiu_bit_fields,
+        ctc_bit_is_set,
         ctc_id_matches,
         ctc_n_to_bit_num,
         evaluate_ctc_oos_rules,
@@ -129,6 +149,7 @@ try:
         parse_ctc_rule_bit_specs,
         parse_label_font_tag,
         parse_rr_id_csv,
+        parse_signal_rules,
         resolve_signal_lamp_aspect,
         validate_rr_id_csv,
     )
@@ -154,8 +175,14 @@ except Exception:
     def analyze_wiu_bit_fields(transitions, signal_table=None, locked_fields=None):
         return {"base_bits": 0, "ever_changed": [], "suggested_signals": [], "suggested_switches": [], "suggested_occs": []}
 
-    def resolve_signal_lamp_aspect(aspect_str: str, position: str) -> Optional[str]:
+    def parse_signal_rules(rule_str: str):
+        return None, {}
+
+    def resolve_signal_lamp_aspect(aspect_str: str, position: str, infer_lower: bool = True) -> Optional[str]:
         return None
+
+    def ctc_bit_is_set(ctc_rules_int: int, bit_n: int, lsb_left: bool = True, bit_width: int = 128) -> bool:
+        return False
 
     def ctc_id_matches(element_ctc_spec: Any, packet_ctc_id: Any) -> bool:
         es = str(element_ctc_spec or "").strip().lower()
@@ -190,6 +217,8 @@ except Exception:
         return clean, delta
 from train_logic import (
     fade_rgb_by_age,
+    is_train_visible_on_board,
+    is_train_tagged_on_layout,
     RF_TRAIN_TIMEOUT_SEC,
     sort_train_board_rows,
     cycle_train_board_sort,
@@ -201,6 +230,7 @@ try:
         cycle_emp_sort,
         find_correlated_elements_for_emp,
         resolve_emp_row_gps,
+        extract_loco_from_emp_addrs,
     )
 except ImportError:
     def load_emp_message_names(*args, **kwargs):
@@ -217,6 +247,39 @@ except ImportError:
 
     def resolve_emp_row_gps(entry, correlated_elems=None):
         return None, None, None, None
+
+    def extract_loco_from_emp_addrs(from_addr, to_addr=""):
+        return None, None, None
+try:
+    from special_locos import (
+        SpecialLocoEditorModal,
+        cycle_special_loco_sort,
+        parse_hex_color_rgb,
+        resolve_global_special_locos_filepath,
+        resolve_special_locos_filepath,
+        load_special_locos_file,
+        sort_special_loco_rows,
+    )
+except ImportError:
+    SpecialLocoEditorModal = None
+
+    def cycle_special_loco_sort(cur_col, cur_desc, clicked_col):
+        return (clicked_col or "recent", not bool(cur_desc))
+
+    def sort_special_loco_rows(entries, sort_col="recent", sort_desc=True, now_ts=None):
+        return list(entries or [])
+
+    def parse_hex_color_rgb(hex_str, default=(255, 195, 40)):
+        return default
+
+    def resolve_global_special_locos_filepath(*args, **kwargs):
+        return ""
+
+    def resolve_special_locos_filepath(*args, **kwargs):
+        return ""
+
+    def load_special_locos_file(*args, **kwargs):
+        return []
 from version import VERSION, __version__
 DEFAULT_MCAST_GROUP = "224.1.1.1"
 DEFAULT_MCAST_PORT = 5007
@@ -280,6 +343,8 @@ DIR_SCREEN_VECTORS: Dict[str, Tuple[float, float]] = {
     "SW": (-0.70710678, 0.70710678),
 }
 COLOR_TRACK_RED = (245, 50, 50)
+COLOR_TRACK_HW_OCC_RED = (225, 82, 48)
+COLOR_TRACK_LIGHT_RED = (255, 130, 130)
 COLOR_TRACK_FLASH_DARK_RED = (110, 15, 20)
 COLOR_TRACK_STALE_GRAY = (82, 88, 98)
 COLOR_TURNOUT_TIE = (100, 112, 130)
@@ -395,7 +460,7 @@ class UserPreferences:
         rec["width"] = max(240, int(width))
         rec["height"] = max(80, int(height))
 
-    def set_emp_col_widths(self, elem_id: str, col_widths: Dict[str, int]):
+    def _set_col_widths(self, elem_id: str, pref_key: str, col_widths: Dict[str, int]):
         rec = self.overrides.setdefault(elem_id, {})
         cleaned: Dict[str, int] = {}
         for k, v in (col_widths or {}).items():
@@ -406,11 +471,11 @@ class UserPreferences:
             except (ValueError, TypeError):
                 pass
         if cleaned:
-            rec["emp_col_widths"] = cleaned
+            rec[pref_key] = cleaned
 
-    def get_emp_col_widths(self, elem_id: str) -> Dict[str, int]:
+    def _get_col_widths(self, elem_id: str, pref_key: str) -> Dict[str, int]:
         ovr = self.overrides.get(elem_id)
-        raw = ovr.get("emp_col_widths") if isinstance(ovr, dict) else None
+        raw = ovr.get(pref_key) if isinstance(ovr, dict) else None
         out: Dict[str, int] = {}
         if isinstance(raw, dict):
             for k, v in raw.items():
@@ -421,6 +486,24 @@ class UserPreferences:
                 except (ValueError, TypeError):
                     pass
         return out
+
+    def set_emp_col_widths(self, elem_id: str, col_widths: Dict[str, int]):
+        self._set_col_widths(elem_id, "emp_col_widths", col_widths)
+
+    def get_emp_col_widths(self, elem_id: str) -> Dict[str, int]:
+        return self._get_col_widths(elem_id, "emp_col_widths")
+
+    def set_special_loco_col_widths(self, elem_id: str, col_widths: Dict[str, int]):
+        self._set_col_widths(elem_id, "special_loco_col_widths", col_widths)
+
+    def get_special_loco_col_widths(self, elem_id: str) -> Dict[str, int]:
+        return self._get_col_widths(elem_id, "special_loco_col_widths")
+
+    def set_wiu_col_widths(self, elem_id: str, col_widths: Dict[str, int]):
+        self._set_col_widths(elem_id, "wiu_col_widths", col_widths)
+
+    def get_wiu_col_widths(self, elem_id: str) -> Dict[str, int]:
+        return self._get_col_widths(elem_id, "wiu_col_widths")
 
     def clear_all(self):
         self.overrides.clear()
@@ -540,6 +623,11 @@ class OSMTileMapManager:
         all_gps_points: List[Tuple[float, float, bool]],
         width: int = 280,
         height: int = 210,
+        trail_points: Optional[List[Tuple[float, float]]] = None,
+        heading_deg: Optional[float] = None,
+        radius_mi: Optional[float] = None,
+        marker_rgb: Optional[Tuple[int, int, int]] = None,
+        extra_pins: Optional[List[Tuple[float, float, Optional[str]]]] = None,
     ) -> pygame.Surface:
         inset = pygame.Surface((width, height))
         inset.fill((26, 34, 46))
@@ -578,15 +666,82 @@ class OSMTileMapManager:
                 pygame.draw.circle(inset, (40, 45, 52), (px, py), 6)
                 pygame.draw.circle(inset, (145, 152, 162), (px, py), 4)
 
+        pin_rgb = marker_rgb if (isinstance(marker_rgb, (tuple, list)) and len(marker_rgb) >= 3) else (0, 235, 255)
+        if trail_points and len(trail_points) >= 1:
+            trail_screen: List[Tuple[int, int]] = []
+            for t_pt in trail_points:
+                try:
+                    tlat, tlon = float(t_pt[0]), float(t_pt[1])
+                except (TypeError, ValueError, IndexError):
+                    continue
+                ttx, tty = self.latlon_to_tile_xy(tlat, tlon, z)
+                tpx = int(width / 2 + (ttx * 256.0 - center_px_x))
+                tpy = int(height / 2 + (tty * 256.0 - center_px_y))
+                trail_screen.append((tpx, tpy))
+            if len(trail_screen) >= 2:
+                pygame.draw.lines(inset, (18, 22, 30), False, trail_screen, 5)
+                pygame.draw.lines(inset, (int(pin_rgb[0]), int(pin_rgb[1]), int(pin_rgb[2])), False, trail_screen, 2)
+            for idx_t, (tpx, tpy) in enumerate(trail_screen[:-1]):
+                if -8 <= tpx <= width + 8 and -8 <= tpy <= height + 8:
+                    pygame.draw.circle(inset, (20, 24, 32), (tpx, tpy), 4)
+                    pygame.draw.circle(inset, (int(pin_rgb[0]), int(pin_rgb[1]), int(pin_rgb[2])), (tpx, tpy), 2)
+
+        if extra_pins:
+            for ep in extra_pins:
+                try:
+                    elat, elon = float(ep[0]), float(ep[1])
+                except (TypeError, ValueError, IndexError):
+                    continue
+                etx, ety = self.latlon_to_tile_xy(elat, elon, z)
+                epx = int(width / 2 + (etx * 256.0 - center_px_x))
+                epy = int(height / 2 + (ety * 256.0 - center_px_y))
+                if -12 <= epx <= width + 12 and -12 <= epy <= height + 12:
+                    pygame.draw.circle(inset, (18, 22, 30), (epx, epy), 7)
+                    pygame.draw.circle(inset, (255, 255, 255), (epx, epy), 5)
+                    pygame.draw.circle(inset, (255, 190, 45), (epx, epy), 4)
+                    pygame.draw.circle(inset, (22, 28, 38), (epx, epy), 1)
+
         for lat, lon, is_sel in all_gps_points:
             if not is_sel:
                 continue
             ptx, pty = self.latlon_to_tile_xy(lat, lon, z)
             px = int(width / 2 + (ptx * 256.0 - center_px_x))
             py = int(height / 2 + (pty * 256.0 - center_px_y))
+            if radius_mi is not None:
+                try:
+                    r_mi = float(radius_mi)
+                    if r_mi > 0.05:
+                        meters_per_px = 156543.03392 * max(0.05, math.cos(math.radians(float(target_gps[0])))) / (2.0 ** z)
+                        rad_px = int(round((r_mi * 1609.344) / max(0.05, meters_per_px)))
+                        if 5 <= rad_px <= max(width, height) * 2:
+                            ring_s = pygame.Surface((width, height), pygame.SRCALPHA)
+                            pygame.draw.circle(ring_s, (int(pin_rgb[0]), int(pin_rgb[1]), int(pin_rgb[2]), 36), (px, py), rad_px)
+                            pygame.draw.circle(ring_s, (int(pin_rgb[0]), int(pin_rgb[1]), int(pin_rgb[2]), 185), (px, py), rad_px, 1)
+                            inset.blit(ring_s, (0, 0))
+                except (TypeError, ValueError):
+                    pass
+            if heading_deg is not None:
+                try:
+                    hrad = math.radians(float(heading_deg))
+                    dx_h = math.sin(hrad)
+                    dy_h = -math.cos(hrad)
+                    tip_x = int(round(px + dx_h * 26.0))
+                    tip_y = int(round(py + dy_h * 26.0))
+                    pygame.draw.line(inset, (18, 22, 30), (px, py), (tip_x, tip_y), 5)
+                    pygame.draw.line(inset, (255, 235, 70), (px, py), (tip_x, tip_y), 2)
+                    ang_l = hrad + math.radians(150.0)
+                    ang_r = hrad - math.radians(150.0)
+                    head_pts = [
+                        (tip_x, tip_y),
+                        (int(round(tip_x + math.sin(ang_l) * 8.0)), int(round(tip_y - math.cos(ang_l) * 8.0))),
+                        (int(round(tip_x + math.sin(ang_r) * 8.0)), int(round(tip_y - math.cos(ang_r) * 8.0))),
+                    ]
+                    pygame.draw.polygon(inset, (255, 235, 70), head_pts)
+                except (TypeError, ValueError):
+                    pass
             pygame.draw.line(inset, (20, 20, 25), (px, py), (px, py - 10), 3)
             pygame.draw.circle(inset, (255, 255, 255), (px, py - 10), 8)
-            pygame.draw.circle(inset, (0, 235, 255), (px, py - 10), 6)
+            pygame.draw.circle(inset, (int(pin_rgb[0]), int(pin_rgb[1]), int(pin_rgb[2])), (px, py - 10), 6)
             pygame.draw.circle(inset, (255, 230, 40), (px, py - 10), 3)
 
         pygame.draw.rect(inset, COLOR_SELECT_RING, (0, 0, width, height), 2)
@@ -1577,11 +1732,22 @@ class ChunkAssembler:
 
 
 class MulticastReceiver:
-    def __init__(self, mcast_group: str, mcast_port: int, bind_ip: Optional[str] = None, skip_nic_probe: bool = False):
+    def __init__(
+        self,
+        mcast_group: str,
+        mcast_port: int,
+        bind_ip: Optional[str] = None,
+        skip_nic_probe: bool = False,
+        create_socket: bool = True,
+    ):
         self.mcast_group = mcast_group
         self.mcast_port = mcast_port
         self.bind_ip = bind_ip
         self.assembler = ChunkAssembler()
+        if not create_socket:
+            self.sock = None
+            self._sock_finalizer = None
+            return
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
         self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         try:
@@ -1652,7 +1818,7 @@ class MulticastReceiver:
         return ips
 
     def join_interface(self, ip_str: str):
-        if not ip_str:
+        if not ip_str or self.sock is None:
             return
         try:
             mreq = socket.inet_aton(self.mcast_group) + socket.inet_aton(ip_str)
@@ -1661,6 +1827,8 @@ class MulticastReceiver:
             pass
 
     def poll_packets(self) -> List[dict]:
+        if self.sock is None:
+            return []
         states: List[dict] = []
         while True:
             ready, _, _ = select.select([self.sock], [], [], 0.0)
@@ -1693,10 +1861,13 @@ class MulticastReceiver:
         return states
 
     def close(self):
-        try:
-            self.sock.close()
-        except OSError:
-            pass
+        sock = getattr(self, "sock", None)
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+            self.sock = None
 
 
 # =====================================================================
@@ -2047,23 +2218,50 @@ class DispatcherPygameRenderer:
         banc_config: Optional[str] = None,
         start_splash: bool = True,
         start_network: bool = True,
+        window_mode: Optional[str] = None,
+        window_geometry_path: Optional[str] = None,
+        enable_why: Optional[bool] = None,
+        special_loco_sound: bool = True,
     ):
         self._start_splash = bool(start_splash)
         self._start_network = bool(start_network)
         pygame.init()
         pygame.display.set_caption(f"Railroad Dispatcher Display Engine {VERSION} (Copyright by AB - MIT License)")
-        self.width = 1520
-        self.height = 940
+        self.window_state = (
+            WindowStateManager(
+                "viewer",
+                default_width=1520,
+                default_height=940,
+                min_width=640,
+                min_height=420,
+                config_path=banc_config,
+                geometry_path=window_geometry_path,
+                window_mode=window_mode,
+            )
+            if WindowStateManager is not None
+            else None
+        )
+        if self.window_state is not None:
+            self.width, self.height = self.window_state.prepare_before_set_mode(pygame)
+        else:
+            self.width = 1520
+            self.height = 940
         self.screen = pygame.display.set_mode((self.width, self.height), pygame.RESIZABLE)
+        if self.window_state is not None:
+            self.width, self.height = self.window_state.apply_after_set_mode(pygame, self.screen)
+            self.screen = pygame.display.get_surface() or self.screen
+        enable_key_repeat(pygame_mod=pygame)
+        self.text_editor = TextEditController()
         self.clock = pygame.time.Clock()
 
-        self.font_sm_thin = _CachedFont(pygame.font.SysFont("Consolas,DejaVu Sans Mono,monospace", 12, bold=False))
+        self.font_xs = _CachedFont(_safe_sysfont("Consolas,DejaVu Sans Mono,monospace", 10, bold=False))
+        self.font_sm_thin = _CachedFont(_safe_sysfont("Consolas,DejaVu Sans Mono,monospace", 12, bold=False))
         self.font_sm = self.font_sm_thin
-        self.font_sm_bold = _CachedFont(pygame.font.SysFont("Consolas,DejaVu Sans Mono,monospace", 12, bold=True))
-        self.font_md = _CachedFont(pygame.font.SysFont("Consolas,DejaVu Sans Mono,monospace", 13, bold=True))
-        self.font_lg = _CachedFont(pygame.font.SysFont("Consolas,DejaVu Sans Mono,monospace", 17, bold=True))
-        self.font_xl = _CachedFont(pygame.font.SysFont("Consolas,DejaVu Sans Mono,monospace", 24, bold=True))
-        self.font_splash_thanks = _CachedFont(pygame.font.SysFont("Consolas,DejaVu Sans Mono,monospace", 15, bold=False))
+        self.font_sm_bold = _CachedFont(_safe_sysfont("Consolas,DejaVu Sans Mono,monospace", 12, bold=True))
+        self.font_md = _CachedFont(_safe_sysfont("Consolas,DejaVu Sans Mono,monospace", 13, bold=True))
+        self.font_lg = _CachedFont(_safe_sysfont("Consolas,DejaVu Sans Mono,monospace", 17, bold=True))
+        self.font_xl = _CachedFont(_safe_sysfont("Consolas,DejaVu Sans Mono,monospace", 24, bold=True))
+        self.font_splash_thanks = _CachedFont(_safe_sysfont("Consolas,DejaVu Sans Mono,monospace", 15, bold=False))
         self._elem_label_font_cache: Dict[Tuple[int, bool], Any] = {}
         self._panel_bg_cache: Dict[tuple, pygame.Surface] = {}
         self._telem_scratch_surfs: Dict[str, Tuple[Tuple[int, int], pygame.Surface]] = {}
@@ -2081,13 +2279,44 @@ class DispatcherPygameRenderer:
         self.cam_y: float = 75.0
         self.has_centered_on_layout: bool = False
         self.last_centered_layout_fname: Optional[str] = None
+        self.CHANGE_PULSE_DURATION_SEC: float = 3.0
+        self._elem_change_layout_key: Optional[str] = None
+        self._elem_change_layout_epoch: Optional[int] = None
+        self._elem_change_sigs: Dict[str, tuple] = {}
+        self._elem_change_pulses: Dict[str, Tuple[float, Tuple[int, int, int]]] = {}
+        self._elem_change_awaiting_first_live: bool = False
+        self._geom_cache_ver: int = 0
+        self._viewer_geom_cache: Optional[Tuple[tuple, dict]] = None
         self.is_panning: bool = False
         self.pan_start_mouse: Tuple[int, int] = (0, 0)
         self.pan_start_cam: Tuple[float, float] = (0.0, 0.0)
 
         # Global Display Toggles & Operating Mode
+        self._explicit_enable_why: Optional[bool] = (None if enable_why is None else bool(enable_why))
+        _cfg_enable_why = False
+        if self._explicit_enable_why is None and banc_config and os.path.exists(str(banc_config)):
+            try:
+                with open(str(banc_config), "r", encoding="utf-8") as _bcf:
+                    _bcdata = json.load(_bcf)
+                if isinstance(_bcdata, dict):
+                    _vc = _bcdata.get("viewer") if isinstance(_bcdata.get("viewer"), dict) else {}
+                    _ec = _bcdata.get("engine") if isinstance(_bcdata.get("engine"), dict) else {}
+                    _cfg_enable_why = bool(_vc.get("enable_why", _ec.get("enable_why", False)))
+            except Exception:
+                _cfg_enable_why = False
+        self.enable_why_feature: bool = (
+            bool(self._explicit_enable_why) if self._explicit_enable_why is not None else _cfg_enable_why
+        )
         self.show_labels: bool = True
         self.show_inferred_trains: bool = True
+        self.show_inference_debug: bool = False
+        self.inference_audit_open: bool = False
+        self.inference_audit_filter: str = "ALL"
+        self.inference_audit_scroll: int = 0
+        self.inference_audit_rect: pygame.Rect = pygame.Rect(0, 0, 0, 0)
+        self.inference_audit_close_rect: pygame.Rect = pygame.Rect(0, 0, 0, 0)
+        self.inference_audit_filter_rects: Dict[str, pygame.Rect] = {}
+        self.inference_audit_row_rects: List[Tuple[pygame.Rect, dict]] = []
         # Operating mode: False = Simple Monitoring (default, fast display & train detection);
         #                 True  = WIU/CTC Detection & Research (panels, bit analysis, observed trains/signals).
         self.research_mode: bool = False
@@ -2095,8 +2324,12 @@ class DispatcherPygameRenderer:
         # Train Assignment Dialog state
         self.train_assign_active: bool = False
         self.train_assign_trn_key: Optional[str] = None
+        self.train_assign_trn: Optional[dict] = None
         self.train_assign_active_field: str = "assigned_id"
         self.train_assign_buffers: Dict[str, str] = {"assigned_id": "", "assigned_name": ""}
+        self._train_assign_emp_rect: pygame.Rect = pygame.Rect(0, 0, 0, 0)
+        self._train_assign_path_rect: pygame.Rect = pygame.Rect(0, 0, 0, 0)
+        self.emp_history_loco_meta: Optional[dict] = None
         # Observed Train Monitor Modal + Creator-style Track Element Picker state
         self.obs_train_modal_active: bool = False
         self.obs_train_edit_obs_id: Optional[str] = None
@@ -2129,6 +2362,7 @@ class DispatcherPygameRenderer:
         self.hovered_discovery_target: Optional[dict] = None
         self._train_scroller_row_rects: List[Tuple[pygame.Rect, dict]] = []
         self._train_scroller_del_rects: List[Tuple[pygame.Rect, str]] = []
+        self._train_scroller_gps_rects: List[Tuple[pygame.Rect, dict]] = []
         self.train_board_scroll_offset: int = 0
         self.train_board_panel_rect: pygame.Rect = pygame.Rect(0, 0, 0, 0)
         self.train_board_btn_rects: Dict[str, pygame.Rect] = {}
@@ -2148,8 +2382,15 @@ class DispatcherPygameRenderer:
         self.addr_table_avail_rows: int = 10
         self.addr_table_total_items: int = 0
         self.last_scrolled_panel: str = "packet_scroller" 
-        self.wiu_sort_by: str = "wiu"  # "wiu", "rssi", "pkts" (default to WIU ids)
+        self.wiu_sort_by: str = "wiu"  # "wiu", "name", "rssi", "pkts" (default to WIU ids)
         self.wiu_sort_desc: bool = False
+        self.wiu_col_widths: Dict[str, int] = {}
+        self.wiu_col_dividers: List[Tuple[pygame.Rect, str, int]] = []
+        self.wiu_col_resizing_key: Optional[str] = None
+        self.wiu_col_resize_elem_id: str = "SYS_ADDRESS_TABLE"
+        self.wiu_col_resize_start_x: int = 0
+        self.wiu_col_resize_start_w: int = 0
+        self.wiu_col_resize_bounds: Dict[str, Tuple[int, int]] = {}
 
         # Chat Element & Persistent Identity/Name State
         self.chat_permanent_notice: str = CHAT_PERMANENT_NOTICE
@@ -2175,6 +2416,7 @@ class DispatcherPygameRenderer:
         self.emp_panel_btn_rects: Dict[str, pygame.Rect] = {}
         self.emp_panel_sort_rects: List[Tuple[pygame.Rect, str]] = []
         self.emp_panel_row_rects: List[Tuple[pygame.Rect, dict]] = []
+        self.emp_panel_gps_rects: List[Tuple[pygame.Rect, dict]] = []
         self.emp_panel_del_rects: List[Tuple[pygame.Rect, str]] = []
         self.emp_panel_col_dividers: List[Tuple[pygame.Rect, str, int]] = []
         self.emp_panel_cell_rects: List[Tuple[pygame.Rect, str, str, int]] = []
@@ -2198,6 +2440,8 @@ class DispatcherPygameRenderer:
         self.emp_history_pos: Optional[Tuple[int, int]] = None
         self.emp_history_size: Optional[Tuple[int, int]] = None
         self.emp_history_rect: pygame.Rect = pygame.Rect(0, 0, 0, 0)
+        self.emp_history_top_rect: pygame.Rect = pygame.Rect(0, 0, 0, 0)
+        self.emp_history_map_all_rect: pygame.Rect = pygame.Rect(0, 0, 0, 0)
         self.emp_history_close_rect: pygame.Rect = pygame.Rect(0, 0, 0, 0)
         self.emp_history_resize_rect: pygame.Rect = pygame.Rect(0, 0, 0, 0)
         self.emp_history_row_rects: List[Tuple[pygame.Rect, dict]] = []
@@ -2208,9 +2452,71 @@ class DispatcherPygameRenderer:
         self.emp_history_resize_start_size: Tuple[int, int] = (720, 280)
         self.emp_history_scroll: int = 0
         self.emp_history_max_scroll: int = 0
+        self._emp_hist_anchor_conv_key: Optional[str] = None
+        self._emp_hist_anchor_key: Optional[tuple] = None
+        self._emp_hist_anchor_offset: int = 0
+        self._emp_hist_last_scroll: int = 0
         self.emp_history_cache: Dict[str, dict] = {}
         self.emp_history_inflight = set()
         self.emp_history_lock = threading.Lock()
+
+        # Confirmed Train Path History popup state
+        self.train_path_history_key: Optional[str] = None
+        self.train_path_history_trn: Optional[dict] = None
+        self.train_path_history_pos: Optional[Tuple[int, int]] = None
+        self.train_path_history_size: Optional[Tuple[int, int]] = None
+        self.train_path_history_rect: pygame.Rect = pygame.Rect(0, 0, 0, 0)
+        self.train_path_history_top_rect: pygame.Rect = pygame.Rect(0, 0, 0, 0)
+        self.train_path_history_map_all_rect: pygame.Rect = pygame.Rect(0, 0, 0, 0)
+        self.train_path_history_close_rect: pygame.Rect = pygame.Rect(0, 0, 0, 0)
+        self.train_path_history_resize_rect: pygame.Rect = pygame.Rect(0, 0, 0, 0)
+        self.train_path_history_row_rects: List[Tuple[pygame.Rect, dict]] = []
+        self.train_path_history_dragging: bool = False
+        self.train_path_history_drag_offset: Tuple[int, int] = (0, 0)
+        self.train_path_history_resizing: bool = False
+        self.train_path_history_resize_start_mouse: Tuple[int, int] = (0, 0)
+        self.train_path_history_resize_start_size: Tuple[int, int] = (680, 280)
+        self.train_path_history_scroll: int = 0
+        self.train_path_history_max_scroll: int = 0
+        self.train_path_history_cache: Dict[str, dict] = {}
+        self.train_path_history_inflight = set()
+        self.train_path_history_lock = threading.Lock()
+        self.special_locos_panel_rect: pygame.Rect = pygame.Rect(0, 0, 0, 0)
+        self.special_loco_scroll_offset: int = 0
+        self.special_loco_avail_rows: int = 8
+        self.special_loco_total_items: int = 0
+        self.special_loco_row_rects: List[Tuple[pygame.Rect, dict]] = []
+        self.special_loco_clear_rects: List[Tuple[pygame.Rect, dict]] = []
+        self.special_loco_panel_btn_rects: Dict[str, pygame.Rect] = {}
+        self.special_loco_panel_sort_rects: List[Tuple[pygame.Rect, str]] = []
+        self.special_loco_panel_col_dividers: List[Tuple[pygame.Rect, str, int]] = []
+        self.special_loco_sort_col: str = "recent"
+        self.special_loco_sort_desc: bool = True
+        self.special_loco_col_widths: Dict[str, int] = {}
+        self.special_loco_col_resizing_key: Optional[str] = None
+        self.special_loco_col_resize_start_x: int = 0
+        self.special_loco_col_resize_start_w: int = 0
+        self.special_loco_col_resize_bounds: Dict[str, Tuple[int, int]] = {}
+        self.special_loco_col_resize_elem_id: str = "SYS_SPECIAL_LOCOS"
+        self.special_loco_modal: Optional[Any] = None
+        self.special_loco_history_key: Optional[str] = None
+        self.special_loco_history_pos: Optional[Tuple[int, int]] = None
+        self.special_loco_history_size: Optional[Tuple[int, int]] = None
+        self.special_loco_history_rect: pygame.Rect = pygame.Rect(0, 0, 0, 0)
+        self.special_loco_history_close_rect: pygame.Rect = pygame.Rect(0, 0, 0, 0)
+        self.special_loco_history_clear_rect: pygame.Rect = pygame.Rect(0, 0, 0, 0)
+        self.special_loco_history_resize_rect: pygame.Rect = pygame.Rect(0, 0, 0, 0)
+        self.special_loco_history_row_rects: List[Tuple[pygame.Rect, dict]] = []
+        self.special_loco_history_dragging: bool = False
+        self.special_loco_history_drag_offset: Tuple[int, int] = (0, 0)
+        self.special_loco_history_resizing: bool = False
+        self.special_loco_history_resize_start_mouse: Tuple[int, int] = (0, 0)
+        self.special_loco_history_resize_start_size: Tuple[int, int] = (740, 310)
+        self.special_loco_history_scroll: int = 0
+        self.special_loco_history_max_scroll: int = 0
+        self.special_loco_history_cache: Dict[str, dict] = {}
+        self.special_loco_history_inflight = set()
+        self.special_loco_history_lock = threading.Lock()
         self.chat_btn_rects: Dict[str, pygame.Rect] = {}
         self.chat_sender_rects: List[Tuple[pygame.Rect, str]] = []
         self.chat_id_modal_active: bool = False
@@ -2231,7 +2537,11 @@ class DispatcherPygameRenderer:
         self.prefs = UserPreferences("default_layout.json")
         self._apply_saved_view()
         self.receiver = MulticastReceiver(
-            mcast_group, mcast_port, bind_ip=bind_ip, skip_nic_probe=(not self._start_network)
+            mcast_group,
+            mcast_port,
+            bind_ip=bind_ip,
+            skip_nic_probe=(not self._start_network),
+            create_socket=(self._start_network or int(mcast_port or 0) > 0),
         )
         self.last_packet_time: float = time.time()
         self._last_heartbeat_time: float = 0.0
@@ -2243,6 +2553,13 @@ class DispatcherPygameRenderer:
         self._stream_running: bool = False
         self._stream_thread: Optional[threading.Thread] = None
         self._stream_sock: Optional[socket.socket] = None
+        self._last_tcp_stream_mono: float = 0.0
+        self.special_loco_sound_enabled: bool = bool(special_loco_sound)
+        self._special_loco_last_pkt_count: Optional[int] = None
+        self._last_special_loco_sound_mono: float = 0.0
+        self._special_loco_sound_obj = None
+        self._special_loco_sound_init_attempted: bool = False
+        self._viewer_finalizer = weakref.finalize(self, self.receiver.close)
         self._last_state_engine_time: float = 0.0
         self._last_state_local_time: float = 0.0
         self.map_manager = OSMTileMapManager()
@@ -2262,6 +2579,12 @@ class DispatcherPygameRenderer:
         self.map_selected_gps: Optional[Tuple[float, float]] = None
         self.map_selected_label: str = ""
         self.map_selected_conv_key: Optional[str] = None
+        self.map_selected_special_loco_key: Optional[str] = None
+        self.map_selected_train_key: Optional[str] = None
+        self.map_selected_trail: List[Tuple[float, float]] = []
+        self.map_selected_heading_deg: Optional[float] = None
+        self.map_selected_radius_mi: Optional[float] = None
+        self.map_selected_marker_rgb: Optional[Tuple[int, int, int]] = None
         self.map_inset_rect: pygame.Rect = pygame.Rect(0, 0, 0, 0)
         self.map_inset_zoom_in_rect: pygame.Rect = pygame.Rect(0, 0, 0, 0)
         self.map_inset_zoom_out_rect: pygame.Rect = pygame.Rect(0, 0, 0, 0)
@@ -2274,7 +2597,36 @@ class DispatcherPygameRenderer:
         self.ctc_panel_effective_lsb_left: bool = True
         self.ctc_panel_dragging: bool = False
         self.ctc_panel_drag_offset: Tuple[int, int] = (0, 0)
+        self.ctc_panel_size: Optional[Tuple[int, int]] = None
+        self.ctc_panel_resize_rect: pygame.Rect = pygame.Rect(0, 0, 0, 0)
+        self.ctc_panel_resizing: bool = False
+        self.ctc_panel_resize_start_mouse: Tuple[int, int] = (0, 0)
+        self.ctc_panel_resize_start_size: Tuple[int, int] = (0, 0)
         self.ctc_panel_cell_hits: List[Tuple[pygame.Rect, str]] = []
+        self.ctc_panel_scroll_offset: int = 0
+        self.ctc_panel_total_rows: int = 0
+        self.ctc_panel_visible_rows: int = 0
+        self.ctc_panel_k_col_rect: pygame.Rect = pygame.Rect(0, 0, 0, 0)
+        self.ctc_panel_c_col_rect: pygame.Rect = pygame.Rect(0, 0, 0, 0)
+        self.ctc_panel_vert_line_count: int = 0
+        self.ctc_panel_fold_zero_bytes: bool = True
+        self.ctc_panel_delta_mode: bool = True
+        self.ctc_panel_fold_rect: pygame.Rect = pygame.Rect(0, 0, 0, 0)
+        self.ctc_panel_mode_rect: pygame.Rect = pygame.Rect(0, 0, 0, 0)
+        self.ctc_panel_active_groups: List[int] = []
+        self.ctc_panel_checked_eids: set = set()
+        self.ctc_panel_elem_checks: List[Tuple[pygame.Rect, str]] = []
+        self._ctc_panel_checks_for_cid: Optional[Tuple[str, str]] = None
+        self.ctc_panel_hovered_elem: Optional[Tuple[str, dict, pygame.Rect]] = None
+        self.ctc_panel_hovered_bit_cols: List[int] = []
+        self.ctc_panel_unconfigured_changed_bits: List[Tuple[str, int]] = []
+        self.ctc_panel_underscored_tokens: List[str] = []
+        self.ctc_panel_uncfg_banner_text: str = ""
+        self.ctc_panel_text_token_hits: List[Tuple[pygame.Rect, int, str]] = []
+        self.ctc_panel_hovered_text_bit_col: Optional[Tuple[int, str, Tuple[int, int, int]]] = None
+        self.ctc_panel_hovered_text_elems: List[Tuple[str, dict]] = []
+        self.ctc_panel_hovered_text_check_rects: List[Tuple[str, pygame.Rect]] = []
+        self.ctc_panel_hovered_text_rect: Optional[pygame.Rect] = None
         # Sticky last-received packet caches (ONLY for CTC & WIU Research Panels; everything else times out normally)
         self._ctc_panel_last_pkts: Dict[str, List[dict]] = {}
         self._ctc_panel_last_status: Dict[str, Tuple[str, str]] = {}
@@ -2289,10 +2641,26 @@ class DispatcherPygameRenderer:
         self.wiu_panel_try_rect: pygame.Rect = pygame.Rect(0, 0, 0, 0)
         self.wiu_panel_probe_bit: Optional[int] = None
         self.wiu_panel_bit_rects: List[Tuple[int, pygame.Rect]] = []
+        self.wiu_panel_scroll_offset: int = 0
+        self.wiu_panel_visible_rows: int = 0
+        self.wiu_panel_total_rows: int = 0
+        self._wiu_panel_last_wid: Optional[str] = None
+        self.wiu_panel_decoded_hits: List[Tuple[pygame.Rect, List[str], int, int, str, str, str]] = []
+        self.wiu_panel_hovered_bit: Optional[int] = None
+        self.wiu_panel_hovered_dec: Optional[Tuple[pygame.Rect, List[str], int, int, str, str, str]] = None
+        self.wiu_panel_hovered_elems: List[Tuple[str, dict]] = []
+        self.wiu_panel_hovered_src_rect: Optional[pygame.Rect] = None
+        self.wiu_panel_hovered_src_desc: Tuple[str, str, str] = ("", "", "")
+        self._wiu_sig_table_cache: Dict[str, Dict[int, str]] = {}
         self.wiu_panel_locked_fields: Dict[str, List[dict]] = {}
         self.wiu_panel_lock_btn_rects: Dict[str, pygame.Rect] = {}
         self.wiu_panel_dragging: bool = False
         self.wiu_panel_drag_offset: Tuple[int, int] = (0, 0)
+        self.wiu_panel_size: Optional[Tuple[int, int]] = None
+        self.wiu_panel_resize_rect: pygame.Rect = pygame.Rect(0, 0, 0, 0)
+        self.wiu_panel_resizing: bool = False
+        self.wiu_panel_resize_start_mouse: Tuple[int, int] = (0, 0)
+        self.wiu_panel_resize_start_size: Tuple[int, int] = (0, 0)
         self._wiu_panel_last_wdata: Dict[str, dict] = {}
         self._wiu_panel_last_winfo: Dict[str, dict] = {}
         # WIU/CTC Activity Change Timeline & Corridor Panel state ('t' key or [Tl] button)
@@ -2348,6 +2716,7 @@ class DispatcherPygameRenderer:
         self.inspector_edit_buffers: Dict[str, str] = {}
         self.temp_wiu_overrides: Dict[str, Dict[str, Any]] = {}
         self.orig_element_bindings: Dict[str, Dict[str, Any]] = {}
+        self._drawn_signal_screen_pts: Dict[str, Tuple[int, int]] = {}
         self.scroller_history: deque = deque(maxlen=1500)
         self.scroller_scroll_offset: int = 0
         self.scroller_last_top_entry: Optional[str] = None
@@ -2366,6 +2735,20 @@ class DispatcherPygameRenderer:
         self.last_click_id: Optional[str] = None
         self.renaming_active: bool = False
         self.rename_buffer: str = ""
+        self.telemetry_panel_z_order: List[str] = [
+            "packet_scroller", "address_table", "train_board", "chat", "special_locos_panel", "emp_panel"
+        ]
+        self.floating_panel_z_order: List[str] = [
+            "map_inset",
+            "emp_history",
+            "train_path_history",
+            "special_loco_history",
+            "readonly_inspector",
+            "ctc_panel",
+            "wiu_panel",
+            "wiu_timeline",
+            "inference_audit",
+        ]
         self.status_toast: str = f"Connecting to engine layout server {engine_host}:{engine_port}..."
 
         self.last_seen_signal_colors: Dict[str, str] = {}
@@ -2688,6 +3071,7 @@ class DispatcherPygameRenderer:
                 try:
                     st = self._decode_stream_frame(magic, payload)
                     if isinstance(st, dict):
+                        self._last_tcp_stream_mono = time.monotonic()
                         self._pending_stream_states.append(st)
                 except ValueError:
                     self._stream_base_state = None
@@ -3044,6 +3428,7 @@ class DispatcherPygameRenderer:
         self._local_layout_last_click_ts = 0.0
         self.local_layout_all_files = self.fetch_local_layouts_from_engine()
         self._update_local_layout_suggestions()
+        self._get_text_editor().activate("local_layout", self.local_layout_buffer, select_all=False)
         self.status_toast = "Local Layout: Type name, click Browse..., Tab to complete, Enter to load, Esc to cancel"
 
     def close_local_layout_prompt(self):
@@ -3110,6 +3495,8 @@ class DispatcherPygameRenderer:
                     self.local_layout_selected_idx += 1
                 self.local_layout_buffer = self.local_layout_suggestions[self.local_layout_selected_idx]
             return
+        elif event.key in (pygame.K_UP, pygame.K_DOWN):
+            pass  # handled above
         elif event.key in (pygame.K_RETURN, pygame.K_KP_ENTER):
             self._commit_local_layout_prompt()
             return
@@ -3117,19 +3504,16 @@ class DispatcherPygameRenderer:
             self.close_local_layout_prompt()
             self.status_toast = "Local layout selection cancelled."
             return
-        elif event.key == pygame.K_BACKSPACE:
-            if event.mod & pygame.KMOD_CTRL:
-                self.local_layout_buffer = ""
-            else:
-                self.local_layout_buffer = self.local_layout_buffer[:-1]
-            self.local_layout_selected_idx = -1
-            self._update_local_layout_suggestions()
-            return
-        elif event.unicode and event.unicode.isprintable():
-            self.local_layout_buffer += event.unicode
-            self.local_layout_selected_idx = -1
-            self._update_local_layout_suggestions()
-            return
+        else:
+            new_buf, handled, changed = self._get_text_editor().handle_key(
+                event, self.local_layout_buffer, "local_layout"
+            )
+            if handled:
+                if changed:
+                    self.local_layout_buffer = new_buf
+                    self.local_layout_selected_idx = -1
+                    self._update_local_layout_suggestions()
+                return
 
     def _commit_local_layout_prompt(self):
         target_name = (self.local_layout_buffer or "").strip()
@@ -3195,6 +3579,10 @@ class DispatcherPygameRenderer:
         if br.width > 0 and br.collidepoint(mx, my):
             self._browse_local_layout()
             return True
+        ir = getattr(self, "local_layout_input_rect", pygame.Rect(0, 0, 0, 0))
+        if ir.width > 0 and ir.collidepoint(mx, my):
+            self._get_text_editor().click_in_box("local_layout", self.local_layout_buffer, mx)
+            return True
         for r, cand in getattr(self, "local_layout_suggestion_rects", []):
             if r.collidepoint(mx, my):
                 now = time.time()
@@ -3219,19 +3607,29 @@ class DispatcherPygameRenderer:
         return False
 
     def lookup_wiu_name(self, wid: Any) -> str:
-        """Looks up the WIU name from the loaded layout or live state based on WIU ID."""
+        """Looks up the WIU or Base Radio name from the loaded layout or live state."""
         if wid is None:
             return ""
-        try:
-            wid_int = int(wid)
-        except (ValueError, TypeError):
+        wid_str = str(wid).strip()
+        if not wid_str:
             return ""
+        wid_low = wid_str.lower()
+        try:
+            wid_int = int(wid_str)
+        except (ValueError, TypeError):
+            wid_int = None
 
         raw_layout = getattr(self, "raw_layout", None)
         if isinstance(raw_layout, dict):
             raw_wius = raw_layout.get("wius")
             if isinstance(raw_wius, dict):
-                entry = raw_wius.get(str(wid_int)) or raw_wius.get(wid_int)
+                entry = (
+                    (raw_wius.get(str(wid_int)) or raw_wius.get(wid_int))
+                    if wid_int is not None
+                    else None
+                )
+                if entry is None:
+                    entry = raw_wius.get(wid_str) or raw_wius.get(wid_low)
                 if isinstance(entry, str) and entry.strip():
                     return entry.strip()
                 elif isinstance(entry, dict):
@@ -3241,37 +3639,73 @@ class DispatcherPygameRenderer:
             elif isinstance(raw_wius, list):
                 for item in raw_wius:
                     if isinstance(item, dict) and "wiu_id" in item:
-                        try:
-                            if int(item["wiu_id"]) == wid_int:
-                                name = item.get("name") or item.get("label") or ""
-                                if str(name).strip():
-                                    return str(name).strip()
-                        except (ValueError, TypeError):
-                            pass
+                        matched = False
+                        if wid_int is not None:
+                            try:
+                                matched = (int(item["wiu_id"]) == wid_int)
+                            except (ValueError, TypeError):
+                                matched = False
+                        if not matched:
+                            matched = (str(item["wiu_id"]).strip().lower() == wid_low)
+                        if matched:
+                            name = item.get("name") or item.get("label") or ""
+                            if str(name).strip():
+                                return str(name).strip()
 
             for el in raw_layout.get("elements", []):
-                el_wid = el.get("wiu_id") or (el.get("radio_id") if el.get("elem_type") == "base" else None)
+                el_wid = el.get("wiu_id")
+                if el_wid is None and el.get("elem_type") == "base":
+                    el_wid = el.get("radio_id")
                 if el_wid is not None:
-                    try:
-                        if int(el_wid) == wid_int:
-                            lbl = el.get("label") or el.get("name") or ""
-                            if str(lbl).strip():
-                                return str(lbl).strip()
-                    except (ValueError, TypeError):
-                        pass
+                    matched = False
+                    if wid_int is not None:
+                        try:
+                            matched = (int(el_wid) == wid_int)
+                        except (ValueError, TypeError):
+                            matched = False
+                    if not matched:
+                        matched = (str(el_wid).strip().lower() == wid_low)
+                    if matched:
+                        lbl = el.get("label") or el.get("name") or ""
+                        if str(lbl).strip():
+                            return str(lbl).strip()
 
         state = self.current_state()
         if state and isinstance(state.get("elements"), dict):
             for el in state["elements"].values():
-                el_wid = el.get("wiu_id") or (el.get("radio_id") if el.get("elem_type") == "base" else None)
+                el_wid = el.get("wiu_id")
+                if el_wid is None and el.get("elem_type") == "base":
+                    el_wid = el.get("radio_id")
                 if el_wid is not None:
-                    try:
-                        if int(el_wid) == wid_int:
-                            lbl = el.get("label") or el.get("name") or ""
-                            if str(lbl).strip():
-                                return str(lbl).strip()
-                    except (ValueError, TypeError):
-                        pass
+                    matched = False
+                    if wid_int is not None:
+                        try:
+                            matched = (int(el_wid) == wid_int)
+                        except (ValueError, TypeError):
+                            matched = False
+                    if not matched:
+                        matched = (str(el_wid).strip().lower() == wid_low)
+                    if matched:
+                        lbl = el.get("label") or el.get("name") or ""
+                        if str(lbl).strip():
+                            return str(lbl).strip()
+        return ""
+
+    @staticmethod
+    def _lookup_ctc_layout_name(ctc_id_str: str, layout_elements: Optional[dict]) -> str:
+        """Resolves the layout-assigned element label/name matching a CTC ID."""
+        if not ctc_id_str or not isinstance(layout_elements, dict):
+            return ""
+        for eid, el in layout_elements.items():
+            if not isinstance(el, dict):
+                continue
+            spec = str(el.get("ctc_id") or "").strip()
+            if spec and ctc_id_matches(spec, ctc_id_str):
+                lbl = str(el.get("label") or el.get("name") or "").strip()
+                if lbl:
+                    return lbl
+                if eid:
+                    return str(eid)
         return ""
 
     def _seed_from_layout_dict(self, raw_layout: dict, layout_fname: str):
@@ -3308,6 +3742,7 @@ class DispatcherPygameRenderer:
         ts = raw_layout.get("train_scroller")
         ch = raw_layout.get("chat")
         ep = raw_layout.get("emp_panel")
+        slp = raw_layout.get("special_locos_panel")
         if not ch:
             for el in raw_layout.get("elements", []):
                 if isinstance(el, dict) and el.get("elem_type") == "chat":
@@ -3317,6 +3752,11 @@ class DispatcherPygameRenderer:
             for el in raw_layout.get("elements", []):
                 if isinstance(el, dict) and el.get("elem_type") == "emp_panel":
                     ep = el
+                    break
+        if not slp:
+            for el in raw_layout.get("elements", []):
+                if isinstance(el, dict) and el.get("elem_type") == "special_locos_panel":
+                    slp = el
                     break
         seeded_state = {
             "version": raw_layout.get("version", VERSION),
@@ -3331,6 +3771,8 @@ class DispatcherPygameRenderer:
             "train_scroller": None,
             "chat": None,
             "emp_panel": None,
+            "special_locos_panel": None,
+            "special_locos": None,
         }
         if sc:
             seeded_state["packet_scroller"] = {
@@ -3384,23 +3826,70 @@ class DispatcherPygameRenderer:
                 "last_status": "EMP IDLE (0 links)",
                 "entries": [],
             }
+        if slp:
+            seed_sl_entries = []
+            wl_fp = ""
+            try:
+                wl_fp = resolve_global_special_locos_filepath()
+                for cfg_sl in load_special_locos_file(wl_fp):
+                    seed_sl_entries.append({
+                        "key": cfg_sl["key"],
+                        "name": cfg_sl["name"],
+                        "color": cfg_sl.get("color", "#FFD166"),
+                        "notes": cfg_sl.get("notes", ""),
+                        "ctc_ids": list(cfg_sl.get("ctc_ids") or []),
+                        "radio_ids": list(cfg_sl.get("radio_ids") or []),
+                        "dpu_ids": list(cfg_sl.get("dpu_ids") or []),
+                        "hot_eot_ids": list(cfg_sl.get("hot_eot_ids") or []),
+                        "spotted": False,
+                        "last_seen": 0.0,
+                        "packet_count": 0,
+                        "matched_via": "",
+                        "matched_id": "",
+                        "direction": "---",
+                        "heading_compass": "",
+                        "trail": [],
+                        "location_history": [],
+                    })
+            except Exception:
+                seed_sl_entries = []
+            seeded_state["special_locos_panel"] = {
+                "id": slp.get("id", "SYS_SPECIAL_LOCOS"), "elem_type": "special_locos_panel",
+                "label": slp.get("label", "SPECIAL LOCOS"),
+                "x": slp.get("x", 0), "y": slp.get("y", 42),
+                "max_len": slp.get("max_len", slp.get("extra_info", 12)),
+                "width": slp.get("width", 640), "height": slp.get("height", 200),
+                "enabled": True,
+                "watchlist_path": wl_fp,
+                "total_watched": len(seed_sl_entries),
+                "total_spotted": 0,
+                "packets_matched": 0,
+                "entries": seed_sl_entries,
+            }
+        self._elem_change_awaiting_first_live = True
         self._record_live_state(seeded_state)
+        self._elem_change_awaiting_first_live = True
+        self._special_loco_last_pkt_count = None
         if not self._apply_saved_view():
             self.center_view_on_layout(seeded_state)
             self.has_centered_on_layout = True
         self.last_centered_layout_fname = layout_fname
 
     @staticmethod
-    def _compute_state_signature(state: dict) -> str:
+    def _compute_state_signature(state: dict, _sorted_keys: Optional[List[str]] = None) -> str:
         elems = state.get("elements", {})
         parts = []
-        for eid in sorted(elems.keys()):
+        append = parts.append
+        keys_iter = _sorted_keys if _sorted_keys is not None else sorted(elems.keys())
+        for eid in keys_iter:
             el = elems[eid]
-            parts.append(
+            ts_v = el.get("last_packet_ts", 0.0) or 0.0
+            ts_r = round(float(ts_v), 2) if ts_v else 0.0
+            append(
                 f"{eid}:{el.get('display_color')}:{el.get('state')}:"
                 f"{el.get('lamp_aspect')}:{el.get('gate_status')}:{el.get('dtmf_active')}:"
                 f"{el.get('collision_warning')}:{el.get('estimated_speed_mph')}:"
-                f"{el.get('packets_received')}:{round(float(el.get('last_packet_ts', 0.0) or 0.0), 2)}"
+                f"{el.get('packets_received')}:{ts_r}"
             )
         chat_st = state.get("chat")
         if isinstance(chat_st, dict):
@@ -3415,6 +3904,15 @@ class DispatcherPygameRenderer:
                 f"EMP:{emp_st.get('packets_received', 0)}:{emp_st.get('total_conversations', len(emp_entries))}:"
                 f"{emp_st.get('tracking_enabled', True)}:{top_e.get('conv_key', '')}:"
                 f"{top_e.get('emsg_id', '')}:{top_e.get('packet_count', 0)}"
+            )
+        sl_st = state.get("special_locos_panel")
+        if isinstance(sl_st, dict):
+            sl_entries = sl_st.get("entries") or []
+            top_sl = sl_entries[0] if sl_entries and isinstance(sl_entries[0], dict) else {}
+            parts.append(
+                f"SLP:{sl_st.get('enabled', True)}:{len(sl_entries)}:{sl_st.get('total_spotted', 0)}:"
+                f"{sl_st.get('packets_matched', 0)}:{top_sl.get('key', '')}:{top_sl.get('last_seen', 0)}:"
+                f"{top_sl.get('best_source', '')}"
             )
         return "|".join(parts)
 
@@ -3560,7 +4058,7 @@ class DispatcherPygameRenderer:
         if not hasattr(self, "_chat_font_cache"):
             self._chat_font_cache = {}
         if key not in self._chat_font_cache:
-            fnt = pygame.font.SysFont("Consolas,DejaVu Sans Mono,monospace", sz, bold=bool(bold), italic=bool(italic))
+            fnt = _safe_sysfont("Consolas,DejaVu Sans Mono,monospace", sz, bold=bool(bold), italic=bool(italic))
             fnt.set_underline(bool(underline))
             self._chat_font_cache[key] = fnt
         return self._chat_font_cache[key]
@@ -3761,6 +4259,133 @@ class DispatcherPygameRenderer:
         self._send_engine_command("CLEAR_CHAT")
         self.status_toast = "Chat: Cleared all messages"
 
+    def clear_wiu_table_cache(self, clear_packets_too: bool = False):
+        """Clears cached WIU/CTC Address Table entries locally and on the Engine."""
+        self.wiu_scroll_offset = 0
+        self.hovered_wiu_row = None
+        self.hovered_wiu_row_rect = None
+        self.wiu_table_row_rects = []
+        self.wiu_panel_wiu_id = None
+        self.wiu_panel_elem_id = None
+        self.wiu_panel_rect = pygame.Rect(0, 0, 0, 0)
+        self.ctc_panel_elem_id = None
+        self.ctc_panel_rect = pygame.Rect(0, 0, 0, 0)
+        self.wiu_timeline_scroll_y = 0
+        self.hovered_discovery_target = None
+
+        cur_st = self.current_state()
+        if isinstance(cur_st, dict):
+            at = cur_st.get("address_table")
+            if isinstance(at, dict):
+                at["wius"] = {}
+                at["total_unique_wius"] = 0
+                at["packets_received"] = 0
+                at["last_packet_ts"] = 0.0
+                at["last_status"] = "0 Active WIUs (0 pkts)"
+            cur_st["ctc_packet_history"] = {}
+            cur_st["wiu_research"] = {}
+
+        if clear_packets_too:
+            self.clear_signal_packets_cache(clear_wiu_too=False, _skip_cmd=True)
+            cmd = "CLEAR_ALL_CACHES"
+        else:
+            cmd = "CLEAR_WIU_CACHE"
+
+        resp = self._send_engine_command(cmd)
+        if resp and isinstance(resp, dict) and resp.get("ok"):
+            srv_st = resp.get("current_state")
+            if isinstance(srv_st, dict):
+                self._record_live_state(srv_st)
+            if clear_packets_too:
+                self.status_toast = f"Cleared WIU Table cache ({resp.get('cleared_wius', 0)}) & old signal packets ({resp.get('cleared_packets', 0)})"
+            else:
+                self.status_toast = f"Cleared WIU Table cache ({resp.get('cleared_wius', 0)} entries)"
+        else:
+            self.status_toast = "Cleared local WIU & Signal packet cache" if clear_packets_too else "Cleared local WIU Table cache"
+
+    def clear_signal_packets_cache(self, clear_wiu_too: bool = False, _skip_cmd: bool = False):
+        """Clears Packet Scroller entries, replay buffer history, and cached signal/packet data locally & on Engine."""
+        self.scroller_history.clear()
+        self.scroller_last_top_entry = None
+        self.scroller_scroll_offset = 0
+        self.scroller_sel_start = None
+        self.scroller_sel_end = None
+        self.scroller_selecting = False
+        for pulse_attr in ("_elem_change_pulses", "_elem_change_sigs"):
+            p_obj = getattr(self, pulse_attr, None)
+            if isinstance(p_obj, dict):
+                p_obj.clear()
+
+        cur_st = self.current_state()
+        if isinstance(cur_st, dict):
+            sc = cur_st.get("packet_scroller")
+            if isinstance(sc, dict):
+                sc["entries"] = []
+                sc["total_packets"] = 0
+                sc["total_ppm"] = 0
+                sc["channel_stats"] = {}
+                sc["packets_received"] = 0
+                sc["last_packet_ts"] = 0.0
+                sc["start_time"] = time.time()
+            cur_st["packet_cache_count"] = 0
+            cur_st["last_raw_hex"] = ""
+            elems = cur_st.get("elements")
+            if isinstance(elems, dict):
+                for el in elems.values():
+                    if not isinstance(el, dict):
+                        continue
+                    el["packets_received"] = 0
+                    el["last_packet_ts"] = 0.0
+                    el["last_raw_hex"] = ""
+                    el["avg_rssi"] = None
+                    el["last_rssi"] = None
+                    el["hw_occupied"] = False
+                    if el.get("elem_type") == "signal":
+                        el["signal_val"] = 32
+                        el["base_color"] = "GRAY"
+                        el["display_color"] = "GRAY"
+                        el["lamp_aspect"] = "gray"
+                        el["flashing"] = False
+                    elif el.get("elem_type") == "turnout":
+                        el["state"] = 0
+                        el["out_of_correspondence"] = False
+                    elif el.get("elem_type") == "base":
+                        el["packets_relayed"] = 0
+                        el["channels"] = []
+                        el["channel_details"] = {}
+            self.live_history.clear()
+            self.live_history.append(cur_st)
+            if self.paused:
+                self.paused_history = [cur_st]
+                self.paused_idx = 0
+            self.last_signature = None
+
+        if _skip_cmd:
+            return
+
+        if clear_wiu_too:
+            self.clear_wiu_table_cache(clear_packets_too=False)
+            cmd = "CLEAR_ALL_CACHES"
+        else:
+            cmd = "CLEAR_SIGNAL_PACKETS"
+
+        resp = self._send_engine_command(cmd)
+        if resp and isinstance(resp, dict) and resp.get("ok"):
+            srv_st = resp.get("current_state")
+            if isinstance(srv_st, dict):
+                self.live_history.clear()
+                self.last_signature = None
+                self._record_live_state(srv_st)
+                if self.paused:
+                    self.paused_history = list(self.live_history)
+                    self.paused_idx = max(0, len(self.paused_history) - 1)
+            if clear_wiu_too:
+                self.status_toast = f"Cleared WIU Table cache ({resp.get('cleared_wius', 0)}) & signal packets ({resp.get('cleared_packets', 0)})"
+            else:
+                self.status_toast = f"Cleared old signal data & {resp.get('cleared_packets', 0)} cached packet(s)"
+        else:
+            self.status_toast = "Cleared local signal & packet cache"
+
     def page_chat_up(self, step: Optional[int] = None):
         filtered = self.get_filtered_chat_messages()
         avail = max(1, getattr(self, "chat_avail_rows", 8))
@@ -3799,8 +4424,10 @@ class DispatcherPygameRenderer:
             self.chat_id_modal_buffers["contact_identity"] = cid
             self.chat_id_modal_buffers["contact_name"] = self.chat_identity_store.contacts.get(cid, "")
             self.chat_id_modal_active_field = "contact_name"
-        else:
-            self.chat_id_modal_active_field = "self_name" if self.chat_id_modal_buffers["self_identity"] else "self_identity"
+        self.chat_id_modal_active_field = "contact_name" if prefill_contact_id else ("self_name" if self.chat_id_modal_buffers["self_identity"] else "self_identity")
+        ed = self._get_text_editor()
+        for fk, fv in self.chat_id_modal_buffers.items():
+            ed.activate(f"chat_id_{fk}", fv, select_all=False)
         self.status_toast = "Chat Identity & Name Manager: Tab to switch fields, Enter to Save, Esc to Close"
 
     def copy_selected_scroller_packets(self):
@@ -3821,9 +4448,12 @@ class DispatcherPygameRenderer:
     def _close_research_ui(self):
         """Closes all WIU/CTC research panels, modals, and pickers when switching to Simple Monitoring mode."""
         self.wiu_timeline_open = False
+        self.wiu_timeline_rect = pygame.Rect(0, 0, 0, 0)
         self.wiu_panel_wiu_id = None
         self.wiu_panel_elem_id = None
+        self.wiu_panel_rect = pygame.Rect(0, 0, 0, 0)
         self.ctc_panel_elem_id = None
+        self.ctc_panel_rect = pygame.Rect(0, 0, 0, 0)
         self.obs_train_modal_active = False
         self.obs_train_picking_track = False
         self.obs_sig_modal_active = False
@@ -3855,7 +4485,331 @@ class DispatcherPygameRenderer:
     def toggle_research_mode(self) -> bool:
         return self.set_research_mode(not bool(getattr(self, "research_mode", False)), send_to_engine=True)
 
-    def _record_live_state(self, state: dict):
+    @staticmethod
+    def _element_change_signature(el: dict) -> Optional[Tuple[tuple, Tuple[int, int, int]]]:
+        """Return (comparable_signature, pulse_rgb) for signals and turnouts, or None."""
+        if not isinstance(el, dict):
+            return None
+        etype = el.get("elem_type")
+        if etype == "signal":
+            aspect = str(el.get("lamp_aspect") or "").lower()
+            base_col = str(el.get("base_color") or el.get("last_reported_color") or "GRAY").upper()
+            flashing = bool(el.get("flashing", False))
+            status = str(el.get("status") or "").upper()
+            sig = (aspect, base_col, flashing, status)
+            sig_palette = {
+                "GREEN": (55, 240, 115),
+                "YELLOW": (255, 215, 50),
+                "RED": (255, 70, 70),
+                "MAGENTA": (235, 90, 235),
+                "WHITE": (210, 235, 255),
+                "LUNAR": (210, 235, 255),
+                "DARK": (175, 195, 220),
+                "BLACK": (175, 195, 220),
+                "GRAY": (175, 195, 220),
+            }
+            rgb = sig_palette.get(base_col, (255, 215, 75))
+            return sig, rgb
+        if etype == "turnout":
+            sw_state = int(el.get("state", 0) or 0)
+            out_corr = bool(el.get("out_of_correspondence", False))
+            raw_sw = el.get("raw_switch_val")
+            sig = (sw_state, out_corr, raw_sw)
+            if out_corr:
+                rgb = (255, 95, 75)
+            elif sw_state == 1:
+                rgb = (255, 190, 55)
+            else:
+                rgb = (70, 225, 255)
+            return sig, rgb
+        return None
+
+    def _update_element_change_pulses(self, state: dict, now_mono: Optional[float] = None, sig_turnout_ids: Optional[tuple] = None):
+        """Track signal/turnout state changes and trigger ~3s radiating highlight pulses."""
+        if not isinstance(state, dict):
+            return
+        elems = state.get("elements")
+        if not isinstance(elems, dict):
+            return
+        if not hasattr(self, "_elem_change_sigs"):
+            self._elem_change_sigs = {}
+        if not hasattr(self, "_elem_change_pulses"):
+            self._elem_change_pulses = {}
+        cur_layout_key = getattr(self, "_elem_change_layout_key", None)
+        cur_epoch_i = getattr(self, "_elem_change_layout_epoch", None)
+        inc_epoch = state.get("_layout_epoch")
+        try:
+            inc_epoch_i = int(inc_epoch) if inc_epoch is not None else None
+        except (ValueError, TypeError):
+            inc_epoch_i = None
+        ts_now = time.monotonic() if now_mono is None else float(now_mono)
+        raw_fname = str(state.get("layout_filename") or "").strip()
+        layout_key = os.path.basename(raw_fname) if raw_fname else ""
+        if cur_layout_key is None and not self._elem_change_sigs:
+            self._elem_change_layout_key = layout_key
+            self._elem_change_layout_epoch = inc_epoch_i
+        elif (layout_key and layout_key != (cur_layout_key or "")) or (
+            inc_epoch_i is not None and cur_epoch_i is not None and inc_epoch_i != cur_epoch_i
+        ):
+            self._elem_change_layout_key = layout_key
+            self._elem_change_layout_epoch = inc_epoch_i
+            self._elem_change_sigs.clear()
+            self._elem_change_pulses.clear()
+        elif inc_epoch_i is not None and cur_epoch_i is None:
+            self._elem_change_layout_epoch = inc_epoch_i
+
+        if sig_turnout_ids is None:
+            cand_iter = elems.items()
+        else:
+            cand_iter = ((eid, elems[eid]) for eid in sig_turnout_ids if eid in elems)
+
+        if getattr(self, "_elem_change_awaiting_first_live", False):
+            self._elem_change_sigs.clear()
+            self._elem_change_pulses.clear()
+            for eid, el in cand_iter:
+                res = self._element_change_signature(el)
+                if res is not None:
+                    self._elem_change_sigs[eid] = res[0]
+            self._elem_change_awaiting_first_live = False
+            return
+
+        for eid, el in cand_iter:
+            res = self._element_change_signature(el)
+            if res is None:
+                continue
+            sig, rgb = res
+            prev = self._elem_change_sigs.get(eid)
+            if prev is None:
+                self._elem_change_sigs[eid] = sig
+            elif prev != sig:
+                self._elem_change_sigs[eid] = sig
+                self._elem_change_pulses[eid] = (ts_now, rgb)
+
+        dur = float(getattr(self, "CHANGE_PULSE_DURATION_SEC", 3.0))
+        expired = [eid for eid, (t0, _) in self._elem_change_pulses.items() if (ts_now - t0) >= dur]
+        for eid in expired:
+            del self._elem_change_pulses[eid]
+
+    def _has_active_change_pulses(self, now_mono: Optional[float] = None) -> bool:
+        """Prune expired 3s change pulses and return True if any remain active."""
+        pulses = getattr(self, "_elem_change_pulses", None)
+        if not pulses:
+            return False
+        ts_now = time.monotonic() if now_mono is None else float(now_mono)
+        dur = float(getattr(self, "CHANGE_PULSE_DURATION_SEC", 3.0))
+        expired = [eid for eid, (t0, _) in pulses.items() if (ts_now - t0) >= dur]
+        for eid in expired:
+            del pulses[eid]
+        return bool(pulses)
+
+    def _get_viewport_logical_bounds(self, pad_px: float = 220.0) -> Tuple[float, float, float, float]:
+        """Returns expanded logical viewport bounds (vis_x0, vis_y0, vis_x1, vis_y1) for fast visibility culling."""
+        s_px = max(1e-6, LOGICAL_GRID_SCALE * float(self.zoom))
+        inv_s = 1.0 / s_px
+        pad_log = max(4.0, pad_px * inv_s)
+        cx = float(self.cam_x)
+        cy = float(self.cam_y)
+        vis_x0 = (-cx) * inv_s - pad_log
+        vis_y0 = (-cy) * inv_s - pad_log
+        vis_x1 = (float(self.width) - cx) * inv_s + pad_log
+        vis_y1 = (float(self.height) - cy) * inv_s + pad_log
+        return vis_x0, vis_y0, vis_x1, vis_y1
+
+    def _get_viewer_geom_cache(self, elements: Dict[str, dict], state: Optional[dict] = None) -> dict:
+        """Builds & caches static layout geometry, spatial grid, and mast groupings per layout epoch/edit."""
+        ep = state.get("_layout_epoch") if isinstance(state, dict) else None
+        fname = state.get("layout_filename") if isinstance(state, dict) else None
+        first_k = next(iter(elements), None) if elements else None
+        prefs_obj = getattr(self, "prefs", None)
+        ovr_len = len(prefs_obj.overrides) if (prefs_obj is not None and isinstance(getattr(prefs_obj, "overrides", None), dict)) else 0
+        gkey = (
+            len(elements),
+            ep,
+            fname,
+            ovr_len,
+            int(getattr(self, "_geom_cache_ver", 0)),
+            first_k,
+        )
+        cur = getattr(self, "_viewer_geom_cache", None)
+        if cur is not None and cur[0] == gkey and getattr(self, "dragging_id", None) is None:
+            return cur[1]
+
+        track_geoms: Dict[str, tuple] = {}
+        turnout_geoms: Dict[str, tuple] = {}
+        turnout_leg_pairs: Set[Tuple[str, str]] = set()
+        spatial_grid: Dict[Tuple[int, int], List[Tuple[str, Tuple[float, float]]]] = {}
+        track_jumps: List[Tuple[str, str, float, float]] = []
+        raw_sig_groups: Dict[Tuple[Any, Any, str, str], List[str]] = {}
+        other_nodes: List[Tuple[str, str, float, float]] = []
+        panel_nodes: List[Tuple[str, str, float, float]] = []
+        gps_base_pts: List[Tuple[float, float, str]] = []
+        sig_turnout_ids: List[str] = []
+        pos_rank = {"top": 0, "middle": 1, "bottom": 2}
+        panel_types = frozenset(("ptc_datetime", "date_time", "datetime", "packet_scroller", "address_table", "train_scroller", "chat", "emp_panel", "special_locos_panel"))
+
+        for eid, el in elements.items():
+            et = el.get("elem_type")
+            g_raw = el.get("gps")
+            if isinstance(g_raw, (list, tuple)) and len(g_raw) >= 2:
+                try:
+                    gps_base_pts.append((float(g_raw[0]), float(g_raw[1]), eid))
+                except (TypeError, ValueError):
+                    pass
+            if et == "track":
+                lx, ly = self.get_elem_logical_pos(el)
+                p0, p1 = self._get_track_endpoints_logical(el)
+                min_x = min(lx, p0[0], p1[0])
+                max_x = max(lx, p0[0], p1[0])
+                min_y = min(ly, p0[1], p1[1])
+                max_y = max(ly, p0[1], p1[1])
+                nbrs = el.get("neighbors")
+                nbr_ids = tuple(nid for d_list in nbrs.values() for nid in d_list) if isinstance(nbrs, dict) else ()
+                track_geoms[eid] = (lx, ly, p0, p1, min_x, max_x, min_y, max_y, nbr_ids)
+                c0 = (int(math.floor(p0[0])), int(math.floor(p0[1])))
+                spatial_grid.setdefault(c0, []).append((eid, p0))
+                c1 = (int(math.floor(p1[0])), int(math.floor(p1[1])))
+                spatial_grid.setdefault(c1, []).append((eid, p1))
+            elif et == "turnout":
+                sig_turnout_ids.append(eid)
+                lx, ly = self.get_elem_logical_pos(el)
+                common_id = el.get("common_neighbor", "")
+                norm_id = el.get("normal_neighbor", "")
+                rev_id = el.get("reverse_neighbor", "")
+                legs = [lid for lid in (common_id, norm_id, rev_id) if lid]
+                for li in range(len(legs)):
+                    for lj in range(li + 1, len(legs)):
+                        la, lb = legs[li], legs[lj]
+                        if la != lb:
+                            turnout_leg_pairs.add((la, lb) if la < lb else (lb, la))
+                turnout_geoms[eid] = (lx, ly, common_id, norm_id, rev_id, lx - 2.0, lx + 2.0, ly - 2.0, ly + 2.0)
+            elif et == "signal":
+                sig_turnout_ids.append(eid)
+                skey = (el.get("wiu_id"), el.get("sig_bit_offset"), el.get("direction", "E"), el.get("protects_element", eid))
+                raw_sig_groups.setdefault(skey, []).append(eid)
+            else:
+                lx, ly = self.get_elem_logical_pos(el)
+                if et == "track_jump":
+                    track_jumps.append((eid, el.get("connected_element", ""), lx, ly))
+                if et in panel_types:
+                    panel_nodes.append((eid, et, lx, ly))
+                else:
+                    other_nodes.append((eid, et, lx, ly))
+
+        # Expand turnout bounds to cover leg endpoints so long turnout links are never clipped prematurely
+        for tid, (lx, ly, cid, nid, rid, _, _, _, _) in list(turnout_geoms.items()):
+            min_x, max_x, min_y, max_y = lx, lx, ly, ly
+            for leg_id in (cid, nid, rid):
+                if leg_id in track_geoms:
+                    tg = track_geoms[leg_id]
+                    min_x = min(min_x, tg[4])
+                    max_x = max(max_x, tg[5])
+                    min_y = min(min_y, tg[6])
+                    max_y = max(max_y, tg[7])
+                elif leg_id in turnout_geoms:
+                    lg = turnout_geoms[leg_id]
+                    min_x = min(min_x, lg[0])
+                    max_x = max(max_x, lg[0])
+                    min_y = min(min_y, lg[1])
+                    max_y = max(max_y, lg[1])
+            turnout_geoms[tid] = (lx, ly, cid, nid, rid, min_x, max_x, min_y, max_y)
+
+        signal_groups = []
+        for (gwiu, _, sdir, prot_id), head_ids in raw_sig_groups.items():
+            head_ids.sort(key=lambda sid: pos_rank.get(str(elements[sid].get("position", "top")).lower(), 0))
+            pts = [self.get_elem_logical_pos(elements[sid]) for sid in head_ids]
+            min_lx = min(p[0] for p in pts)
+            max_lx = max(p[0] for p in pts)
+            min_ly = min(p[1] for p in pts)
+            max_ly = max(p[1] for p in pts)
+            signal_groups.append((gwiu, sdir, prot_id, tuple(head_ids), min_lx, max_lx, min_ly, max_ly))
+
+        cache_obj = {
+            "sorted_keys": sorted(elements.keys()),
+            "order_map": {eid: idx for idx, eid in enumerate(elements.keys())},
+            "sig_turnout_ids": tuple(sig_turnout_ids),
+            "track_geoms": track_geoms,
+            "turnout_geoms": turnout_geoms,
+            "turnout_leg_pairs": turnout_leg_pairs,
+            "spatial_grid": spatial_grid,
+            "track_jumps": track_jumps,
+            "signal_groups": signal_groups,
+            "other_nodes": other_nodes,
+            "panel_nodes": panel_nodes,
+            "gps_base_pts": gps_base_pts,
+        }
+        self._viewer_geom_cache = (gkey, cache_obj)
+        return cache_obj
+
+    @staticmethod
+    def _build_special_loco_alert_pcm(sample_rate: int = 22050) -> bytes:
+        """Generates a crisp two-note attention chime (880 Hz -> 1175 Hz) as 16-bit signed mono PCM."""
+        samples = bytearray()
+        for freq, dur_sec in ((880.0, 0.095), (1174.66, 0.130)):
+            n_samp = max(1, int(sample_rate * dur_sec))
+            attack = max(1, int(sample_rate * 0.008))
+            for i in range(n_samp):
+                env = min(1.0, i / float(attack)) * math.exp(-3.2 * (i / float(n_samp)))
+                val = int(max(-32767, min(32767, 13500.0 * env * math.sin(2.0 * math.pi * freq * i / float(sample_rate)))))
+                samples.extend(struct.pack("<h", val))
+        return bytes(samples)
+
+    def _play_special_loco_alert_sound(self):
+        """Plays a non-blocking audible attention cue when a special locomotive packet arrives."""
+        if os.environ.get("SDL_AUDIODRIVER", "").lower() == "dummy":
+            return
+        try:
+            snd = getattr(self, "_special_loco_sound_obj", None)
+            if snd is None and not getattr(self, "_special_loco_sound_init_attempted", False):
+                self._special_loco_sound_init_attempted = True
+                if pygame.mixer.get_init() is None:
+                    pygame.mixer.init(frequency=22050, size=-16, channels=1, buffer=512)
+                pcm = self._build_special_loco_alert_pcm(sample_rate=22050)
+                snd = pygame.mixer.Sound(buffer=pcm)
+                snd.set_volume(0.65)
+                self._special_loco_sound_obj = snd
+            if snd is not None:
+                snd.play()
+                return
+        except Exception:
+            pass
+
+        if sys.platform.startswith("win"):
+            def _win_beep():
+                try:
+                    import winsound
+                    winsound.Beep(880, 90)
+                    winsound.Beep(1175, 130)
+                except Exception:
+                    try:
+                        import winsound
+                        winsound.MessageBeep(winsound.MB_ICONASTERISK)
+                    except Exception:
+                        pass
+            threading.Thread(target=_win_beep, daemon=True, name="SpecialLocoSoundAlert").start()
+        else:
+            try:
+                sys.stdout.write("\a")
+                sys.stdout.flush()
+            except Exception:
+                pass
+
+    def _record_live_state(self, state: dict, skip_signature: bool = False):
+        slp = state.get("special_locos_panel") if isinstance(state, dict) else None
+        if isinstance(slp, dict) and slp.get("enabled", True):
+            try:
+                cur_sl_cnt = int(slp.get("packets_matched", 0) or 0)
+            except (ValueError, TypeError):
+                cur_sl_cnt = 0
+            prev_sl_cnt = getattr(self, "_special_loco_last_pkt_count", None)
+            if prev_sl_cnt is None or cur_sl_cnt < prev_sl_cnt:
+                self._special_loco_last_pkt_count = cur_sl_cnt
+            elif cur_sl_cnt > prev_sl_cnt:
+                self._special_loco_last_pkt_count = cur_sl_cnt
+                if getattr(self, "special_loco_sound_enabled", True):
+                    now_m = time.monotonic()
+                    if (now_m - float(getattr(self, "_last_special_loco_sound_mono", 0.0) or 0.0)) >= 1.0:
+                        self._last_special_loco_sound_mono = now_m
+                        self._play_special_loco_alert_sound()
         incoming_fname = state.get("layout_filename")
         if "research_mode" in state:
             srv_rm = bool(state.get("research_mode"))
@@ -3872,7 +4826,10 @@ class DispatcherPygameRenderer:
         chat_st = state.get("chat")
         if isinstance(chat_st, dict):
             self._ingest_chat_messages_from_state(chat_st)
+        elems_map = state.get("elements") if isinstance(state, dict) else None
+        gcache = self._get_viewer_geom_cache(elems_map, state) if isinstance(elems_map, dict) and elems_map else None
         self._apply_local_temp_overrides_to_state(state)
+        self._update_element_change_pulses(state, sig_turnout_ids=(gcache["sig_turnout_ids"] if gcache else None))
         if incoming_fname and incoming_fname != self.prefs.layout_filename:
             if self.prefs.layout_filename != "default_layout.json":
                 self.save_preferences()
@@ -3890,17 +4847,39 @@ class DispatcherPygameRenderer:
                 self.center_view_on_layout(state)
                 self.has_centered_on_layout = True
 
-        sig = self._compute_state_signature(state)
         st_ts = float(state.get("timestamp") or 0.0)
         if st_ts > 0.0:
             self._last_state_engine_time = st_ts
             self._last_state_local_time = time.time()
+        if skip_signature and self.live_history:
+            self.live_history[-1] = state
+            return
+
+        sig = self._compute_state_signature(state, _sorted_keys=(gcache["sorted_keys"] if gcache else None))
         if sig == self.last_signature and self.live_history:
             self.live_history[-1] = state
             return
 
         self.last_signature = sig
         self.live_history.append(state)
+
+    def _is_why_enabled(self, state: Optional[dict] = None) -> bool:
+        if getattr(self, "_explicit_enable_why", None) is not None:
+            return bool(self._explicit_enable_why)
+        if state is None and hasattr(self, "paused") and hasattr(self, "current_state"):
+            state = self.current_state()
+        if isinstance(state, dict):
+            inf_dbg = state.get("inference_debug")
+            if isinstance(inf_dbg, dict) and inf_dbg.get("enabled") is True:
+                return True
+        return bool(getattr(self, "enable_why_feature", False))
+
+    def _get_text_editor(self) -> TextEditController:
+        te = getattr(self, "text_editor", None)
+        if te is None:
+            te = TextEditController()
+            self.text_editor = te
+        return te
 
     def current_state(self) -> Optional[dict]:
         if self.paused and self.paused_history:
@@ -4040,7 +5019,7 @@ class DispatcherPygameRenderer:
             self._elem_label_font_cache = {}
         if key not in self._elem_label_font_cache:
             self._elem_label_font_cache[key] = _CachedFont(
-                pygame.font.SysFont("Consolas,DejaVu Sans Mono,monospace", sz, bold=bold)
+                _safe_sysfont("Consolas,DejaVu Sans Mono,monospace", sz, bold=bold)
             )
         return self._elem_label_font_cache[key]
 
@@ -4113,6 +5092,39 @@ class DispatcherPygameRenderer:
             surf = font.render(text, True, color)
             cache[key] = surf
         return surf
+
+    def _find_correlated_elements_for_emp_cached(self, entry: dict, elements_map: dict, state: Optional[dict] = None) -> list:
+        """Caches EMP->element CTC correlations per layout epoch so panels avoid rescanning every frame."""
+        if not isinstance(entry, dict) or not isinstance(elements_map, dict) or not elements_map:
+            return []
+        layout_sig = (
+            state.get("_layout_epoch") if isinstance(state, dict) else None,
+            state.get("layout_filename") if isinstance(state, dict) else None,
+            len(elements_map),
+            tuple(sorted(elements_map.keys())[:4]),
+        )
+        if getattr(self, "_emp_corr_layout_sig", None) != layout_sig:
+            self._emp_corr_cache = {}
+            self._emp_corr_layout_sig = layout_sig
+        cache = getattr(self, "_emp_corr_cache", None)
+        if cache is None:
+            cache = {}
+            self._emp_corr_cache = cache
+        key = (
+            str(entry.get("from_addr") or "").strip(),
+            str(entry.get("to_addr") or "").strip(),
+            str(entry.get("src") or "").strip(),
+            str(entry.get("dst") or "").strip(),
+        )
+        matched_eids = cache.get(key)
+        if matched_eids is None:
+            if len(cache) >= 512:
+                cache.clear()
+            raw_matches = find_correlated_elements_for_emp(entry, elements_map)
+            matched_eids = tuple(eid for eid, _ in raw_matches)
+            cache[key] = matched_eids
+            return raw_matches
+        return [(eid, elements_map[eid]) for eid in matched_eids if eid in elements_map]
 
     def _is_point_visible(self, sx: int, sy: int, margin_x: int = 80, margin_y: int = 80) -> bool:
         return (-margin_x <= sx <= self.width + margin_x) and (-margin_y <= sy <= self.height + margin_y)
@@ -4187,7 +5199,7 @@ class DispatcherPygameRenderer:
 
         candidates = [
             el for el in elements.values()
-            if el.get("elem_type") not in ("packet_scroller", "address_table", "train_scroller", "chat", "emp_panel")
+            if el.get("elem_type") not in ("packet_scroller", "address_table", "train_scroller", "chat", "emp_panel", "special_locos_panel")
         ]
         if not candidates:
             candidates = list(elements.values())
@@ -4225,8 +5237,21 @@ class DispatcherPygameRenderer:
             self.emp_col_widths = self.prefs.get_emp_col_widths(
                 getattr(self, "emp_col_resize_elem_id", "SYS_EMP_PANEL") or "SYS_EMP_PANEL"
             )
+        if hasattr(self, "special_loco_col_widths"):
+            self.special_loco_col_widths = self.prefs.get_special_loco_col_widths(
+                getattr(self, "special_loco_col_resize_elem_id", "SYS_SPECIAL_LOCOS") or "SYS_SPECIAL_LOCOS"
+            )
+        if hasattr(self, "wiu_col_widths"):
+            self.wiu_col_widths = self.prefs.get_wiu_col_widths(
+                getattr(self, "wiu_col_resize_elem_id", "SYS_ADDRESS_TABLE") or "SYS_ADDRESS_TABLE"
+            )
         if hasattr(self, "emp_history_size"):
             self.emp_history_size = None
+        if hasattr(self, "train_path_history_size"):
+            self.train_path_history_size = None
+        if hasattr(self, "special_loco_history_size"):
+            self.special_loco_history_size = None
+        self._geom_cache_ver = int(getattr(self, "_geom_cache_ver", 0)) + 1
         v = self.prefs.get_view()
         if v:
             try:
@@ -4247,13 +5272,27 @@ class DispatcherPygameRenderer:
                 getattr(self, "emp_col_resize_elem_id", "SYS_EMP_PANEL") or "SYS_EMP_PANEL",
                 self.emp_col_widths,
             )
+        if getattr(self, "special_loco_col_widths", None):
+            self.prefs.set_special_loco_col_widths(
+                getattr(self, "special_loco_col_resize_elem_id", "SYS_SPECIAL_LOCOS") or "SYS_SPECIAL_LOCOS",
+                self.special_loco_col_widths,
+            )
+        if getattr(self, "wiu_col_widths", None):
+            self.prefs.set_wiu_col_widths(
+                getattr(self, "wiu_col_resize_elem_id", "SYS_ADDRESS_TABLE") or "SYS_ADDRESS_TABLE",
+                self.wiu_col_widths,
+            )
         if getattr(self, "emp_history_size", None):
             self.prefs.set_size("SYS_EMP_HISTORY", self.emp_history_size[0], self.emp_history_size[1])
+        if getattr(self, "train_path_history_size", None):
+            self.prefs.set_size("SYS_TRAIN_PATH_HISTORY", self.train_path_history_size[0], self.train_path_history_size[1])
+        if getattr(self, "special_loco_history_size", None):
+            self.prefs.set_size("SYS_SPECIAL_LOCO_HISTORY", self.special_loco_history_size[0], self.special_loco_history_size[1])
         self.prefs.save()
 
     def get_panel_base_size(self, sys_key: str, panel: dict) -> Tuple[int, int]:
-        def_w = int(panel.get("width") or (580 if sys_key == "packet_scroller" else (460 if sys_key == "chat" else (450 if sys_key == "address_table" else (640 if sys_key == "emp_panel" else 680)))))
-        def_h = int(panel.get("height") or (195 if sys_key == "packet_scroller" else (220 if sys_key == "chat" else (210 if sys_key == "emp_panel" else 165))))
+        def_w = int(panel.get("width") or (580 if sys_key == "packet_scroller" else (460 if sys_key == "chat" else (450 if sys_key == "address_table" else (640 if sys_key in ("emp_panel", "special_locos_panel") else 680)))))
+        def_h = int(panel.get("height") or (195 if sys_key == "packet_scroller" else (220 if sys_key == "chat" else (210 if sys_key == "emp_panel" else (200 if sys_key == "special_locos_panel" else 165)))))
         if sys_key == "train_scroller" and def_w < 640:
             def_w = 680
         return self.prefs.get_size(panel["id"], def_w, def_h)
@@ -4271,9 +5310,22 @@ class DispatcherPygameRenderer:
 
     def pick_element_at_screen(self, sx: int, sy: int) -> Optional[str]:
         state = self.current_state()
-        if not state: return None
+        if not state:
+            return None
 
-        for sys_key in ("packet_scroller", "address_table", "train_scroller", "chat", "emp_panel"):
+        _rev_map = {
+            "packet_scroller": "packet_scroller",
+            "address_table": "address_table",
+            "train_board": "train_scroller",
+            "chat": "chat",
+            "emp_panel": "emp_panel",
+            "special_locos_panel": "special_locos_panel",
+        }
+        _telem_order = reversed(getattr(self, "telemetry_panel_z_order", ()))
+        for pid in _telem_order:
+            sys_key = _rev_map.get(pid)
+            if not sys_key:
+                continue
             panel = state.get(sys_key)
             if panel:
                 lx, ly = self.get_elem_logical_pos(panel)
@@ -4283,80 +5335,302 @@ class DispatcherPygameRenderer:
                 if rect.collidepoint(sx, sy):
                     return panel["id"]
 
-        elements = state.get("elements", {})
-        best_id = None
-        best_dist = max(15.0, 18.0 * self.zoom)
-        mlx, mly = self.screen_to_logical(sx, sy)
-        max_log_r = best_dist / max(1e-3, LOGICAL_GRID_SCALE * self.zoom) + 0.5
-        for eid, el in elements.items():
-            etype = el.get("elem_type")
-            lx, ly = self.get_elem_logical_pos(el)
-            if etype in ("ptc_datetime", "date_time", "datetime"):
-                ex, ey = self.logical_to_screen(lx, ly)
-                ew = int((el.get("width") or 220) * self.zoom)
-                eh = int((el.get("height") or 46) * self.zoom)
-                if pygame.Rect(ex, ey, ew, eh).collidepoint(sx, sy):
-                    return eid
-                continue
-            if etype == "track":
-                half_span = max(0.5, float(el.get("length_miles", 0.5) or 0.5) * 2.0) + max_log_r
-                if abs(lx - mlx) > half_span or abs(ly - mly) > half_span:
-                    continue
-                p0, p1 = self._get_track_endpoints_logical(el)
-                s0 = self.logical_to_screen(p0[0], p0[1])
-                s1 = self.logical_to_screen(p1[0], p1[1])
-                dist = self._dist_to_segment_px(sx, sy, s0[0], s0[1], s1[0], s1[1])
-            else:
-                if abs(lx - mlx) > max_log_r or abs(ly - mly) > max_log_r:
-                    continue
-                ex, ey = self.logical_to_screen(lx, ly)
-                dist = math.hypot(sx - ex, sy - ey)
-            if dist <= best_dist:
-                best_dist = dist
-                best_id = eid
-        return best_id
+        return self.pick_layout_element_at_screen(sx, sy)
 
     def pick_layout_element_at_screen(self, sx: int, sy: int) -> Optional[str]:
         state = self.current_state()
-        if not state: return None
+        if not state:
+            return None
         elements = state.get("elements", {})
+        if not elements:
+            return None
         best_id = None
         best_dist = max(15.0, 18.0 * self.zoom)
+        best_order = -1
         mlx, mly = self.screen_to_logical(sx, sy)
         max_log_r = best_dist / max(1e-3, LOGICAL_GRID_SCALE * self.zoom) + 0.5
-        for eid, el in elements.items():
-            etype = el.get("elem_type")
-            lx, ly = self.get_elem_logical_pos(el)
+        gcache = self._get_viewer_geom_cache(elements, state)
+        sig_pts = self._drawn_signal_screen_pts
+        order_map = gcache.get("order_map") or {}
+
+        for eid, tg in gcache["track_geoms"].items():
+            if mlx < tg[4] - max_log_r or mlx > tg[5] + max_log_r or mly < tg[6] - max_log_r or mly > tg[7] + max_log_r:
+                continue
+            s0 = self.logical_to_screen(tg[2][0], tg[2][1])
+            s1 = self.logical_to_screen(tg[3][0], tg[3][1])
+            dist = self._dist_to_segment_px(sx, sy, s0[0], s0[1], s1[0], s1[1])
+            e_ord = order_map.get(eid, 0)
+            if dist < best_dist or (dist == best_dist and e_ord >= best_order):
+                best_dist = dist
+                best_id = eid
+                best_order = e_ord
+
+        for eid, tgeom in gcache["turnout_geoms"].items():
+            lx, ly = tgeom[0], tgeom[1]
+            if abs(lx - mlx) > max_log_r or abs(ly - mly) > max_log_r:
+                continue
+            ex, ey = self.logical_to_screen(lx, ly)
+            dist = math.hypot(sx - ex, sy - ey)
+            e_ord = order_map.get(eid, 0)
+            if dist < best_dist or (dist == best_dist and e_ord >= best_order):
+                best_dist = dist
+                best_id = eid
+                best_order = e_ord
+
+        for _, _, _, head_ids, g_min_x, g_max_x, g_min_y, g_max_y in gcache["signal_groups"]:
+            if mlx < g_min_x - max_log_r - 1.5 or mlx > g_max_x + max_log_r + 1.5 or mly < g_min_y - max_log_r - 1.5 or mly > g_max_y + max_log_r + 1.5:
+                continue
+            for eid in head_ids:
+                drawn_pt = sig_pts.get(eid)
+                if drawn_pt is not None:
+                    ex, ey = drawn_pt
+                else:
+                    el = elements.get(eid)
+                    if el is None:
+                        continue
+                    lx, ly = self.get_elem_logical_pos(el)
+                    ex, ey = self.logical_to_screen(lx, ly)
+                dist = math.hypot(sx - ex, sy - ey)
+                e_ord = order_map.get(eid, 0)
+                if dist < best_dist or (dist == best_dist and e_ord >= best_order):
+                    best_dist = dist
+                    best_id = eid
+                    best_order = e_ord
+
+        for eid, etype, lx, ly in gcache["other_nodes"]:
             if etype in ("ptc_datetime", "date_time", "datetime"):
+                el = elements.get(eid)
+                if el is None:
+                    continue
                 ex, ey = self.logical_to_screen(lx, ly)
                 ew = int((el.get("width") or 220) * self.zoom)
                 eh = int((el.get("height") or 46) * self.zoom)
                 if pygame.Rect(ex, ey, ew, eh).collidepoint(sx, sy):
                     return eid
                 continue
-            if etype == "track":
-                half_span = max(0.5, float(el.get("length_miles", 0.5) or 0.5) * 2.0) + max_log_r
-                if abs(lx - mlx) > half_span or abs(ly - mly) > half_span:
-                    continue
-                p0, p1 = self._get_track_endpoints_logical(el)
-                s0 = self.logical_to_screen(p0[0], p0[1])
-                s1 = self.logical_to_screen(p1[0], p1[1])
-                dist = self._dist_to_segment_px(sx, sy, s0[0], s0[1], s1[0], s1[1])
-            else:
-                if abs(lx - mlx) > max_log_r or abs(ly - mly) > max_log_r:
-                    continue
-                ex, ey = self.logical_to_screen(lx, ly)
-                dist = math.hypot(sx - ex, sy - ey)
-            if dist <= best_dist:
+            if abs(lx - mlx) > max_log_r or abs(ly - mly) > max_log_r:
+                continue
+            ex, ey = self.logical_to_screen(lx, ly)
+            dist = math.hypot(sx - ex, sy - ey)
+            e_ord = order_map.get(eid, 0)
+            if dist < best_dist or (dist == best_dist and e_ord >= best_order):
                 best_dist = dist
                 best_id = eid
+                best_order = e_ord
+
+        for eid, etype, lx, ly in gcache["panel_nodes"]:
+            if etype in ("ptc_datetime", "date_time", "datetime"):
+                el = elements.get(eid)
+                if el is None:
+                    continue
+                ex, ey = self.logical_to_screen(lx, ly)
+                ew = int((el.get("width") or 220) * self.zoom)
+                eh = int((el.get("height") or 46) * self.zoom)
+                if pygame.Rect(ex, ey, ew, eh).collidepoint(sx, sy):
+                    return eid
         return best_id
 
-    def _format_element_tooltip(self, el: dict) -> str:
+    def _resolve_research_ctc_kc_ints(self, el: dict, state: Optional[dict]) -> Tuple[Optional[int], int, Optional[int], int]:
+        """Resolves latest (k_int, k_width, c_int, c_width) for `el` from element fields or research packet history."""
+        k_int: Optional[int] = None
+        c_int: Optional[int] = None
+        k_w = int(el.get("ctc_k_width") or 128)
+        c_w = int(el.get("ctc_c_width") or 128)
+        k_hex = str(el.get("ctc_k_hex") or "").strip()
+        c_hex = str(el.get("ctc_c_hex") or "").strip()
+        if k_hex:
+            try:
+                k_int = int(k_hex, 16)
+            except ValueError:
+                k_int = None
+        if c_hex:
+            try:
+                c_int = int(c_hex, 16)
+            except ValueError:
+                c_int = None
+
+        if (k_int is None or c_int is None) and state:
+            el_cid = str(el.get("ctc_id") or "").strip()
+            eid = str(el.get("id") or "")
+            pkts = self._collect_ctc_packets_for_element(state, el, limit=35)
+            if not pkts and hasattr(self, "_ctc_panel_last_pkts"):
+                pkts = list(self._ctc_panel_last_pkts.get(f"{eid}|{el_cid.lower()}") or ())
+            for p in pkts:
+                if not isinstance(p, dict):
+                    continue
+                bhex = str(p.get("bits_hex") or "").strip()
+                if not bhex:
+                    continue
+                try:
+                    pval = int(bhex, 16)
+                except ValueError:
+                    continue
+                bw = int(p.get("bit_width") or 128)
+                kc = str(p.get("kc") or "?").strip().upper()
+                if kc == "K" and k_int is None:
+                    k_int = pval
+                    k_w = bw
+                elif kc == "C" and c_int is None:
+                    c_int = pval
+                    c_w = bw
+                elif kc not in ("K", "C"):
+                    if k_int is None:
+                        k_int = pval
+                        k_w = bw
+                    if c_int is None:
+                        c_int = pval
+                        c_w = bw
+                if k_int is not None and c_int is not None:
+                    break
+        return k_int, k_w, c_int, c_w
+
+    def _format_research_track_tooltip(self, el: dict, state: Optional[dict] = None) -> str:
+        """
+        Research-mode hover tooltip for trackside elements (`track`, `turnout`, `signal`, `crossing`):
+        shows ONLY WIU bit offset & current value, configured CTC rules, involved bit values, and total CTC expression result.
+        """
+        st = state
+        if st is None and hasattr(self, "current_state"):
+            try:
+                st = self.current_state()
+            except Exception:
+                st = None
+
+        etype = str(el.get("elem_type") or "").lower()
+        wiu_id = el.get("wiu_id")
+        wiu_bits_str: Optional[str] = None
+        if wiu_id is not None and st:
+            wdata = (((st.get("wiu_research") or {}).get("wius") or {}).get(str(wiu_id)) or {})
+            lb = wdata.get("last_bits")
+            if isinstance(lb, str) and lb:
+                wiu_bits_str = lb
+
+        def _wiu_slice(off: Optional[int], width: int) -> Optional[int]:
+            if off is None or wiu_bits_str is None:
+                return None
+            try:
+                idx = int(off)
+                if 0 <= idx and idx + width <= len(wiu_bits_str):
+                    return int(wiu_bits_str[idx:idx + width], 2)
+            except (ValueError, TypeError):
+                pass
+            return None
+
+        wiu_parts: List[str] = []
+        occ_off = el.get("occ_bit_offset")
+        occ_val = el.get("raw_occ_val")
+        if occ_val is None and occ_off is not None:
+            occ_val = _wiu_slice(occ_off, 1)
+
+        if etype == "turnout":
+            cmd_off = el.get("cmd_bit_offset")
+            cmd_val = el.get("raw_switch_val")
+            if cmd_val is None and cmd_off is not None:
+                cmd_val = _wiu_slice(cmd_off, 2)
+            if cmd_off is not None:
+                wiu_parts.append(f"WIU @{cmd_off}={cmd_val if cmd_val is not None else '--'}")
+            if occ_off is not None:
+                lbl_o = "Occ" if cmd_off is not None else "WIU"
+                wiu_parts.append(f"{lbl_o} @{occ_off}={occ_val if occ_val is not None else '--'}")
+            if not wiu_parts:
+                wiu_parts.append("WIU @None=--")
+        elif etype == "signal":
+            sig_off = el.get("sig_bit_offset")
+            sval_raw = el.get("signal_val")
+            sig_val: Optional[int] = None
+            if sval_raw is not None:
+                try:
+                    si = int(sval_raw)
+                    if 0 <= si <= 31:
+                        sig_val = si
+                except (ValueError, TypeError):
+                    sig_val = None
+            if sig_val is None and sig_off is not None:
+                sig_val = _wiu_slice(sig_off, 5)
+            if sig_off is not None:
+                wiu_parts.append(f"WIU @{sig_off}={sig_val if sig_val is not None else '--'}")
+            if occ_off is not None:
+                lbl_o = "Occ" if sig_off is not None else "WIU"
+                wiu_parts.append(f"{lbl_o} @{occ_off}={occ_val if occ_val is not None else '--'}")
+            if not wiu_parts:
+                wiu_parts.append("WIU @None=--")
+        else:
+            if occ_off is not None:
+                wiu_parts.append(f"WIU @{occ_off}={occ_val if occ_val is not None else '--'}")
+            else:
+                wiu_parts.append("WIU @None=--")
+
+        ctc_rules = str(el.get("ctc_rules") or "").strip()
+        parts = [", ".join(wiu_parts), f"CTC: {ctc_rules if ctc_rules else '(None)'}"]
+
+        if not ctc_rules:
+            parts.append("Bits: --")
+            parts.append("Result: --")
+            return " | ".join(parts)
+
+        k_int, k_w, c_int, c_w = self._resolve_research_ctc_kc_ints(el, st)
+        spec = parse_ctc_rule_bit_specs(ctc_rules)
+        lsb_left = bool(spec.get("lsb_left", True))
+        bit_entries_out: List[str] = []
+        seen_toks = set()
+        for bn, entries in (spec.get("bits") or {}).items():
+            for ent in entries:
+                tok = str(ent.get("token") or "")
+                lt = str(ent.get("letter") or "").upper()
+                key_t = (tok.upper(), lt, bn)
+                if key_t in seen_toks:
+                    continue
+                seen_toks.add(key_t)
+                if lt in ("K", "Z"):
+                    bval = (1 if ctc_bit_is_set(k_int, bn, lsb_left=lsb_left, bit_width=k_w) else 0) if k_int is not None else "-"
+                elif lt == "C":
+                    bval = (1 if ctc_bit_is_set(c_int, bn, lsb_left=lsb_left, bit_width=c_w) else 0) if c_int is not None else "-"
+                else:
+                    if k_int is not None or c_int is not None:
+                        kv = ctc_bit_is_set(k_int, bn, lsb_left=lsb_left, bit_width=k_w) if k_int is not None else False
+                        cv = ctc_bit_is_set(c_int, bn, lsb_left=lsb_left, bit_width=c_w) if c_int is not None else False
+                        bval = 1 if (kv or cv) else 0
+                    else:
+                        bval = "-"
+                bit_entries_out.append(f"{tok}={bval}")
+
+        parts.append("Bits: " + (", ".join(bit_entries_out) if bit_entries_out else "(None)"))
+
+        max_w = max(k_w, c_w, 128)
+        prim_res = evaluate_ctc_rules_optional(
+            ctc_rules,
+            active_tokens=set(),
+            ctc_rules_int=None,
+            bit_width=max_w,
+            pkt_kc=None,
+            ctc_k_int=k_int,
+            ctc_c_int=c_int,
+        )
+        oos_res = evaluate_ctc_oos_rules(
+            ctc_rules,
+            active_tokens=set(),
+            ctc_rules_int=k_int,
+            bit_width=k_w,
+            pkt_kc=("K" if k_int is not None else None),
+        )
+        if prim_res is not None and oos_res is not None:
+            res_str = f"{prim_res} (OOS={oos_res})"
+        elif prim_res is not None:
+            res_str = f"{prim_res}"
+        elif oos_res is not None:
+            res_str = f"OOS={oos_res}"
+        else:
+            res_str = "--"
+        parts.append(f"Result: {res_str}")
+        return " | ".join(parts)
+
+    def _format_element_tooltip(self, el: dict, state: Optional[dict] = None) -> str:
         if not el or not isinstance(el, dict):
             return ""
-        eid = el.get("id", "")
         etype = el.get("elem_type", "")
+        if bool(getattr(self, "research_mode", False)) and str(etype).lower() in ("track", "turnout", "signal", "crossing"):
+            return self._format_research_track_tooltip(el, state=state)
+        eid = el.get("id", "")
         lbl = el.get("label", "")
         wiu_id = el.get("wiu_id", None)
         radio_id = el.get("radio_id", None)
@@ -4398,7 +5672,138 @@ class DispatcherPygameRenderer:
             except (ValueError, TypeError):
                 parts.append(f"RSSI: {last_rssi} dBm")
 
+        if self._is_why_enabled():
+            inf_why = str(el.get("inference_why") or "").strip()
+            if inf_why:
+                parts.append(f"Why: {inf_why}")
+
         return " | ".join(parts)
+
+    def _bring_panel_to_front(self, pid: str):
+        """Promotes `pid` to the top of its panel Z-order tier so drawn order matches click/scroll/hover."""
+        if pid in self.telemetry_panel_z_order:
+            self.telemetry_panel_z_order.remove(pid)
+            self.telemetry_panel_z_order.append(pid)
+        elif pid in self.floating_panel_z_order:
+            self.floating_panel_z_order.remove(pid)
+            self.floating_panel_z_order.append(pid)
+
+    def _get_panel_rect_if_visible(self, pid: str) -> Optional[pygame.Rect]:
+        """Returns active screen bounding rect for panel `pid`, or None if closed/empty."""
+        rect = None
+        if pid == "packet_scroller":
+            rect = getattr(self, "scroller_panel_rect", None)
+        elif pid == "address_table":
+            rect = getattr(self, "addr_table_panel_rect", None)
+        elif pid == "train_board":
+            rect = getattr(self, "train_board_panel_rect", None)
+        elif pid == "chat":
+            rect = getattr(self, "chat_panel_rect", None)
+        elif pid == "special_locos_panel":
+            rect = getattr(self, "special_locos_panel_rect", None)
+        elif pid == "emp_panel":
+            rect = getattr(self, "emp_panel_rect", None)
+        elif pid == "map_inset":
+            if self.map_selected_id or self.map_selected_gps is not None:
+                rect = getattr(self, "map_inset_rect", None)
+        elif pid == "emp_history":
+            if self.emp_history_conv_key:
+                rect = getattr(self, "emp_history_rect", None)
+        elif pid == "train_path_history":
+            if self.train_path_history_key:
+                rect = getattr(self, "train_path_history_rect", None)
+        elif pid == "special_loco_history":
+            if self.special_loco_history_key:
+                rect = getattr(self, "special_loco_history_rect", None)
+        elif pid == "readonly_inspector":
+            if self.readonly_inspector_id:
+                rect = getattr(self, "inspector_rect", None)
+        elif pid == "ctc_panel":
+            if self.ctc_panel_elem_id:
+                rect = getattr(self, "ctc_panel_rect", None)
+        elif pid == "wiu_panel":
+            if self.wiu_panel_wiu_id:
+                rect = getattr(self, "wiu_panel_rect", None)
+        elif pid == "wiu_timeline":
+            if self.wiu_timeline_open:
+                rect = getattr(self, "wiu_timeline_rect", None)
+        elif pid == "inference_audit":
+            if self.inference_audit_open:
+                rect = getattr(self, "inference_audit_rect", None)
+        if rect is not None and rect.width > 0 and rect.height > 0:
+            return rect
+        return None
+
+    def _has_blocking_modal_at(self, mx: int, my: int) -> bool:
+        """Returns True when an active modal dialog or coverage overlay owns `(mx, my)`."""
+        if self.show_coverage_map and my >= 46:
+            return True
+        if (
+            getattr(self, "special_loco_modal", None)
+            or getattr(self, "banc_coverage_modal", None)
+            or self.confirm_start_over_active
+            or self.chat_id_modal_active
+            or self.train_assign_active
+        ):
+            return True
+        if self.obs_sig_modal_active:
+            mr = getattr(self, "obs_sig_modal_rect", None)
+            if mr is None or mr.width <= 0 or mr.collidepoint(mx, my):
+                return True
+        if self.obs_train_modal_active:
+            mr = getattr(self, "obs_train_modal_rect", None)
+            if mr is None or mr.width <= 0 or mr.collidepoint(mx, my):
+                return True
+        if self.local_layout_prompt_active:
+            if my >= self.height - 34:
+                return True
+            if any(r.collidepoint(mx, my) for r, _ in getattr(self, "local_layout_suggestion_rects", [])):
+                return True
+        return False
+
+    def _get_topmost_panel_at(self, mx: int, my: int, ignore_hud: bool = False) -> Optional[str]:
+        """Returns the topmost visible panel/layer ID at screen `(mx, my)`, or None if over bare canvas."""
+        if not ignore_hud and my < 46:
+            return "hud"
+        if self._has_blocking_modal_at(mx, my):
+            return "modal"
+        for pid in reversed(getattr(self, "floating_panel_z_order", ())):
+            rect = self._get_panel_rect_if_visible(pid)
+            if rect is not None and rect.collidepoint(mx, my):
+                return pid
+        for pid in reversed(getattr(self, "telemetry_panel_z_order", ())):
+            rect = self._get_panel_rect_if_visible(pid)
+            if rect is not None and rect.collidepoint(mx, my):
+                return pid
+        return None
+
+    def _is_panel_hovered_active(self, pid: str, mx: Optional[int] = None, my: Optional[int] = None) -> bool:
+        """True only if `pid` is the topmost visible panel at `(mx, my)` with no modal blocking hover."""
+        if mx is None or my is None:
+            mx, my = pygame.mouse.get_pos()
+        if self.obs_sig_modal_active or self.obs_train_modal_active:
+            return False
+        return self._get_topmost_panel_at(mx, my) == pid
+
+    @staticmethod
+    def _get_telemetry_panel_elem_id(pid: str, state: Optional[dict]) -> Optional[str]:
+        if not isinstance(state, dict):
+            return None
+        state_key_map = {
+            "packet_scroller": ("packet_scroller", "SYS_PACKET_SCROLLER"),
+            "address_table": ("address_table", "SYS_ADDRESS_TABLE"),
+            "train_board": ("train_scroller", "SYS_TRAIN_SCROLLER"),
+            "chat": ("chat", "SYS_CHAT"),
+            "emp_panel": ("emp_panel", "SYS_EMP_PANEL"),
+            "special_locos_panel": ("special_locos_panel", "SYS_SPECIAL_LOCOS"),
+        }
+        sk, fallback = state_key_map.get(pid, (None, None))
+        if not sk:
+            return None
+        obj = state.get(sk)
+        if isinstance(obj, dict) and obj.get("id"):
+            return str(obj["id"])
+        return fallback
 
     def _draw_element_hover_tooltip(self, state: Optional[dict]):
         if not state or self.show_coverage_map or self.train_assign_active:
@@ -4407,25 +5812,15 @@ class DispatcherPygameRenderer:
             return
 
         mx, my = pygame.mouse.get_pos()
+        hovered_card_r = getattr(self, "hovered_train_card_rect", None)
+        if hovered_card_r is not None and hovered_card_r.width > 0 and hovered_card_r.collidepoint(mx, my):
+            return
         hud_h = 32
         footer_h = 24
         if my < hud_h or my > self.height - footer_h:
             return
 
-        # Don't show if mouse is inside telemetry panels
-        for sys_key in ("packet_scroller", "address_table", "train_scroller", "chat", "emp_panel"):
-            panel = state.get(sys_key)
-            if panel:
-                lx, ly = self.get_elem_logical_pos(panel)
-                px, py = self.logical_to_screen(lx, ly)
-                pw, ph = self.get_panel_base_size(sys_key, panel)
-                if pygame.Rect(px, py, int(pw * self.zoom), int(ph * self.zoom)).collidepoint(mx, my):
-                    return
-
-        # Don't show if mouse is over readonly inspector or CTC bits panel
-        if getattr(self, "inspector_rect", None) and self.readonly_inspector_id and self.inspector_rect.collidepoint(mx, my):
-            return
-        if getattr(self, "ctc_panel_rect", None) and self.ctc_panel_elem_id and self.ctc_panel_rect.collidepoint(mx, my):
+        if self._get_topmost_panel_at(mx, my) is not None:
             return
 
         hov_id = self.pick_layout_element_at_screen(mx, my)
@@ -4434,14 +5829,33 @@ class DispatcherPygameRenderer:
             return
 
         el = elements[hov_id]
-        tip_txt = self._format_element_tooltip(el)
+        tip_txt = self._format_element_tooltip(el, state=state)
         if not tip_txt:
             return
 
         font = getattr(self, "font_sm_thin", self.font_sm)
-        txt_surf = font.render(tip_txt, True, (240, 245, 255))
-        tw, th = txt_surf.get_size()
         pad_x, pad_y = 6, 3
+        max_tip_w = max(200, int(self.width) - 24 - pad_x * 2)
+        txt_surf = font.render(tip_txt, True, (240, 245, 255))
+        if txt_surf.get_width() <= max_tip_w:
+            line_surfs = [txt_surf]
+        else:
+            lines: List[str] = []
+            cur_line = ""
+            for seg in tip_txt.split(" | "):
+                cand = seg if not cur_line else f"{cur_line} | {seg}"
+                if font.size(cand)[0] <= max_tip_w:
+                    cur_line = cand
+                else:
+                    if cur_line:
+                        lines.append(cur_line)
+                    cur_line = seg
+            if cur_line:
+                lines.append(cur_line)
+            line_surfs = [font.render(ln, True, (240, 245, 255)) for ln in lines] or [txt_surf]
+        tw = max(s.get_width() for s in line_surfs)
+        line_h = max(s.get_height() for s in line_surfs)
+        th = line_h * len(line_surfs) + max(0, len(line_surfs) - 1) * 2
         bw, bh = tw + pad_x * 2, th + pad_y * 2
 
         bx = mx + 14
@@ -4456,7 +5870,10 @@ class DispatcherPygameRenderer:
         tip_surf = pygame.Surface((bw, bh), pygame.SRCALPHA)
         tip_surf.fill((16, 22, 32, 225))
         pygame.draw.rect(tip_surf, (70, 115, 165, 220), (0, 0, bw, bh), 1, border_radius=4)
-        tip_surf.blit(txt_surf, (pad_x, pad_y))
+        ly_off = pad_y
+        for s_ln in line_surfs:
+            tip_surf.blit(s_ln, (pad_x, ly_off))
+            ly_off += line_h + 2
         self.screen.blit(tip_surf, (bx, by))
 
     # -----------------------------------------------------------------
@@ -4464,17 +5881,42 @@ class DispatcherPygameRenderer:
     # -----------------------------------------------------------------
     def handle_events(self) -> bool:
         events = pygame.event.get()
+        ignored_types = getattr(self, "_ignored_idle_event_types", None)
+        if ignored_types is None:
+            ignored_types = frozenset(
+                et for et in (
+                    getattr(pygame, "ACTIVEEVENT", None),
+                    getattr(pygame, "AUDIODEVICEADDED", None),
+                    getattr(pygame, "AUDIODEVICEREMOVED", None),
+                    getattr(pygame, "NOEVENT", None),
+                ) if et is not None
+            )
+            self._ignored_idle_event_types = ignored_types
+        had_visual_event = False
+        win_mgr = getattr(self, "window_state", None)
         for event in events:
+            if win_mgr is not None:
+                win_res = win_mgr.handle_event(pygame, event)
+                if win_res is not None:
+                    self.width, self.height = win_res
+                    self.screen = pygame.display.get_surface() or self.screen
+                    had_visual_event = True
+                    continue
+            if event.type not in ignored_types:
+                had_visual_event = True
             if event.type == pygame.QUIT:
                 return False
             elif event.type == pygame.VIDEORESIZE:
-                self.width, self.height = event.w, event.h
-                self.screen = pygame.display.set_mode((self.width, self.height), pygame.RESIZABLE)
+                self.width, self.height = max(640, int(event.w)), max(420, int(event.h))
+                self.screen = pygame.display.get_surface() or self.screen
             elif event.type == getattr(pygame, "DROPFILE", -1):
                 self.handle_dropped_file(getattr(event, "file", None))
             elif event.type == pygame.KEYDOWN:
                 if self.local_layout_prompt_active:
                     self._handle_local_layout_prompt_keydown(event)
+                    continue
+                elif self.special_loco_modal:
+                    self.special_loco_modal.handle_key_down(event)
                     continue
                 elif self.banc_coverage_modal:
                     if event.key in (pygame.K_ESCAPE, pygame.K_b):
@@ -4521,6 +5963,9 @@ class DispatcherPygameRenderer:
                     if not self._handle_global_keydown(event):
                         return False
             elif event.type == pygame.MOUSEWHEEL:
+                if self.special_loco_modal:
+                    self.special_loco_modal.handle_scroll(event.y)
+                    continue
                 if self.banc_coverage_modal:
                     mx, my = pygame.mouse.get_pos()
                     if hasattr(self.banc_coverage_modal, "handle_scroll"):
@@ -4532,45 +5977,92 @@ class DispatcherPygameRenderer:
                     vp = pygame.Rect(0, 46, self.width, self.height - 46)
                     self.coverage_map_view.handle_mouse_wheel(event, vp)
                     continue
+                if (
+                    self.confirm_start_over_active
+                    or self.chat_id_modal_active
+                    or self.obs_sig_modal_active
+                    or self.obs_train_modal_active
+                    or self.train_assign_active
+                    or self.local_layout_prompt_active
+                ):
+                    continue
                 mx, my = pygame.mouse.get_pos()
                 factor = 1.14 if event.y > 0 else (1.0 / 1.14)
-                if self.wiu_timeline_open and self.wiu_timeline_rect.width > 0 and self.wiu_timeline_rect.collidepoint(mx, my):
+                top_pid = self._get_topmost_panel_at(mx, my)
+                if top_pid == "inference_audit":
+                    step_rows = 3 if (pygame.key.get_mods() & pygame.KMOD_SHIFT) else 1
+                    delta_r = -step_rows if event.y > 0 else step_rows
+                    self.inference_audit_scroll = max(0, self.inference_audit_scroll + delta_r)
+                elif top_pid == "wiu_timeline":
                     self.last_scrolled_panel = "wiu_timeline"
                     step_px = 36 if not (pygame.key.get_mods() & pygame.KMOD_SHIFT) else 120
                     delta_px = -step_px if event.y > 0 else step_px
                     self.wiu_timeline_scroll_y = max(0, min(self.wiu_timeline_max_scroll_y, self.wiu_timeline_scroll_y + delta_px))
-                elif self.scroller_panel_rect.width > 0 and self.scroller_panel_rect.collidepoint(mx, my):
+                elif top_pid == "special_loco_history":
+                    if event.y != 0:
+                        step_px = 48 if (pygame.key.get_mods() & pygame.KMOD_SHIFT) else 24
+                        max_sc = max(0, int(getattr(self, "special_loco_history_max_scroll", 0) or 0))
+                        self.special_loco_history_scroll = max(0, min(max_sc, self.special_loco_history_scroll + (-step_px if event.y > 0 else step_px)))
+                elif top_pid == "emp_history":
+                    if event.y != 0:
+                        step_px = 48 if (pygame.key.get_mods() & pygame.KMOD_SHIFT) else 24
+                        max_sc = max(0, int(getattr(self, "emp_history_max_scroll", 0) or 0))
+                        self.emp_history_scroll = max(0, min(max_sc, self.emp_history_scroll + (-step_px if event.y > 0 else step_px)))
+                        self._emp_hist_anchor_key = None
+                        self._emp_hist_anchor_offset = 0
+                elif top_pid == "train_path_history":
+                    if event.y != 0:
+                        step_px = 48 if (pygame.key.get_mods() & pygame.KMOD_SHIFT) else 24
+                        max_sc = max(0, int(getattr(self, "train_path_history_max_scroll", 0) or 0))
+                        self.train_path_history_scroll = max(0, min(max_sc, self.train_path_history_scroll + (-step_px if event.y > 0 else step_px)))
+                elif top_pid == "ctc_panel":
+                    if event.y != 0:
+                        vis_r = max(1, int(getattr(self, "ctc_panel_visible_rows", 1) or 1))
+                        tot_r = max(0, int(getattr(self, "ctc_panel_total_rows", 0) or 0))
+                        step = 3 if not (pygame.key.get_mods() & pygame.KMOD_SHIFT) else vis_r
+                        max_sc = max(0, tot_r - vis_r)
+                        self.ctc_panel_scroll_offset = max(0, min(max_sc, self.ctc_panel_scroll_offset + (-step if event.y > 0 else step)))
+                elif top_pid == "wiu_panel":
+                    if event.y != 0:
+                        vis_r = max(1, int(getattr(self, "wiu_panel_visible_rows", 1) or 1))
+                        tot_r = max(0, int(getattr(self, "wiu_panel_total_rows", 0) or 0))
+                        step = 3 if not (pygame.key.get_mods() & pygame.KMOD_SHIFT) else vis_r
+                        max_sc = max(0, tot_r - vis_r)
+                        self.wiu_panel_scroll_offset = max(0, min(max_sc, self.wiu_panel_scroll_offset + (-step if event.y > 0 else step)))
+                elif top_pid == "packet_scroller":
                     self.last_scrolled_panel = "packet_scroller"
                     step = 3 if not (pygame.key.get_mods() & pygame.KMOD_SHIFT) else 10
                     delta = -step if event.y > 0 else step
                     self.scroller_scroll_offset = max(0, min(max(0, len(self.scroller_history) - 1), self.scroller_scroll_offset + delta))
-                elif self.addr_table_panel_rect.width > 0 and self.addr_table_panel_rect.collidepoint(mx, my):
+                elif top_pid == "address_table":
                     self.last_scrolled_panel = "address_table"
                     page_step = max(1, getattr(self, "addr_table_avail_rows", 10))
                     step = 3 if not (pygame.key.get_mods() & pygame.KMOD_SHIFT) else page_step
                     delta = -step if event.y > 0 else step
                     max_scroll = max(0, getattr(self, "addr_table_total_items", 0) - page_step)
                     self.wiu_scroll_offset = max(0, min(max_scroll, self.wiu_scroll_offset + delta))
-                elif self.train_board_panel_rect.width > 0 and self.train_board_panel_rect.collidepoint(mx, my):
+                elif top_pid == "train_board":
                     self.last_scrolled_panel = "train_board"
                     page_step = max(1, getattr(self, "train_board_avail_rows", 8))
                     step = 2 if not (pygame.key.get_mods() & pygame.KMOD_SHIFT) else page_step
                     delta = -step if event.y > 0 else step
                     max_scroll = max(0, getattr(self, "train_board_total_items", 0) - page_step)
                     self.train_board_scroll_offset = max(0, min(max_scroll, self.train_board_scroll_offset + delta))
-                elif self.chat_panel_rect.width > 0 and self.chat_panel_rect.collidepoint(mx, my):
+                elif top_pid == "chat":
                     self.last_scrolled_panel = "chat"
                     step = 2 if not (pygame.key.get_mods() & pygame.KMOD_SHIFT) else max(1, self.chat_avail_rows - 1)
                     if event.y > 0:
                         self.page_chat_up(step)
                     else:
                         self.page_chat_down(step)
-                elif self.emp_history_conv_key and self.emp_history_rect.width > 0 and self.emp_history_rect.collidepoint(mx, my):
-                    if event.y != 0:
-                        step_px = 48 if (pygame.key.get_mods() & pygame.KMOD_SHIFT) else 24
-                        max_sc = max(0, int(getattr(self, "emp_history_max_scroll", 0) or 0))
-                        self.emp_history_scroll = max(0, min(max_sc, self.emp_history_scroll + (-step_px if event.y > 0 else step_px)))
-                elif self.emp_panel_rect.width > 0 and self.emp_panel_rect.collidepoint(mx, my):
+                elif top_pid == "special_locos_panel":
+                    self.last_scrolled_panel = "special_locos_panel"
+                    page_step = max(1, getattr(self, "special_loco_avail_rows", 8))
+                    step = 2 if not (pygame.key.get_mods() & pygame.KMOD_SHIFT) else page_step
+                    delta = -step if event.y > 0 else step
+                    max_scroll = max(0, getattr(self, "special_loco_total_items", 0) - page_step)
+                    self.special_loco_scroll_offset = max(0, min(max_scroll, self.special_loco_scroll_offset + delta))
+                elif top_pid == "emp_panel":
                     self._handle_emp_panel_wheel(
                         mx,
                         my,
@@ -4578,14 +6070,10 @@ class DispatcherPygameRenderer:
                         event_x=int(getattr(event, "x", 0) or 0),
                         shift_down=bool(pygame.key.get_mods() & pygame.KMOD_SHIFT),
                     )
-                elif (
-                    (self.map_selected_id or self.map_selected_gps)
-                    and self.map_inset_rect.width > 0
-                    and self.map_inset_rect.collidepoint(mx, my)
-                ):
+                elif top_pid == "map_inset":
                     if event.y != 0:
                         self._adjust_map_inset_zoom(1 if event.y > 0 else -1)
-                else:
+                elif top_pid is None:
                     self.zoom_at_cursor((mx, my), factor)
             elif event.type == pygame.MOUSEBUTTONDOWN:
                 if event.button == 1 and self._handle_hud_button_click(*event.pos):
@@ -4593,6 +6081,9 @@ class DispatcherPygameRenderer:
                 if self.local_layout_prompt_active:
                     if event.button == 1 and self._handle_local_layout_prompt_mouse_down(event.pos):
                         continue
+                if self.special_loco_modal:
+                    self.special_loco_modal.handle_mouse_down(event.pos, event.button)
+                    continue
                 if self.banc_coverage_modal:
                     self.banc_coverage_modal.handle_mouse_down(event.pos, event.button)
                     continue
@@ -4627,7 +6118,7 @@ class DispatcherPygameRenderer:
                 self._handle_mouse_motion(event)
 
         pan_moved = False
-        if not self.renaming_active and not self.train_assign_active and not self.obs_train_modal_active and not self.obs_sig_modal_active and not self.chat_id_modal_active and not self.chat_active_field and not self.banc_coverage_modal and not self.local_layout_prompt_active and not self.confirm_start_over_active:
+        if not self.renaming_active and not self.train_assign_active and not self.obs_train_modal_active and not self.obs_sig_modal_active and not self.chat_id_modal_active and not self.chat_active_field and not self.banc_coverage_modal and not getattr(self, "special_loco_modal", None) and not self.local_layout_prompt_active and not self.confirm_start_over_active:
             keys = pygame.key.get_pressed()
             pan_speed = 10.0
             if keys[pygame.K_LEFT]: self.cam_x += pan_speed; pan_moved = True
@@ -4635,20 +6126,142 @@ class DispatcherPygameRenderer:
             if keys[pygame.K_UP]: self.cam_y += pan_speed; pan_moved = True
             if keys[pygame.K_DOWN]: self.cam_y -= pan_speed; pan_moved = True
 
-        self._last_events_had_activity = bool(events) or pan_moved
+        self._last_events_had_activity = had_visual_event or pan_moved
         return True
 
     def _open_train_assignment(self, trn: dict):
         self.train_assign_active = True
+        self.train_assign_trn = dict(trn) if isinstance(trn, dict) else None
         self.train_assign_trn_key = trn.get("train_key") or trn.get("train_name")
         self.train_assign_buffers["assigned_id"] = str(trn.get("assigned_id") or "")
         self.train_assign_buffers["assigned_name"] = str(trn.get("assigned_name") or "")
         self.train_assign_active_field = "assigned_id"
+        ed = self._get_text_editor()
+        ed.activate("train_assign_assigned_id", self.train_assign_buffers["assigned_id"], select_all=False)
+        ed.activate("train_assign_assigned_name", self.train_assign_buffers["assigned_name"], select_all=False)
         self.status_toast = f"Editing info for {self.train_assign_trn_key}: Tab to switch field, Enter to Save"
+
+    @staticmethod
+    def _emp_loco_match_tokens(raw_val: Any) -> Set[str]:
+        """Normalizes a loco identifier/EMP address into canonical uppercase match tokens."""
+        raw = str(raw_val or "").strip()
+        if not raw:
+            return set()
+        out: Set[str] = set()
+        low = raw.lower()
+        if low.startswith(("l.", "h.")):
+            lid, _, _ = extract_loco_from_emp_addrs(raw, "")
+            if lid:
+                out.add(re.sub(r"[^A-Za-z0-9]", "", str(lid)).upper())
+        full = re.sub(r"[^A-Za-z0-9]", "", raw).upper()
+        if full:
+            out.add(full)
+        if low.startswith(("l.", "h.")) and len(full) > 2:
+            out.add(full[1:])
+        return out
+
+    def _train_has_emp_messages(self, trn_obj: Optional[dict]) -> bool:
+        """Returns True if the given Train Board row has actual EMP messages (not just P2P loco packets)."""
+        if not isinstance(trn_obj, dict):
+            return False
+        if trn_obj.get("loco_emp_emsg") or trn_obj.get("loco_emp_summary"):
+            return True
+        tkey = str(self.train_assign_trn_key or trn_obj.get("train_key") or "").strip()
+        targets: Set[str] = set()
+        for fld in ("loco_id", "loco_raw", "assigned_id", "special_loco_key"):
+            targets.update(self._emp_loco_match_tokens(trn_obj.get(fld)))
+        if tkey.upper().startswith("LOCO-"):
+            targets.update(self._emp_loco_match_tokens(tkey[5:]))
+        sl_key = str(trn_obj.get("special_loco_key") or "").strip()
+        st = self.current_state()
+        if isinstance(st, dict):
+            emp_entries = (st.get("emp_panel") or {}).get("entries") or []
+            for erow in emp_entries:
+                if not isinstance(erow, dict):
+                    continue
+                if sl_key and str(erow.get("special_loco_key") or "").strip() == sl_key:
+                    return True
+                if not targets:
+                    continue
+                row_toks: Set[str] = set()
+                for rfld in ("loco_id", "from_addr", "to_addr", "src", "dst"):
+                    row_toks.update(self._emp_loco_match_tokens(erow.get(rfld)))
+                if targets & row_toks:
+                    return True
+        with self.emp_history_lock:
+            for ck_k, cached in self.emp_history_cache.items():
+                if not str(ck_k).upper().startswith("LOCO:"):
+                    continue
+                if not (targets & self._emp_loco_match_tokens(str(ck_k)[5:])):
+                    continue
+                pay = cached.get("payload") if isinstance(cached, dict) else None
+                if isinstance(pay, dict) and pay.get("entries"):
+                    return True
+        return False
+
+    def open_loco_emp_history(self, trn: dict):
+        """Opens the EMP Messages popup listing all EMP messages to/from a PTC/Special Locomotive."""
+        if not isinstance(trn, dict):
+            return
+        tkey = str(trn.get("train_key") or "").strip()
+        loco_id = str(
+            trn.get("loco_id")
+            or trn.get("loco_raw")
+            or trn.get("assigned_id")
+            or trn.get("special_loco_key")
+            or ""
+        ).strip()
+        if not loco_id:
+            loco_id = tkey[5:].strip() if tkey.upper().startswith("LOCO-") else str(trn.get("train_name") or tkey).strip()
+        if not loco_id:
+            return
+        loco_req = {
+            "loco_id": loco_id,
+            "train_key": tkey or f"LOCO-{loco_id}",
+            "loco_raw": trn.get("loco_raw"),
+            "ptc_id": trn.get("special_loco_key"),
+            "assigned_id": trn.get("assigned_id"),
+        }
+        self.emp_history_loco_meta = loco_req
+        ck = f"LOCO:{loco_id}"
+        self.emp_history_conv_key = ck
+        self.emp_history_scroll = 0
+        self._emp_hist_anchor_conv_key = ck
+        self._emp_hist_anchor_key = None
+        self._emp_hist_anchor_offset = 0
+        self._emp_hist_last_scroll = 0
+        pkt_cnt = int(trn.get("packets_received", 0) or 0)
+        self._request_emp_history_async(ck, packet_count=pkt_cnt, loco_req=loco_req)
+        self.status_toast = f"Showing EMP messages for {loco_id} (Esc to close)"
+
+    def open_train_path_history(self, trn: dict):
+        """Opens the Signal Path History popup for a Confirmed train."""
+        if not isinstance(trn, dict):
+            return
+        tkey = str(trn.get("train_key") or trn.get("train_name") or "").strip()
+        if not tkey:
+            return
+        self.train_path_history_key = tkey
+        self.train_path_history_trn = dict(trn)
+        self.train_path_history_scroll = 0
+        pkt_cnt = int(trn.get("signal_history_count", len(trn.get("passed_signals") or ())) or 0)
+        self._request_train_path_history_async(tkey, sig_count=pkt_cnt)
+        disp = str(trn.get("assigned_name") or trn.get("train_name") or tkey).strip()
+        self.status_toast = f"Showing Path History for {disp} (Esc to close)"
 
     def delete_train(self, train_key: str):
         if not train_key:
             return
+        tk = str(train_key).strip()
+        if getattr(self, "map_selected_train_key", None) == tk:
+            self._clear_map_selection()
+        with self.train_path_history_lock:
+            self.train_path_history_cache.pop(tk, None)
+        if getattr(self, "train_path_history_key", None) == tk:
+            self.train_path_history_key = None
+            self.train_path_history_trn = None
+            self.train_path_history_dragging = False
+            self.train_path_history_resizing = False
         self._send_engine_command(f"DELETE_TRAIN {train_key}")
         self.status_toast = f"Deleted train '{train_key}' from list"
 
@@ -4663,9 +6276,7 @@ class DispatcherPygameRenderer:
             self.emp_history_conv_key = None
             self.emp_history_dragging = False
         if self.map_selected_conv_key == ck:
-            self.map_selected_conv_key = None
-            self.map_selected_gps = None
-            self.map_selected_label = ""
+            self._clear_map_selection()
         self._send_engine_command(f"DELETE_EMP_CONVERSATION {ck}")
         cur_st = self.current_state()
         if isinstance(cur_st, dict) and isinstance(cur_st.get("emp_panel"), dict):
@@ -4693,6 +6304,8 @@ class DispatcherPygameRenderer:
         self.status_toast = f"Assigned {self.train_assign_trn_key}: ID='{aid}', Name='{aname}'"
 
     def _handle_train_assign_keydown(self, event: pygame.event.Event):
+        if self.train_assign_active_field not in ("assigned_id", "assigned_name"):
+            self.train_assign_active_field = "assigned_id"
         if event.key in (pygame.K_RETURN, pygame.K_KP_ENTER):
             self._submit_train_assignment()
         elif event.key == pygame.K_ESCAPE:
@@ -4700,22 +6313,35 @@ class DispatcherPygameRenderer:
             self.status_toast = "Train assignment cancelled"
         elif event.key == pygame.K_TAB:
             self.train_assign_active_field = "assigned_name" if self.train_assign_active_field == "assigned_id" else "assigned_id"
-        elif event.key == pygame.K_BACKSPACE:
             fld = self.train_assign_active_field
-            if event.mod & pygame.KMOD_CTRL:
-                self.train_assign_buffers[fld] = ""
-            else:
-                self.train_assign_buffers[fld] = self.train_assign_buffers.get(fld, "")[:-1]
+            self._get_text_editor().activate(f"train_assign:{fld}", self.train_assign_buffers.get(fld, ""), select_all=True)
         else:
-            if event.unicode and event.unicode.isprintable():
-                fld = self.train_assign_active_field
-                self.train_assign_buffers[fld] = self.train_assign_buffers.get(fld, "") + event.unicode
+            fld = self.train_assign_active_field
+            new_val, handled, changed = self._get_text_editor().handle_key(
+                event, self.train_assign_buffers.get(fld, ""), f"train_assign:{fld}"
+            )
+            if handled and changed:
+                self.train_assign_buffers[fld] = new_val
 
     def _handle_train_assign_mouse_down(self, event: pygame.event.Event):
         mx, my = event.pos
         if hasattr(self, "_train_assign_del_rect") and self._train_assign_del_rect.collidepoint(mx, my):
             self.delete_train(self.train_assign_trn_key)
             self.train_assign_active = False
+            return
+        if hasattr(self, "_train_assign_emp_rect") and self._train_assign_emp_rect.width > 0 and self._train_assign_emp_rect.collidepoint(mx, my):
+            trn_cur = dict(self.train_assign_trn or {})
+            if self.train_assign_trn_key and not trn_cur.get("train_key"):
+                trn_cur["train_key"] = self.train_assign_trn_key
+            self.train_assign_active = False
+            self.open_loco_emp_history(trn_cur)
+            return
+        if hasattr(self, "_train_assign_path_rect") and self._train_assign_path_rect.width > 0 and self._train_assign_path_rect.collidepoint(mx, my):
+            trn_cur = dict(self.train_assign_trn or {})
+            if self.train_assign_trn_key and not trn_cur.get("train_key"):
+                trn_cur["train_key"] = self.train_assign_trn_key
+            self.train_assign_active = False
+            self.open_train_path_history(trn_cur)
             return
         if hasattr(self, "_train_assign_save_rect") and self._train_assign_save_rect.collidepoint(mx, my):
             self._submit_train_assignment()
@@ -4726,9 +6352,11 @@ class DispatcherPygameRenderer:
             return
         if hasattr(self, "_train_assign_id_rect") and self._train_assign_id_rect.collidepoint(mx, my):
             self.train_assign_active_field = "assigned_id"
+            self._get_text_editor().click_in_box("train_assign:assigned_id", self.train_assign_buffers.get("assigned_id", ""), mx, font=self.font_sm, box_rect=self._train_assign_id_rect)
             return
         if hasattr(self, "_train_assign_name_rect") and self._train_assign_name_rect.collidepoint(mx, my):
             self.train_assign_active_field = "assigned_name"
+            self._get_text_editor().click_in_box("train_assign:assigned_name", self.train_assign_buffers.get("assigned_name", ""), mx, font=self.font_sm, box_rect=self._train_assign_name_rect)
             return
         if hasattr(self, "_train_assign_modal_rect") and not self._train_assign_modal_rect.collidepoint(mx, my):
             self.train_assign_active = False
@@ -4738,7 +6366,11 @@ class DispatcherPygameRenderer:
         overlay.fill((0, 0, 0, 150))
         self.screen.blit(overlay, (0, 0))
 
-        box_w, box_h = 460, 246
+        trn_obj = self.train_assign_trn or {}
+        has_emp_msgs = self._train_has_emp_messages(trn_obj)
+        has_path_hist = (str(trn_obj.get("status") or "") == "Confirmed") and not bool(trn_obj.get("is_rf_train", False))
+        extra_btn_count = (1 if has_emp_msgs else 0) + (1 if has_path_hist else 0)
+        box_w, box_h = (590 if extra_btn_count >= 2 else (500 if extra_btn_count == 1 else 460)), 246
         box_x = (self.width - box_w) // 2
         box_y = (self.height - box_h) // 2
         self._train_assign_modal_rect = pygame.Rect(box_x, box_y, box_w, box_h)
@@ -4756,8 +6388,12 @@ class DispatcherPygameRenderer:
         pygame.draw.rect(self.screen, (12, 16, 24), self._train_assign_id_rect, border_radius=4)
         pygame.draw.rect(self.screen, id_border, self._train_assign_id_rect, 1 if self.train_assign_active_field != "assigned_id" else 2, border_radius=4)
         id_text = self.train_assign_buffers.get("assigned_id", "")
-        cursor_id = "|" if (self.train_assign_active_field == "assigned_id" and (int(time.time() * 2) % 2 == 0)) else ""
-        self.screen.blit(self.font_sm.render(id_text + cursor_id, True, (240, 245, 255)), (box_x + 24, box_y + 70))
+        te = self._get_text_editor()
+        te.draw_text_in_box(
+            self.screen, self._train_assign_id_rect, self.font_sm, id_text,
+            "train_assign:assigned_id", is_active=(self.train_assign_active_field == "assigned_id"),
+            text_color=(240, 245, 255), text_y=box_y + 70,
+        )
 
         lbl_name = "Train Name / Symbol (e.g. BNSF 7842):"
         self.screen.blit(self.font_sm_bold.render(lbl_name, True, (170, 195, 225)), (box_x + 18, box_y + 100))
@@ -4766,8 +6402,11 @@ class DispatcherPygameRenderer:
         pygame.draw.rect(self.screen, (12, 16, 24), self._train_assign_name_rect, border_radius=4)
         pygame.draw.rect(self.screen, name_border, self._train_assign_name_rect, 1 if self.train_assign_active_field != "assigned_name" else 2, border_radius=4)
         name_text = self.train_assign_buffers.get("assigned_name", "")
-        cursor_name = "|" if (self.train_assign_active_field == "assigned_name" and (int(time.time() * 2) % 2 == 0)) else ""
-        self.screen.blit(self.font_sm.render(name_text + cursor_name, True, (240, 245, 255)), (box_x + 24, box_y + 124))
+        te.draw_text_in_box(
+            self.screen, self._train_assign_name_rect, self.font_sm, name_text,
+            "train_assign:assigned_name", is_active=(self.train_assign_active_field == "assigned_name"),
+            text_color=(240, 245, 255), text_y=box_y + 124,
+        )
 
         # Help string cleanly positioned on its own line above buttons
         hint_txt = "Tab: Switch Field   |   Enter: Save   |   Esc: Cancel"
@@ -4778,11 +6417,35 @@ class DispatcherPygameRenderer:
         btn_h = 28
 
         # Delete Train Button (left)
-        self._train_assign_del_rect = pygame.Rect(box_x + 18, btn_y, 115, btn_h)
+        self._train_assign_del_rect = pygame.Rect(box_x + 18, btn_y, 104, btn_h)
         pygame.draw.rect(self.screen, (90, 25, 25), self._train_assign_del_rect, border_radius=4)
         pygame.draw.rect(self.screen, (220, 60, 60), self._train_assign_del_rect, 1, border_radius=4)
         del_lbl = self.font_sm_bold.render("Delete Train", True, (255, 200, 200))
-        self.screen.blit(del_lbl, (self._train_assign_del_rect.x + (115 - del_lbl.get_width()) // 2, btn_y + 6))
+        self.screen.blit(del_lbl, (self._train_assign_del_rect.x + (104 - del_lbl.get_width()) // 2, btn_y + 6))
+
+        next_btn_x = box_x + 130
+        # EMP Messages Button (shown when EMP messages exist for this loco/train)
+        if has_emp_msgs:
+            self._train_assign_emp_rect = pygame.Rect(next_btn_x, btn_y, 122, btn_h)
+            emp_hov = self._train_assign_emp_rect.collidepoint(pygame.mouse.get_pos())
+            pygame.draw.rect(self.screen, (28, 86, 118) if emp_hov else (20, 62, 86), self._train_assign_emp_rect, border_radius=4)
+            pygame.draw.rect(self.screen, (0, 210, 255), self._train_assign_emp_rect, 1, border_radius=4)
+            emp_lbl = self.font_sm_bold.render("EMP Messages", True, (215, 248, 255))
+            self.screen.blit(emp_lbl, (self._train_assign_emp_rect.x + (122 - emp_lbl.get_width()) // 2, btn_y + 6))
+            next_btn_x += 130
+        else:
+            self._train_assign_emp_rect = pygame.Rect(0, 0, 0, 0)
+
+        # Path History Button (shown only for Confirmed signal-inferred trains)
+        if has_path_hist:
+            self._train_assign_path_rect = pygame.Rect(next_btn_x, btn_y, 116, btn_h)
+            path_hov = self._train_assign_path_rect.collidepoint(pygame.mouse.get_pos())
+            pygame.draw.rect(self.screen, (42, 92, 66) if path_hov else (26, 62, 46), self._train_assign_path_rect, border_radius=4)
+            pygame.draw.rect(self.screen, (85, 225, 145), self._train_assign_path_rect, 1, border_radius=4)
+            path_lbl = self.font_sm_bold.render("Path History", True, (215, 255, 232))
+            self.screen.blit(path_lbl, (self._train_assign_path_rect.x + (116 - path_lbl.get_width()) // 2, btn_y + 6))
+        else:
+            self._train_assign_path_rect = pygame.Rect(0, 0, 0, 0)
 
         # Save Button
         self._train_assign_save_rect = pygame.Rect(box_x + box_w - 195, btn_y, 90, btn_h)
@@ -4831,6 +6494,9 @@ class DispatcherPygameRenderer:
             sel_el = state["elements"][self.selected_id]
             if sel_el.get("elem_type") in ("track", "turnout"):
                 self._pick_observed_track_element(self.selected_id, sel_el)
+        ed = self._get_text_editor()
+        for fk, fv in self.obs_train_buffers.items():
+            ed.activate(f"obs_train_{fk}", fv, select_all=False)
         self.status_toast = "Add Observed Train: click any Track on layout to pick (drag title bar to move window)"
 
     def _open_update_observed_train_modal(self, ot: dict):
@@ -4848,6 +6514,9 @@ class DispatcherPygameRenderer:
             "track_id": str(ot.get("current_element_id") or ot.get("start_track_id") or ""),
             "direction": str(ot.get("direction") or "E").upper(),
         }
+        ed = self._get_text_editor()
+        for fk, fv in self.obs_train_buffers.items():
+            ed.activate(f"obs_train_{fk}", fv, select_all=False)
         self.status_toast = f"Update {ot.get('name', oid)} location: click new Track on layout (drag title bar to move)"
 
     def _pick_observed_track_element(self, elem_id: str, el: dict):
@@ -4945,15 +6614,15 @@ class DispatcherPygameRenderer:
             self.status_toast = "Observed Train dialog cancelled"
         elif event.key == pygame.K_TAB:
             self.obs_train_active_field = "track_id" if self.obs_train_active_field == "name" else "name"
-        elif event.key == pygame.K_BACKSPACE:
             fld = self.obs_train_active_field
-            if event.mod & pygame.KMOD_CTRL:
-                self.obs_train_buffers[fld] = ""
-            else:
-                self.obs_train_buffers[fld] = self.obs_train_buffers.get(fld, "")[:-1]
-        elif event.unicode and event.unicode.isprintable():
+            self._get_text_editor().activate(f"obs_train:{fld}", self.obs_train_buffers.get(fld, ""), select_all=True)
+        else:
             fld = self.obs_train_active_field
-            self.obs_train_buffers[fld] = self.obs_train_buffers.get(fld, "") + event.unicode
+            new_v, handled, changed = self._get_text_editor().handle_key(
+                event, self.obs_train_buffers.get(fld, ""), f"obs_train:{fld}"
+            )
+            if handled and changed:
+                self.obs_train_buffers[fld] = new_v
 
     def _handle_obs_train_mouse_down(self, event: pygame.event.Event):
         if event.button != 1:
@@ -4979,7 +6648,10 @@ class DispatcherPygameRenderer:
                         )
                     elif bk == "field_name":
                         self.obs_train_active_field = "name"
+                        self._get_text_editor().click_in_box("obs_train:name", self.obs_train_buffers.get("name", ""), mx, font=self.font_sm, box_rect=br)
                     elif bk == "field_track":
+                        self.obs_train_active_field = "track_id"
+                        self._get_text_editor().click_in_box("obs_train:track_id", self.obs_train_buffers.get("track_id", ""), mx, font=self.font_sm, box_rect=br)
                         self.obs_train_active_field = "track_id"
                         self.obs_train_picking_track = True
                     return
@@ -5086,8 +6758,11 @@ class DispatcherPygameRenderer:
         act_n = (self.obs_train_active_field == "name")
         pygame.draw.rect(self.screen, (11, 16, 24), r_name, border_radius=4)
         pygame.draw.rect(self.screen, (85, 230, 255) if act_n else (65, 82, 106), r_name, 2 if act_n else 1, border_radius=4)
-        ntxt = self.obs_train_buffers.get("name", "") + ("|" if (act_n and cursor_on) else "")
-        self.screen.blit(self.font_sm.render(ntxt[-34:], True, (240, 248, 255)), (r_name.x + 6, r_name.y + 4))
+        te = self._get_text_editor()
+        te.draw_text_in_box(
+            self.screen, r_name, self.font_sm, self.obs_train_buffers.get("name", ""),
+            "obs_train:name", is_active=act_n, text_color=(240, 248, 255), text_y=r_name.y + 4,
+        )
 
         # Field 2: Track Element + [Pick Track] button
         self.screen.blit(self.font_sm_bold.render("Observed Track (click track on canvas to pick):", True, (180, 205, 230)), (box_x + 12, box_y + 82))
@@ -5098,8 +6773,12 @@ class DispatcherPygameRenderer:
         act_t = (self.obs_train_active_field == "track_id")
         pygame.draw.rect(self.screen, (11, 16, 24), r_trk, border_radius=4)
         pygame.draw.rect(self.screen, (85, 230, 255) if act_t else (65, 82, 106), r_trk, 2 if act_t else 1, border_radius=4)
-        ttxt = self.obs_train_buffers.get("track_id", "") + ("|" if (act_t and cursor_on) else "")
-        self.screen.blit(self.font_sm.render(ttxt or "(click track on layout...)", True, (240, 248, 255) if ttxt else (130, 148, 170)), (r_trk.x + 6, r_trk.y + 4))
+        te.draw_text_in_box(
+            self.screen, r_trk, self.font_sm, self.obs_train_buffers.get("track_id", ""),
+            "obs_train:track_id", is_active=act_t, text_color=(240, 248, 255),
+            placeholder="(click track on layout...)", placeholder_color=(130, 148, 170),
+            text_y=r_trk.y + 4,
+        )
 
         p_bg = (26, 98, 76) if self.obs_train_picking_track else (34, 46, 66)
         p_bd = (85, 245, 195) if self.obs_train_picking_track else (85, 110, 140)
@@ -5552,13 +7231,12 @@ class DispatcherPygameRenderer:
             self.obs_sig_modal_dragging = False
             self.obs_sig_picking_signal = False
             self.status_toast = "Observed Signal dialog cancelled"
-        elif event.key == pygame.K_BACKSPACE:
-            if event.mod & pygame.KMOD_CTRL:
-                self.obs_sig_signal_id = ""
-            else:
-                self.obs_sig_signal_id = self.obs_sig_signal_id[:-1]
-        elif event.unicode and event.unicode.isprintable():
-            self.obs_sig_signal_id += event.unicode
+        else:
+            new_sid, handled, changed = self._get_text_editor().handle_key(
+                event, self.obs_sig_signal_id, "obs_sig"
+            )
+            if handled and changed:
+                self.obs_sig_signal_id = new_sid
 
     def _handle_obs_sig_mouse_down(self, event: pygame.event.Event):
         if event.button != 1:
@@ -5583,6 +7261,7 @@ class DispatcherPygameRenderer:
                         )
                     elif bk == "field_sig":
                         self.obs_sig_picking_signal = True
+                        self._get_text_editor().click_in_box("obs_sig", self.obs_sig_signal_id, mx, font=self.font_sm_thin, box_rect=br)
                     return
             for tok, lr in self.obs_sig_lamp_rects.items():
                 if lr.collidepoint(mx, my):
@@ -5715,9 +7394,17 @@ class DispatcherPygameRenderer:
         pygame.draw.rect(self.screen, (20, 32, 48), r_sig, border_radius=4)
         pygame.draw.rect(self.screen, (100, 235, 200), r_sig, 2, border_radius=4)
         pos_disp = str(self.obs_sig_position or "top").capitalize()
-        sig_disp = f"{self.obs_sig_signal_id} [{pos_disp}]" if self.obs_sig_signal_id else "(click Signal on layout or type)"
-        sig_col = (245, 252, 255) if self.obs_sig_signal_id else (120, 145, 170)
-        self.screen.blit(self.font_sm_thin.render(sig_disp[:36], True, sig_col), (r_sig.x + 6, r_sig.y + 4))
+        self._get_text_editor().draw_text_in_box(
+            self.screen, r_sig, self.font_sm_thin, self.obs_sig_signal_id,
+            "obs_sig", is_active=bool(self.obs_sig_modal_active),
+            text_color=(245, 252, 255),
+            placeholder="(click Signal on layout or type)", placeholder_color=(120, 145, 170),
+            text_y=r_sig.y + 4,
+        )
+        if self.obs_sig_signal_id:
+            pos_s = self.font_sm_thin.render(f"[{pos_disp}]", True, (130, 210, 195))
+            if r_sig.right - pos_s.get_width() - 6 > r_sig.x + 20:
+                self.screen.blit(pos_s, (r_sig.right - pos_s.get_width() - 6, r_sig.y + 4))
 
         pk_bg = (26, 112, 88) if self.obs_sig_picking_signal else (36, 48, 66)
         pk_bd = (95, 255, 210) if self.obs_sig_picking_signal else (95, 125, 155)
@@ -5869,15 +7556,6 @@ class DispatcherPygameRenderer:
                 self.chat_active_field = None
                 self.status_toast = f"Chat regex filter updated"
             return
-        if event.key == pygame.K_BACKSPACE:
-            ctrl = bool(event.mod & pygame.KMOD_CTRL)
-            if fld == "message":
-                self.chat_input_buffer = "" if ctrl else self.chat_input_buffer[:-1]
-            elif fld == "include_regex":
-                self.chat_include_regex = "" if ctrl else self.chat_include_regex[:-1]
-            elif fld == "exclude_regex":
-                self.chat_exclude_regex = "" if ctrl else self.chat_exclude_regex[:-1]
-            return
         if (event.mod & pygame.KMOD_CTRL) and event.key in (pygame.K_b, pygame.K_i, pygame.K_u):
             if fld == "message":
                 if event.key == pygame.K_b:
@@ -5887,18 +7565,26 @@ class DispatcherPygameRenderer:
                 elif event.key == pygame.K_u:
                     self.insert_chat_markup("u")
             return
-        if event.unicode and event.unicode.isprintable() and event.unicode not in ("\r", "\n", "\t"):
-            if fld == "message":
-                if len(self.chat_input_buffer) < mosfet_client.MAX_CHAT_MESSAGE_LEN:
-                    self.chat_input_buffer += event.unicode
-            elif fld == "include_regex":
-                if len(self.chat_include_regex) < MAX_CHAT_REGEX_LEN:
-                    self.chat_include_regex += event.unicode
+        if fld == "message":
+            cur_v, lim = self.chat_input_buffer, mosfet_client.MAX_CHAT_MESSAGE_LEN
+        elif fld == "include_regex":
+            cur_v, lim = self.chat_include_regex, MAX_CHAT_REGEX_LEN
+        elif fld == "exclude_regex":
+            cur_v, lim = self.chat_exclude_regex, MAX_CHAT_REGEX_LEN
+        else:
+            return
+        new_v, handled, changed = self._get_text_editor().handle_key(event, cur_v, f"chat:{fld}", max_len=lim)
+        if handled:
+            if changed:
+                if fld == "message":
+                    self.chat_input_buffer = new_v
+                elif fld == "include_regex":
+                    self.chat_include_regex = new_v
                     self.chat_scroll_offset = 0
-            elif fld == "exclude_regex":
-                if len(self.chat_exclude_regex) < MAX_CHAT_REGEX_LEN:
-                    self.chat_exclude_regex += event.unicode
+                elif fld == "exclude_regex":
+                    self.chat_exclude_regex = new_v
                     self.chat_scroll_offset = 0
+            return
 
     def _submit_chat_id_modal(self):
         self_id = self.chat_id_modal_buffers.get("self_identity", "").strip()
@@ -5922,20 +7608,21 @@ class DispatcherPygameRenderer:
         elif event.key == pygame.K_TAB:
             idx = (fields.index(fld) + 1) % len(fields) if fld in fields else 0
             self.chat_id_modal_active_field = fields[idx]
-        elif event.key == pygame.K_BACKSPACE:
-            if event.mod & pygame.KMOD_CTRL:
-                self.chat_id_modal_buffers[fld] = ""
-            else:
-                self.chat_id_modal_buffers[fld] = self.chat_id_modal_buffers.get(fld, "")[:-1]
-        elif event.unicode and event.unicode.isprintable() and event.unicode not in ("\r", "\n", "\t"):
-            if len(self.chat_id_modal_buffers.get(fld, "")) < 64:
-                self.chat_id_modal_buffers[fld] = self.chat_id_modal_buffers.get(fld, "") + event.unicode
+            nf = self.chat_id_modal_active_field
+            self._get_text_editor().activate(f"chat_id:{nf}", self.chat_id_modal_buffers.get(nf, ""), select_all=True)
+        else:
+            new_v, handled, changed = self._get_text_editor().handle_key(
+                event, self.chat_id_modal_buffers.get(fld, ""), f"chat_id:{fld}", max_len=64
+            )
+            if handled and changed:
+                self.chat_id_modal_buffers[fld] = new_v
 
     def _handle_chat_id_modal_mouse_down(self, event: pygame.event.Event):
         mx, my = event.pos
         for fld, f_rect in getattr(self, "_chat_id_modal_field_rects", {}).items():
             if f_rect.collidepoint(mx, my):
                 self.chat_id_modal_active_field = fld
+                self._get_text_editor().click_in_box(f"chat_id:{fld}", self.chat_id_modal_buffers.get(fld, ""), mx, font=self.font_sm, box_rect=f_rect)
                 return
         for c_rect, cid, cname in getattr(self, "_chat_id_modal_contact_rects", []):
             if c_rect.collidepoint(mx, my):
@@ -5997,12 +7684,15 @@ class DispatcherPygameRenderer:
         self._chat_id_modal_field_rects["self_identity"] = r_self_id
         self._chat_id_modal_field_rects["self_name"] = r_self_nm
 
+        te_cid = self._get_text_editor()
         for fk, rct in (("self_identity", r_self_id), ("self_name", r_self_nm)):
             act = (self.chat_id_modal_active_field == fk)
             pygame.draw.rect(self.screen, (12, 16, 24), rct, border_radius=4)
             pygame.draw.rect(self.screen, (80, 230, 255) if act else (65, 85, 110), rct, 2 if act else 1, border_radius=4)
-            val = self.chat_id_modal_buffers.get(fk, "") + ("|" if (act and cursor_on) else "")
-            self.screen.blit(self.font_sm.render(val[-26:], True, (245, 250, 255)), (rct.x + 6, rct.y + 6))
+            te_cid.draw_text_in_box(
+                self.screen, rct, self.font_sm, self.chat_id_modal_buffers.get(fk, ""),
+                f"chat_id:{fk}", is_active=act, text_color=(245, 250, 255), text_y=rct.y + 6,
+            )
 
         self._chat_id_modal_save_self_rect = pygame.Rect(box_x + 440, box_y + 76, 84, 26)
         pygame.draw.rect(self.screen, (30, 105, 135), self._chat_id_modal_save_self_rect, border_radius=4)
@@ -6022,8 +7712,10 @@ class DispatcherPygameRenderer:
             act = (self.chat_id_modal_active_field == fk)
             pygame.draw.rect(self.screen, (12, 16, 24), rct, border_radius=4)
             pygame.draw.rect(self.screen, (80, 230, 255) if act else (65, 85, 110), rct, 2 if act else 1, border_radius=4)
-            val = self.chat_id_modal_buffers.get(fk, "") + ("|" if (act and cursor_on) else "")
-            self.screen.blit(self.font_sm.render(val[-26:], True, (245, 250, 255)), (rct.x + 6, rct.y + 6))
+            te_cid.draw_text_in_box(
+                self.screen, rct, self.font_sm, self.chat_id_modal_buffers.get(fk, ""),
+                f"chat_id:{fk}", is_active=act, text_color=(245, 250, 255), text_y=rct.y + 6,
+            )
 
         self._chat_id_modal_save_contact_rect = pygame.Rect(box_x + 440, box_y + 134, 84, 26)
         pygame.draw.rect(self.screen, (35, 120, 70), self._chat_id_modal_save_contact_rect, border_radius=4)
@@ -6069,17 +7761,17 @@ class DispatcherPygameRenderer:
 
     def set_wiu_sort(self, sort_by: str, toggle_if_same: bool = True):
         sort_by = sort_by.lower()
-        if sort_by not in ("wiu", "rssi", "pkts"):
+        if sort_by not in ("wiu", "name", "rssi", "pkts"):
             sort_by = "wiu"
         if sort_by == self.wiu_sort_by:
             if toggle_if_same:
                 self.wiu_sort_desc = not self.wiu_sort_desc
         else:
             self.wiu_sort_by = sort_by
-            # For RSSI and Packet count, default to descending (strongest/highest first); for WIU IDs, default to ascending
+            # For RSSI and Packet count, default to descending (strongest/highest first); for WIU ID / Name, ascending
             self.wiu_sort_desc = (sort_by in ("rssi", "pkts"))
         self.wiu_scroll_offset = 0
-        lbl = {"wiu": "WIU ID", "rssi": "Average RSSI", "pkts": "Packet Count"}.get(self.wiu_sort_by, self.wiu_sort_by.upper())
+        lbl = {"wiu": "ID", "name": "Layout Name", "rssi": "Average RSSI", "pkts": "Packet Count"}.get(self.wiu_sort_by, self.wiu_sort_by.upper())
         dir_lbl = "descending" if self.wiu_sort_desc else "ascending"
         self.status_toast = f"WIU Table: Sorted by {lbl} ({dir_lbl})"
 
@@ -6099,27 +7791,27 @@ class DispatcherPygameRenderer:
         elif event.key == pygame.K_ESCAPE:
             self.renaming_active = False
             self.status_toast = "Rename cancelled"
-        elif event.key == pygame.K_BACKSPACE:
-            if event.mod & pygame.KMOD_CTRL:
-                self.rename_buffer = ""
-            else:
-                self.rename_buffer = self.rename_buffer[:-1]
         else:
-            if event.unicode and event.unicode.isprintable():
-                self.rename_buffer += event.unicode
+            new_r, handled, changed = self._get_text_editor().handle_key(event, self.rename_buffer, "rename")
+            if handled and changed:
+                self.rename_buffer = new_r
 
     def _open_inspector_for(self, elem_id: str, pos: Tuple[int, int]):
         self.readonly_inspector_id = elem_id
         self.inspector_pos = pos
+        self._bring_panel_to_front("readonly_inspector")
         self.inspector_active_field = None
         self.inspector_edit_buffers.clear()
         state = self.current_state()
         target = self._lookup_any_element(state, elem_id) if state else None
         if target:
+            ed = self._get_text_editor()
             for k in ("wiu_id", "occ_bit_offset", "cmd_bit_offset", "sig_bit_offset", "ctc_id", "ctc_rules"):
                 if k in target:
                     v = target.get(k)
-                    self.inspector_edit_buffers[k] = str(v) if v is not None else ""
+                    buf_v = str(v) if v is not None else ""
+                    self.inspector_edit_buffers[k] = buf_v
+                    ed.activate(f"inspector_{k}", buf_v, select_all=False)
 
     def _apply_inspector_temp_overrides(self):
         eid = self.readonly_inspector_id
@@ -6146,6 +7838,7 @@ class DispatcherPygameRenderer:
         state = self.current_state()
         if state:
             self._apply_local_temp_overrides_to_state(state)
+        self._update_element_change_pulses(state)
         self._send_temp_override_to_engine("SET_TEMP_OVERRIDE", {"id": eid, **ovr})
         self.inspector_active_field = None
         self.status_toast = f"Applied temporary WIU/Bit/CTC overrides for '{eid}' (session-only, lost on exit)."
@@ -6180,28 +7873,15 @@ class DispatcherPygameRenderer:
             if keys and fld in keys:
                 idx = (keys.index(fld) + 1) % len(keys)
                 self.inspector_active_field = keys[idx]
-        elif event.key == pygame.K_BACKSPACE:
-            if event.mod & pygame.KMOD_CTRL:
-                self.inspector_edit_buffers[fld] = ""
-            else:
-                self.inspector_edit_buffers[fld] = self.inspector_edit_buffers.get(fld, "")[:-1]
-        elif is_text_fld and (event.mod & pygame.KMOD_CTRL) and event.key == pygame.K_v:
-            try:
-                import tkinter as tk
-                r = tk.Tk()
-                r.withdraw()
-                clip = r.clipboard_get()
-                r.destroy()
-                if clip:
-                    clean = "".join(ch for ch in str(clip) if ch.isprintable())
-                    self.inspector_edit_buffers[fld] = self.inspector_edit_buffers.get(fld, "") + clean
-            except Exception:
-                pass
-        elif is_text_fld:
-            if event.unicode and event.unicode.isprintable():
-                self.inspector_edit_buffers[fld] = self.inspector_edit_buffers.get(fld, "") + event.unicode
-        elif event.unicode and (event.unicode.isdigit() or event.unicode in "-"):
-            self.inspector_edit_buffers[fld] = self.inspector_edit_buffers.get(fld, "") + event.unicode
+                nf = self.inspector_active_field
+                self._get_text_editor().activate(f"insp:{nf}", self.inspector_edit_buffers.get(nf, ""), select_all=True)
+        else:
+            cfilter = None if is_text_fld else (lambda ch: ch.isdigit() or ch == "-")
+            new_v, handled, changed = self._get_text_editor().handle_key(
+                event, self.inspector_edit_buffers.get(fld, ""), f"insp:{fld}", char_filter=cfilter
+            )
+            if handled and changed:
+                self.inspector_edit_buffers[fld] = new_v
 
     def _handle_global_keydown(self, event: pygame.event.Event) -> bool:
         if event.key == pygame.K_b:
@@ -6234,11 +7914,13 @@ class DispatcherPygameRenderer:
             if self.ctc_panel_elem_id:
                 self.ctc_panel_elem_id = None
                 self.ctc_panel_dragging = False
+                self.ctc_panel_resizing = False
                 closed_any = True
             if self.wiu_panel_wiu_id:
                 self.wiu_panel_wiu_id = None
                 self.wiu_panel_elem_id = None
                 self.wiu_panel_dragging = False
+                self.wiu_panel_resizing = False
                 closed_any = True
             if self.wiu_timeline_open:
                 self.wiu_timeline_open = False
@@ -6248,11 +7930,18 @@ class DispatcherPygameRenderer:
                 self.emp_history_conv_key = None
                 self.emp_history_dragging = False
                 closed_any = True
+            if self.train_path_history_key:
+                self.train_path_history_key = None
+                self.train_path_history_dragging = False
+                self.train_path_history_resizing = False
+                closed_any = True
+            if self.special_loco_history_key:
+                self.special_loco_history_key = None
+                self.special_loco_history_dragging = False
+                self.special_loco_history_resizing = False
+                closed_any = True
             if self.map_selected_id or self.map_selected_gps:
-                self.map_selected_id = None
-                self.map_selected_gps = None
-                self.map_selected_label = ""
-                self.map_selected_conv_key = None
+                self._clear_map_selection()
                 closed_any = True
             if self.scroller_sel_start is not None or self.scroller_sel_end is not None:
                 self.scroller_sel_start = None
@@ -6284,6 +7973,8 @@ class DispatcherPygameRenderer:
                 self.status_toast = "Simple Monitoring Mode: click [Mode: Monitor] (or F2) to enable WIU/CTC Research Mode"
                 return True
             self.wiu_timeline_open = not self.wiu_timeline_open
+            if self.wiu_timeline_open:
+                self._bring_panel_to_front("wiu_timeline")
             self.status_toast = (
                 "WIU/CTC Activity Timeline opened (click any WIU row to inspect bits, T/Esc to close)"
                 if self.wiu_timeline_open else "WIU/CTC Activity Timeline closed"
@@ -6422,6 +8113,21 @@ class DispatcherPygameRenderer:
         elif event.key == pygame.K_w and not self.train_assign_active and not self.renaming_active:
             self.cycle_wiu_sort()
             return True
+        elif event.key == pygame.K_i and not self.train_assign_active and not self.renaming_active:
+            if not self._is_why_enabled():
+                return True
+            if event.mod & pygame.KMOD_SHIFT:
+                self.inference_audit_open = not self.inference_audit_open
+                if self.inference_audit_open:
+                    self._bring_panel_to_front("inference_audit")
+                self.status_toast = f"Inference Audit Log {'OPENED' if self.inference_audit_open else 'CLOSED'}"
+            else:
+                self.show_inference_debug = not self.show_inference_debug
+                self.inference_audit_open = self.show_inference_debug
+                if self.inference_audit_open:
+                    self._bring_panel_to_front("inference_audit")
+                self.status_toast = f"Inference Debug & Why Overlay {'ENABLED' if self.show_inference_debug else 'DISABLED'}"
+            return True
         elif event.key == pygame.K_n and self.edit_mode and self.selected_id:
             self._begin_rename(self.selected_id)
         return True
@@ -6433,6 +8139,7 @@ class DispatcherPygameRenderer:
         if not el: return
         self.renaming_active = True
         self.rename_buffer = self.get_elem_label(el)
+        self._get_text_editor().activate("rename", self.rename_buffer, select_all=False)
         self.status_toast = f"Renaming {elem_id}: Type new name, Enter to save, Ctrl+BS to clear"
 
     def _handle_hud_button_click(self, mx: int, my: int) -> bool:
@@ -6481,227 +8188,462 @@ class DispatcherPygameRenderer:
                 self.toggle_local_layout_prompt()
             elif btn_name == "toggle_research_mode":
                 self.toggle_research_mode()
+            elif btn_name == "inference_debug":
+                if not self._is_why_enabled():
+                    return True
+                if pygame.key.get_mods() & pygame.KMOD_SHIFT:
+                    self.inference_audit_open = not self.inference_audit_open
+                    if self.inference_audit_open:
+                        self._bring_panel_to_front("inference_audit")
+                    self.status_toast = f"Inference Audit Log {'OPENED' if self.inference_audit_open else 'CLOSED'}"
+                else:
+                    self.show_inference_debug = not self.show_inference_debug
+                    self.inference_audit_open = self.show_inference_debug
+                    if self.inference_audit_open:
+                        self._bring_panel_to_front("inference_audit")
+                    self.status_toast = f"Inference Debug & Why Overlay {'ENABLED' if self.show_inference_debug else 'DISABLED'}"
             return True
         return False
 
-    def _handle_mouse_down(self, event: pygame.event.Event):
-        mx, my = event.pos
-        if event.button == 1 and self._handle_hud_button_click(mx, my):
-            return
-        if self.show_coverage_map and my >= 46:
-            consumed = self.coverage_map_view.handle_mouse_down(event, 46)
-            if getattr(self.coverage_map_view, "request_close", False):
-                self.show_coverage_map = False
-                self.coverage_map_view.request_close = False
-                self.status_toast = "Coverage Map closed"
-            if consumed:
-                return
-        if event.button == 1:
-            if self.wiu_timeline_open and self.wiu_timeline_rect.width > 0:
-                if self.wiu_timeline_close_rect.collidepoint(mx, my):
-                    self.wiu_timeline_open = False
-                    self.wiu_timeline_dragging = False
-                    self.wiu_timeline_resizing = False
-                    self.wiu_timeline_scrollbar_dragging = False
-                    return
-                if self.wiu_timeline_resize_rect.width > 0 and self.wiu_timeline_resize_rect.collidepoint(mx, my):
-                    self.wiu_timeline_resizing = True
-                    self.wiu_timeline_resize_start_mouse = (mx, my)
-                    self.wiu_timeline_resize_start_size = (self.wiu_timeline_rect.width, self.wiu_timeline_rect.height)
-                    return
-                if self.wiu_timeline_scrollbar_track_rect.width > 0 and self.wiu_timeline_scrollbar_track_rect.collidepoint(mx, my):
-                    if self.wiu_timeline_scrollbar_thumb_rect.collidepoint(mx, my):
-                        self.wiu_timeline_scrollbar_dragging = True
-                        self.wiu_timeline_scrollbar_drag_offset = my - self.wiu_timeline_scrollbar_thumb_rect.y
-                    else:
-                        tr = self.wiu_timeline_scrollbar_track_rect
-                        th = max(1, self.wiu_timeline_scrollbar_thumb_rect.height)
-                        usable = max(1, tr.height - th)
-                        frac = max(0.0, min(1.0, (my - tr.y - th // 2) / float(usable)))
-                        self.wiu_timeline_scroll_y = int(round(frac * self.wiu_timeline_max_scroll_y))
-                        self.wiu_timeline_scrollbar_dragging = True
-                        self.wiu_timeline_scrollbar_drag_offset = th // 2
-                    return
-                if self.wiu_timeline_filter_rect.width > 0 and self.wiu_timeline_filter_rect.collidepoint(mx, my):
-                    self.wiu_timeline_rr_filter = not self.wiu_timeline_rr_filter
-                    self.wiu_timeline_scroll_y = 0
-                    self.status_toast = (
-                        "Timeline Events Filter ON: showing WIU/CTC packets matching observed trains' RR & SubDiv"
-                        if self.wiu_timeline_rr_filter else "Timeline Events Filter OFF: showing all WIU/CTC packets"
-                    )
-                    return
-                if self.wiu_timeline_obs_rect.width > 0 and self.wiu_timeline_obs_rect.collidepoint(mx, my):
-                    self.wiu_timeline_mode = "observed" if self.wiu_timeline_mode != "observed" else "timeline"
-                    self.wiu_timeline_scroll_y = 0
-                    self.status_toast = (
-                        "Observed Trains Discovery View (filtered by Track RR & Subdivision)"
-                        if self.wiu_timeline_mode == "observed" else "WIU / CTC Activity Change Timeline"
-                    )
-                    return
-                if self.wiu_timeline_mode_rect.width > 0 and self.wiu_timeline_mode_rect.collidepoint(mx, my):
-                    self.wiu_timeline_mode = "corridor" if self.wiu_timeline_mode != "corridor" else "timeline"
-                    self.wiu_timeline_scroll_y = 0
-                    self.status_toast = (
-                        "WIU Corridor Sequence View (inferred physical track order from single-SDR train waves)"
-                        if self.wiu_timeline_mode == "corridor" else "WIU / CTC Activity Change Timeline"
-                    )
-                    return
-                if self.wiu_timeline_export_rect.width > 0 and self.wiu_timeline_export_rect.collidepoint(mx, my):
-                    self._export_wiu_discovery_from_engine()
-                    return
-                if self.wiu_timeline_reset_rect.width > 0 and self.wiu_timeline_reset_rect.collidepoint(mx, my):
-                    self.confirm_start_over_active = True
-                    self.status_toast = "Confirm Start Over: revert to original layout and discard all discovery data?"
-                    return
-                for ap_rect, ap_info in getattr(self, "wiu_timeline_apply_rr_rects", []):
-                    if ap_rect.collidepoint(mx, my):
-                        self._apply_inferred_rr_subdiv_to_track(ap_info)
-                        return
-                for act_rect, act_info in getattr(self, "wiu_timeline_action_rects", []):
-                    if act_rect.collidepoint(mx, my):
-                        self._handle_wiu_timeline_action(act_info)
-                        return
-                for r_rect, ev_info in self.wiu_timeline_row_rects:
-                    if r_rect.collidepoint(mx, my):
-                        if ev_info.get("kind") == "WIU" and ev_info.get("id"):
-                            self._open_wiu_research_for(str(ev_info["id"]), elem_id=None)
-                        return
-                if self.wiu_timeline_rect.collidepoint(mx, my):
-                    self.wiu_timeline_dragging = True
-                    self.wiu_timeline_drag_offset = (self.wiu_timeline_rect.x - mx, self.wiu_timeline_rect.y - my)
-                    return
+    def _handle_topmost_panel_mouse_down(self, top_pid: str, event: pygame.event.Event, mx: int, my: int) -> bool:
+        """Route mouse-down strictly to the single topmost panel under (mx, my)."""
+        self._bring_panel_to_front(top_pid)
 
-            if self.wiu_panel_wiu_id and self.wiu_panel_rect.width > 0:
-                if self.wiu_panel_close_rect.collidepoint(mx, my):
-                    self.wiu_panel_wiu_id = None
-                    self.wiu_panel_elem_id = None
-                    self.wiu_panel_dragging = False
-                    return
-                if self.wiu_panel_timeline_rect.width > 0 and self.wiu_panel_timeline_rect.collidepoint(mx, my):
-                    self.wiu_timeline_open = not self.wiu_timeline_open
-                    return
-                if self.wiu_panel_export_rect.width > 0 and self.wiu_panel_export_rect.collidepoint(mx, my):
-                    self._export_wiu_discovery_from_engine()
-                    return
-                if self.wiu_panel_try_rect.width > 0 and self.wiu_panel_try_rect.collidepoint(mx, my):
-                    self._apply_wiu_panel_probe_override()
-                    return
-                for lk_key, lk_rect in self.wiu_panel_lock_btn_rects.items():
-                    if lk_rect.width > 0 and lk_rect.collidepoint(mx, my):
-                        self._toggle_wiu_lock_field(lk_key)
-                        return
-                for b_idx, b_rect in self.wiu_panel_bit_rects:
-                    if b_rect.collidepoint(mx, my):
-                        self.wiu_panel_probe_bit = b_idx
-                        self.status_toast = f"WIU {self.wiu_panel_wiu_id}: pinned probe at bit offset {b_idx}"
-                        return
-                if self.wiu_panel_rect.collidepoint(mx, my):
-                    self.wiu_panel_dragging = True
-                    self.wiu_panel_drag_offset = (self.wiu_panel_rect.x - mx, self.wiu_panel_rect.y - my)
-                    return
+        if top_pid == "inference_audit":
+            if event.button != 1:
+                return True
+            if self.inference_audit_close_rect.width > 0 and self.inference_audit_close_rect.collidepoint(mx, my):
+                self.inference_audit_open = False
+                return True
+            for fk, frect in self.inference_audit_filter_rects.items():
+                if frect.width > 0 and frect.collidepoint(mx, my):
+                    self.inference_audit_filter = fk
+                    self.inference_audit_scroll = 0
+                    return True
+            for rrect, entry in self.inference_audit_row_rects:
+                if rrect.collidepoint(mx, my):
+                    target_id = str(entry.get("signal_id") or entry.get("element_id") or "").strip()
+                    if target_id:
+                        self.selected_id = target_id
+                        st_cur = self.current_state()
+                        el_tgt = (st_cur.get("elements") or {}).get(target_id) if isinstance(st_cur, dict) else None
+                        if el_tgt:
+                            lx, ly = self.get_elem_logical_pos(el_tgt)
+                            s_scale = LOGICAL_GRID_SCALE * self.zoom
+                            self.cam_x = self.width * 0.5 - float(lx) * s_scale
+                            self.cam_y = self.height * 0.5 - float(ly) * s_scale
+                        self.status_toast = f"Focused {target_id}: {entry.get('summary') or entry.get('reason_code') or ''}"
+                    return True
+            return True
 
-            if self.emp_history_conv_key and self.emp_history_rect.width > 0 and event.button in (1, 3):
-                if self.emp_history_close_rect.width > 0 and self.emp_history_close_rect.collidepoint(mx, my):
-                    self.emp_history_conv_key = None
-                    self.emp_history_dragging = False
-                    self.emp_history_resizing = False
-                    return
-                if event.button == 1 and self.emp_history_resize_rect.width > 0 and self.emp_history_resize_rect.collidepoint(mx, my):
-                    self.emp_history_resizing = True
-                    self.emp_history_resize_start_mouse = (mx, my)
-                    self.emp_history_resize_start_size = (self.emp_history_rect.width, self.emp_history_rect.height)
-                    self.status_toast = "Resizing EMP Link History popup (drag corner)..."
-                    return
-                for h_rect, h_entry in getattr(self, "emp_history_row_rects", []):
-                    if h_rect.collidepoint(mx, my):
-                        if h_entry.get("lat") is not None and h_entry.get("lon") is not None:
-                            try:
-                                la = float(h_entry["lat"])
-                                lo = float(h_entry["lon"])
-                                self.map_selected_id = None
-                                self.map_selected_conv_key = None
-                                self.map_selected_gps = (la, lo)
-                                self.map_selected_label = f"E{h_entry.get('emsg_id', '')} hist ({la:.5f}, {lo:.5f})"
-                                self.status_toast = f"Showing historical GPS for E{h_entry.get('emsg_id', '')} ({la:.5f}, {lo:.5f})"
-                            except (ValueError, TypeError):
-                                pass
-                        return
-                if self.emp_history_rect.collidepoint(mx, my):
-                    self.emp_history_dragging = True
-                    self.emp_history_drag_offset = (self.emp_history_rect.x - mx, self.emp_history_rect.y - my)
-                    return
-
-            if self.ctc_panel_elem_id and self.ctc_panel_rect.width > 0:
-                if self.ctc_panel_close_rect.collidepoint(mx, my):
-                    self.ctc_panel_elem_id = None
-                    self.ctc_panel_dragging = False
-                    return
-                if self.ctc_panel_lsb_rect.collidepoint(mx, my):
-                    self.ctc_panel_lsb_override = not bool(self.ctc_panel_effective_lsb_left)
-                    lbl_lsb = "LSB-LT" if self.ctc_panel_lsb_override else "LSB-RT"
-                    self.status_toast = f"CTC Panel view flipped to {lbl_lsb} (display only)"
-                    return
-                if self.ctc_panel_rect.collidepoint(mx, my):
-                    self.ctc_panel_dragging = True
-                    self.ctc_panel_drag_offset = (self.ctc_panel_rect.x - mx, self.ctc_panel_rect.y - my)
-                    return
-
-            if self.readonly_inspector_id and self.inspector_rect.width > 0:
-                if self.inspector_close_rect.collidepoint(mx, my):
-                    self.readonly_inspector_id = None
-                    self.inspector_active_field = None
-                    self.inspector_dragging = False
-                    return
-                if self.inspector_apply_ovr_rect.width > 0 and self.inspector_apply_ovr_rect.collidepoint(mx, my):
-                    self._apply_inspector_temp_overrides()
-                    return
-                if self.inspector_revert_ovr_rect.width > 0 and self.inspector_revert_ovr_rect.collidepoint(mx, my):
-                    self._revert_inspector_temp_overrides()
-                    return
-                if self.inspector_copy_hex_rect.width > 0 and self.inspector_copy_hex_rect.collidepoint(mx, my):
-                    raw_hex = getattr(self, "inspector_last_raw_hex", "")
-                    if raw_hex:
-                        self._copy_text_to_clipboard(raw_hex)
-                        self.status_toast = f"Copied raw hex ({len(raw_hex)} chars) to clipboard!"
-                    else:
-                        self.status_toast = "No raw packet hex available to copy."
-                    return
-                if self.inspector_obs_sig_rect.width > 0 and self.inspector_obs_sig_rect.collidepoint(mx, my):
-                    sig_eid = str(self.readonly_inspector_id or "").strip()
-                    if sig_eid:
-                        self._open_observed_signal_modal(ot=None, prefill_signal_id=sig_eid)
-                    return
-                for fld, f_rect in self.inspector_edit_rects.items():
-                    if f_rect.collidepoint(mx, my):
-                        self.inspector_active_field = fld
-                        return
-                if self.inspector_rect.collidepoint(mx, my):
-                    self.inspector_active_field = None
-                    self.inspector_dragging = True
-                    self.inspector_drag_offset = (self.inspector_rect.x - mx, self.inspector_rect.y - my)
-                    return
+        if top_pid == "wiu_timeline":
+            if event.button != 1:
+                return True
+            if self.wiu_timeline_close_rect.collidepoint(mx, my):
+                self.wiu_timeline_open = False
+                self.wiu_timeline_dragging = False
+                self.wiu_timeline_resizing = False
+                self.wiu_timeline_scrollbar_dragging = False
+                return True
+            if self.wiu_timeline_resize_rect.width > 0 and self.wiu_timeline_resize_rect.collidepoint(mx, my):
+                self.wiu_timeline_resizing = True
+                self.wiu_timeline_resize_start_mouse = (mx, my)
+                self.wiu_timeline_resize_start_size = (self.wiu_timeline_rect.width, self.wiu_timeline_rect.height)
+                return True
+            if self.wiu_timeline_scrollbar_track_rect.width > 0 and self.wiu_timeline_scrollbar_track_rect.collidepoint(mx, my):
+                if self.wiu_timeline_scrollbar_thumb_rect.collidepoint(mx, my):
+                    self.wiu_timeline_scrollbar_dragging = True
+                    self.wiu_timeline_scrollbar_drag_offset = my - self.wiu_timeline_scrollbar_thumb_rect.y
                 else:
-                    self.readonly_inspector_id = None
-                    self.inspector_active_field = None
-                    self.inspector_dragging = False
+                    tr = self.wiu_timeline_scrollbar_track_rect
+                    th = max(1, self.wiu_timeline_scrollbar_thumb_rect.height)
+                    usable = max(1, tr.height - th)
+                    frac = max(0.0, min(1.0, (my - tr.y - th // 2) / float(usable)))
+                    self.wiu_timeline_scroll_y = int(round(frac * self.wiu_timeline_max_scroll_y))
+                    self.wiu_timeline_scrollbar_dragging = True
+                    self.wiu_timeline_scrollbar_drag_offset = th // 2
+                return True
+            if self.wiu_timeline_filter_rect.width > 0 and self.wiu_timeline_filter_rect.collidepoint(mx, my):
+                self.wiu_timeline_rr_filter = not self.wiu_timeline_rr_filter
+                self.wiu_timeline_scroll_y = 0
+                self.status_toast = (
+                    "Timeline Events Filter ON: showing WIU/CTC packets matching observed trains' RR & SubDiv"
+                    if self.wiu_timeline_rr_filter else "Timeline Events Filter OFF: showing all WIU/CTC packets"
+                )
+                return True
+            if self.wiu_timeline_obs_rect.width > 0 and self.wiu_timeline_obs_rect.collidepoint(mx, my):
+                self.wiu_timeline_mode = "observed" if self.wiu_timeline_mode != "observed" else "timeline"
+                self.wiu_timeline_scroll_y = 0
+                self.status_toast = (
+                    "Observed Trains Discovery View (filtered by Track RR & Subdivision)"
+                    if self.wiu_timeline_mode == "observed" else "WIU / CTC Activity Change Timeline"
+                )
+                return True
+            if self.wiu_timeline_mode_rect.width > 0 and self.wiu_timeline_mode_rect.collidepoint(mx, my):
+                self.wiu_timeline_mode = "corridor" if self.wiu_timeline_mode != "corridor" else "timeline"
+                self.wiu_timeline_scroll_y = 0
+                self.status_toast = (
+                    "WIU Corridor Sequence View (inferred physical track order from single-SDR train waves)"
+                    if self.wiu_timeline_mode == "corridor" else "WIU / CTC Activity Change Timeline"
+                )
+                return True
+            if self.wiu_timeline_export_rect.width > 0 and self.wiu_timeline_export_rect.collidepoint(mx, my):
+                self._export_wiu_discovery_from_engine()
+                return True
+            if self.wiu_timeline_reset_rect.width > 0 and self.wiu_timeline_reset_rect.collidepoint(mx, my):
+                self.confirm_start_over_active = True
+                self.status_toast = "Confirm Start Over: revert to original layout and discard all discovery data?"
+                return True
+            for ap_rect, ap_info in getattr(self, "wiu_timeline_apply_rr_rects", []):
+                if ap_rect.collidepoint(mx, my):
+                    self._apply_inferred_rr_subdiv_to_track(ap_info)
+                    return True
+            for act_rect, act_info in getattr(self, "wiu_timeline_action_rects", []):
+                if act_rect.collidepoint(mx, my):
+                    self._handle_wiu_timeline_action(act_info)
+                    return True
+            for r_rect, ev_info in self.wiu_timeline_row_rects:
+                if r_rect.collidepoint(mx, my):
+                    if ev_info.get("kind") == "WIU" and ev_info.get("id"):
+                        self._open_wiu_research_for(str(ev_info["id"]), elem_id=None)
+                    return True
+            self.wiu_timeline_dragging = True
+            self.wiu_timeline_drag_offset = (self.wiu_timeline_rect.x - mx, self.wiu_timeline_rect.y - my)
+            return True
 
-            if (self.map_selected_id or self.map_selected_gps) and self.map_inset_rect.width > 0 and not self.map_inset_rect.collidepoint(mx, my):
-                self.map_selected_id = None
-                self.map_selected_gps = None
-                self.map_selected_label = ""
-                self.map_selected_conv_key = None
-            elif (self.map_selected_id or self.map_selected_gps) and self.map_inset_rect.width > 0 and self.map_inset_rect.collidepoint(mx, my):
-                if self.map_inset_zoom_in_rect.width > 0 and self.map_inset_zoom_in_rect.collidepoint(mx, my):
-                    self._adjust_map_inset_zoom(1)
-                    return
-                if self.map_inset_zoom_out_rect.width > 0 and self.map_inset_zoom_out_rect.collidepoint(mx, my):
-                    self._adjust_map_inset_zoom(-1)
-                    return
-                return
+        if top_pid == "wiu_panel":
+            if event.button != 1:
+                return True
+            if self.wiu_panel_close_rect.collidepoint(mx, my):
+                self.wiu_panel_wiu_id = None
+                self.wiu_panel_elem_id = None
+                self.wiu_panel_dragging = False
+                self.wiu_panel_resizing = False
+                return True
+            if self.wiu_panel_resize_rect.width > 0 and self.wiu_panel_resize_rect.collidepoint(mx, my):
+                self.wiu_panel_resizing = True
+                self.wiu_panel_resize_start_mouse = (mx, my)
+                self.wiu_panel_resize_start_size = (self.wiu_panel_rect.width, self.wiu_panel_rect.height)
+                return True
+            if self.wiu_panel_timeline_rect.width > 0 and self.wiu_panel_timeline_rect.collidepoint(mx, my):
+                self.wiu_timeline_open = not self.wiu_timeline_open
+                if self.wiu_timeline_open:
+                    self._bring_panel_to_front("wiu_timeline")
+                return True
+            if self.wiu_panel_export_rect.width > 0 and self.wiu_panel_export_rect.collidepoint(mx, my):
+                self._export_wiu_discovery_from_engine()
+                return True
+            if self.wiu_panel_try_rect.width > 0 and self.wiu_panel_try_rect.collidepoint(mx, my):
+                self._apply_wiu_panel_probe_override()
+                return True
+            for lk_key, lk_rect in self.wiu_panel_lock_btn_rects.items():
+                if lk_rect.width > 0 and lk_rect.collidepoint(mx, my):
+                    self._toggle_wiu_lock_field(lk_key)
+                    return True
+            for b_idx, b_rect in self.wiu_panel_bit_rects:
+                if b_rect.collidepoint(mx, my):
+                    self.wiu_panel_probe_bit = b_idx
+                    self.status_toast = f"WIU {self.wiu_panel_wiu_id}: pinned probe at bit offset {b_idx}"
+                    return True
+            self.wiu_panel_dragging = True
+            self.wiu_panel_drag_offset = (self.wiu_panel_rect.x - mx, self.wiu_panel_rect.y - my)
+            return True
 
+        if top_pid == "special_loco_history":
+            if event.button not in (1, 3):
+                return True
+            if self.special_loco_history_close_rect.width > 0 and self.special_loco_history_close_rect.collidepoint(mx, my):
+                self.special_loco_history_key = None
+                self.special_loco_history_dragging = False
+                self.special_loco_history_resizing = False
+                return True
+            if (
+                event.button == 1
+                and getattr(self, "special_loco_history_clear_rect", None)
+                and self.special_loco_history_clear_rect.width > 0
+                and self.special_loco_history_clear_rect.collidepoint(mx, my)
+            ):
+                self.clear_special_loco_spotted(self.special_loco_history_key)
+                return True
+            if event.button == 1 and self.special_loco_history_resize_rect.width > 0 and self.special_loco_history_resize_rect.collidepoint(mx, my):
+                self.special_loco_history_resizing = True
+                self.special_loco_history_resize_start_mouse = (mx, my)
+                self.special_loco_history_resize_start_size = (
+                    self.special_loco_history_rect.width,
+                    self.special_loco_history_rect.height,
+                )
+                self.status_toast = "Resizing Special Loco History popup (drag corner)..."
+                return True
+            for sh_rect, sh_item in getattr(self, "special_loco_history_row_rects", []):
+                if sh_rect.collidepoint(mx, my):
+                    if sh_item.get("lat") is not None and sh_item.get("lon") is not None:
+                        try:
+                            la = float(sh_item["lat"])
+                            lo = float(sh_item["lon"])
+                            self._clear_map_selection()
+                            self.map_selected_gps = (la, lo)
+                            h_val = sh_item.get("heading_deg")
+                            self.map_selected_heading_deg = float(h_val) if h_val is not None else None
+                            r_val = sh_item.get("radius_mi")
+                            self.map_selected_radius_mi = float(r_val) if r_val is not None else None
+                            src_desc = str(sh_item.get("source") or "fix").strip()
+                            self.map_selected_label = f"★ {self.special_loco_history_key} ({src_desc}) ({la:.5f}, {lo:.5f})"
+                            self.status_toast = f"Pinned historical fix for {self.special_loco_history_key}: {src_desc} ({la:.5f}, {lo:.5f})"
+                        except (ValueError, TypeError):
+                            pass
+                    return True
+            self.special_loco_history_dragging = True
+            self.special_loco_history_drag_offset = (
+                self.special_loco_history_rect.x - mx,
+                self.special_loco_history_rect.y - my,
+            )
+            return True
+
+        if top_pid == "train_path_history":
+            if event.button not in (1, 3):
+                return True
+            if (
+                event.button == 1
+                and getattr(self, "train_path_history_map_all_rect", None)
+                and self.train_path_history_map_all_rect.width > 0
+                and self.train_path_history_map_all_rect.collidepoint(mx, my)
+            ):
+                self._map_all_train_path_history_signals()
+                return True
+            if (
+                event.button == 1
+                and getattr(self, "train_path_history_top_rect", None)
+                and self.train_path_history_top_rect.width > 0
+                and self.train_path_history_top_rect.collidepoint(mx, my)
+            ):
+                self.train_path_history_scroll = 0
+                return True
+            if self.train_path_history_close_rect.width > 0 and self.train_path_history_close_rect.collidepoint(mx, my):
+                self.train_path_history_key = None
+                self.train_path_history_dragging = False
+                self.train_path_history_resizing = False
+                return True
+            if event.button == 1 and self.train_path_history_resize_rect.width > 0 and self.train_path_history_resize_rect.collidepoint(mx, my):
+                self.train_path_history_resizing = True
+                self.train_path_history_resize_start_mouse = (mx, my)
+                self.train_path_history_resize_start_size = (self.train_path_history_rect.width, self.train_path_history_rect.height)
+                self.status_toast = "Resizing Path History popup (drag corner)..."
+                return True
+            for p_rect, p_entry in getattr(self, "train_path_history_row_rects", []):
+                if p_rect.collidepoint(mx, my):
+                    if p_entry.get("lat") is not None and p_entry.get("lon") is not None:
+                        try:
+                            la = float(p_entry["lat"])
+                            lo = float(p_entry["lon"])
+                            sid_lbl = str(p_entry.get("signal_id") or "")
+                            self._clear_map_selection()
+                            self.map_selected_gps = (la, lo)
+                            self.map_selected_id = sid_lbl or None
+                            self.map_selected_label = f"{sid_lbl} ({la:.5f}, {lo:.5f})"
+                            self.status_toast = f"Showing GPS for signal {sid_lbl} ({la:.5f}, {lo:.5f})"
+                        except (ValueError, TypeError):
+                            pass
+                    return True
+            self.train_path_history_dragging = True
+            self.train_path_history_drag_offset = (
+                self.train_path_history_rect.x - mx,
+                self.train_path_history_rect.y - my,
+            )
+            return True
+
+        if top_pid == "emp_history":
+            if event.button not in (1, 3):
+                return True
+            if (
+                event.button == 1
+                and getattr(self, "emp_history_map_all_rect", None)
+                and self.emp_history_map_all_rect.width > 0
+                and self.emp_history_map_all_rect.collidepoint(mx, my)
+            ):
+                self._map_all_emp_loco_gps()
+                return True
+            if (
+                event.button == 1
+                and getattr(self, "emp_history_top_rect", None)
+                and self.emp_history_top_rect.width > 0
+                and self.emp_history_top_rect.collidepoint(mx, my)
+            ):
+                self.emp_history_scroll = 0
+                self._emp_hist_anchor_key = None
+                self._emp_hist_anchor_offset = 0
+                self._emp_hist_last_scroll = 0
+                return True
+            if self.emp_history_close_rect.width > 0 and self.emp_history_close_rect.collidepoint(mx, my):
+                self.emp_history_conv_key = None
+                self.emp_history_dragging = False
+                self.emp_history_resizing = False
+                self._emp_hist_anchor_key = None
+                self._emp_hist_anchor_offset = 0
+                return True
+            if event.button == 1 and self.emp_history_resize_rect.width > 0 and self.emp_history_resize_rect.collidepoint(mx, my):
+                self.emp_history_resizing = True
+                self.emp_history_resize_start_mouse = (mx, my)
+                self.emp_history_resize_start_size = (self.emp_history_rect.width, self.emp_history_rect.height)
+                self.status_toast = "Resizing EMP Link History popup (drag corner)..."
+                return True
+            for h_rect, h_entry in getattr(self, "emp_history_row_rects", []):
+                if h_rect.collidepoint(mx, my):
+                    resolved = h_entry.get("_resolved_gps") if isinstance(h_entry, dict) else None
+                    if isinstance(resolved, dict) and resolved.get("lat") is not None and resolved.get("lon") is not None:
+                        try:
+                            la = float(resolved["lat"])
+                            lo = float(resolved["lon"])
+                            c_eid = resolved.get("elem_id")
+                            lbl = str(resolved.get("label") or f"E{h_entry.get('emsg_id', '')} ({la:.5f}, {lo:.5f})")
+                            self._clear_map_selection()
+                            self.map_selected_gps = (la, lo)
+                            if c_eid:
+                                self.map_selected_id = str(c_eid)
+                            self.map_selected_label = lbl
+                            self.status_toast = f"Showing GPS on map: {lbl}"
+                        except (ValueError, TypeError):
+                            pass
+                    elif h_entry.get("lat") is not None and h_entry.get("lon") is not None:
+                        try:
+                            la = float(h_entry["lat"])
+                            lo = float(h_entry["lon"])
+                            self._clear_map_selection()
+                            self.map_selected_gps = (la, lo)
+                            self.map_selected_label = f"E{h_entry.get('emsg_id', '')} hist ({la:.5f}, {lo:.5f})"
+                            self.status_toast = f"Showing historical GPS for E{h_entry.get('emsg_id', '')} ({la:.5f}, {lo:.5f})"
+                        except (ValueError, TypeError):
+                            pass
+                    return True
+            self.emp_history_dragging = True
+            self.emp_history_drag_offset = (self.emp_history_rect.x - mx, self.emp_history_rect.y - my)
+            return True
+
+        if top_pid == "ctc_panel":
+            if event.button != 1:
+                return True
+            if self.ctc_panel_close_rect.collidepoint(mx, my):
+                self.ctc_panel_elem_id = None
+                self.ctc_panel_dragging = False
+                self.ctc_panel_resizing = False
+                return True
+            if self.ctc_panel_resize_rect.width > 0 and self.ctc_panel_resize_rect.collidepoint(mx, my):
+                self.ctc_panel_resizing = True
+                self.ctc_panel_resize_start_mouse = (mx, my)
+                self.ctc_panel_resize_start_size = (self.ctc_panel_rect.width, self.ctc_panel_rect.height)
+                return True
+            if getattr(self, "ctc_panel_fold_rect", None) and self.ctc_panel_fold_rect.width > 0 and self.ctc_panel_fold_rect.collidepoint(mx, my):
+                self.ctc_panel_fold_zero_bytes = not bool(getattr(self, "ctc_panel_fold_zero_bytes", True))
+                self.status_toast = f"CTC Panel bytes: {'Active Only (folded 0s)' if self.ctc_panel_fold_zero_bytes else 'All 16 Bytes'}"
+                return True
+            if getattr(self, "ctc_panel_mode_rect", None) and self.ctc_panel_mode_rect.width > 0 and self.ctc_panel_mode_rect.collidepoint(mx, my):
+                self.ctc_panel_delta_mode = not bool(getattr(self, "ctc_panel_delta_mode", True))
+                self.status_toast = f"CTC Panel bit text: {'Bit Deltas (Δ)' if self.ctc_panel_delta_mode else 'All Active Bits'}"
+                return True
+            if self.ctc_panel_lsb_rect.collidepoint(mx, my):
+                self.ctc_panel_lsb_override = not bool(self.ctc_panel_effective_lsb_left)
+                lbl_lsb = "LSB-LT" if self.ctc_panel_lsb_override else "LSB-RT"
+                self.status_toast = f"CTC Panel view flipped to {lbl_lsb} (display only)"
+                return True
+            for chk_rect, chk_eid in (getattr(self, "ctc_panel_elem_checks", None) or []):
+                if chk_rect.collidepoint(mx, my):
+                    checked_set = set(getattr(self, "ctc_panel_checked_eids", set()) or set())
+                    if chk_eid in checked_set:
+                        checked_set.discard(chk_eid)
+                    else:
+                        checked_set.add(chk_eid)
+                    self.ctc_panel_checked_eids = checked_set
+                    self.status_toast = f"CTC Panel highlight {chk_eid}: {'ON' if chk_eid in checked_set else 'OFF'}"
+                    return True
+            self.ctc_panel_dragging = True
+            self.ctc_panel_drag_offset = (self.ctc_panel_rect.x - mx, self.ctc_panel_rect.y - my)
+            return True
+
+        if top_pid == "readonly_inspector":
+            if event.button != 1:
+                return True
+            if self.inspector_close_rect.collidepoint(mx, my):
+                self.readonly_inspector_id = None
+                self.inspector_active_field = None
+                self.inspector_dragging = False
+                return True
+            if self.inspector_apply_ovr_rect.width > 0 and self.inspector_apply_ovr_rect.collidepoint(mx, my):
+                self._apply_inspector_temp_overrides()
+                return True
+            if self.inspector_revert_ovr_rect.width > 0 and self.inspector_revert_ovr_rect.collidepoint(mx, my):
+                self._revert_inspector_temp_overrides()
+                return True
+            if self.inspector_copy_hex_rect.width > 0 and self.inspector_copy_hex_rect.collidepoint(mx, my):
+                raw_hex = getattr(self, "inspector_last_raw_hex", "")
+                if raw_hex:
+                    self._copy_text_to_clipboard(raw_hex)
+                    self.status_toast = f"Copied raw hex ({len(raw_hex)} chars) to clipboard!"
+                else:
+                    self.status_toast = "No raw packet hex available to copy."
+                return True
+            if self.inspector_obs_sig_rect.width > 0 and self.inspector_obs_sig_rect.collidepoint(mx, my):
+                sig_eid = str(self.readonly_inspector_id or "").strip()
+                if sig_eid:
+                    self._open_observed_signal_modal(ot=None, prefill_signal_id=sig_eid)
+                return True
+            for fld, f_rect in self.inspector_edit_rects.items():
+                if f_rect.collidepoint(mx, my):
+                    self.inspector_active_field = fld
+                    self._get_text_editor().click_in_box(f"insp:{fld}", self.inspector_edit_buffers.get(fld, ""), mx, font=self.font_sm_bold, box_rect=f_rect)
+                    return True
+            self.inspector_active_field = None
+            self.inspector_dragging = True
+            self.inspector_drag_offset = (self.inspector_rect.x - mx, self.inspector_rect.y - my)
+            return True
+
+        if top_pid == "map_inset":
+            if event.button != 1:
+                return True
+            if self.map_inset_zoom_in_rect.width > 0 and self.map_inset_zoom_in_rect.collidepoint(mx, my):
+                self._adjust_map_inset_zoom(1)
+                return True
+            if self.map_inset_zoom_out_rect.width > 0 and self.map_inset_zoom_out_rect.collidepoint(mx, my):
+                self._adjust_map_inset_zoom(-1)
+                return True
+            return True
+
+        # Tier-1 telemetry panels: only process clicks belonging to top_pid
+        if self.chat_active_field is not None and top_pid != "chat":
+            self.chat_active_field = None
+        if event.button == 3:
+            if top_pid == "emp_panel" and not self.edit_mode and self._select_emp_row_map_at(mx, my):
+                return True
+            return True
+        if event.button != 1:
+            return True
+
+        # Check resize corner for top_pid first (so edit_mode can resize even topmost telemetry panel)
+        state = self.current_state()
+        elem_id = self._get_telemetry_panel_elem_id(top_pid, state)
+        if state and elem_id:
+            r_rect = self.panel_resize_rects.get(elem_id)
+            if r_rect and r_rect.collidepoint(mx, my):
+                target_panel = self._lookup_any_element(state, elem_id)
+                if target_panel:
+                    sys_key = target_panel.get("elem_type", "packet_scroller")
+                    bw, bh = self.get_panel_base_size(sys_key, target_panel)
+                    self.resizing_panel_id = elem_id
+                    self.resize_start_mouse = (mx, my)
+                    self.resize_start_size = (bw, bh)
+                    self.selected_id = elem_id
+                    self.status_toast = f"Resizing panel {elem_id} (drag bottom-right corner)..."
+                    return True
+
+        if top_pid == "address_table":
+            self.last_scrolled_panel = "address_table"
+            for div_rect, div_key, cur_col_w in getattr(self, "wiu_col_dividers", []):
+                if div_rect.collidepoint(mx, my):
+                    self.wiu_col_resizing_key = div_key
+                    self.wiu_col_resize_start_x = mx
+                    self.wiu_col_resize_start_w = int(cur_col_w)
+                    self.status_toast = f"Resizing WIU Table column '{div_key}' (drag left/right)..."
+                    return True
             for b_key, b_rect in self.addr_table_btn_rects.items():
                 if b_rect.collidepoint(mx, my):
-                    self.last_scrolled_panel = "address_table"
                     page_step = max(1, getattr(self, "addr_table_avail_rows", 10))
                     max_scroll = max(0, getattr(self, "addr_table_total_items", 0) - page_step)
                     if b_key == "top":
@@ -6715,38 +8657,37 @@ class DispatcherPygameRenderer:
                         self.status_toast = f"WIU Table: Paged down (offset {self.wiu_scroll_offset})"
                     elif b_key == "timeline":
                         self.wiu_timeline_open = not self.wiu_timeline_open
+                        if self.wiu_timeline_open:
+                            self._bring_panel_to_front("wiu_timeline")
                         self.status_toast = (
                             "WIU/CTC Activity Timeline opened (click any WIU row to inspect bits)"
                             if self.wiu_timeline_open else "WIU/CTC Activity Timeline closed"
                         )
+                    elif b_key == "clear_wiu":
+                        clear_both = bool(pygame.key.get_mods() & pygame.KMOD_SHIFT)
+                        self.clear_wiu_table_cache(clear_packets_too=clear_both)
                     elif b_key.startswith("sort_"):
                         target_mode = b_key[5:]
                         if target_mode == "cycle":
                             self.cycle_wiu_sort()
                         else:
                             self.set_wiu_sort(target_mode, toggle_if_same=True)
-                    return
-
-            # Click any non-CTC row in WIU Address Table (outside edit mode) -> open WIU Bit Research Panel (Research Mode only)
+                    return True
             if not self.edit_mode and self.wiu_table_row_rects:
                 for r_rect, row_meta in self.wiu_table_row_rects:
                     if r_rect.collidepoint(mx, my):
-                        self.last_scrolled_panel = "address_table"
                         if not row_meta.get("is_ctc"):
                             if getattr(self, "research_mode", False):
                                 self._open_wiu_research_for(str(row_meta.get("wid")), elem_id=None)
                             else:
                                 self.status_toast = "Simple Monitoring Mode: click [Mode: Monitor] (or F2) for WIU Bit Research"
-                        return
+                        return True
+            return not self.edit_mode
 
-            if self.addr_table_panel_rect.width > 0 and self.addr_table_panel_rect.collidepoint(mx, my):
-                self.last_scrolled_panel = "address_table"
-            elif self.scroller_panel_rect.width > 0 and self.scroller_panel_rect.collidepoint(mx, my):
-                self.last_scrolled_panel = "packet_scroller"
-
+        if top_pid == "packet_scroller":
+            self.last_scrolled_panel = "packet_scroller"
             for b_key, b_rect in self.scroller_btn_rects.items():
                 if b_rect.collidepoint(mx, my):
-                    self.last_scrolled_panel = "packet_scroller"
                     if b_key == "top":
                         self.scroller_scroll_offset = 0
                         self.status_toast = "Packet Scroller: Jumped to top (live)"
@@ -6758,13 +8699,29 @@ class DispatcherPygameRenderer:
                         self.status_toast = f"Packet Scroller: Scrolled forward (+{self.scroller_scroll_offset})"
                     elif b_key == "copy":
                         self.copy_selected_scroller_packets()
-                    return
+                    elif b_key == "clear_pkts":
+                        clear_both = bool(pygame.key.get_mods() & pygame.KMOD_SHIFT)
+                        self.clear_signal_packets_cache(clear_wiu_too=clear_both)
+                    return True
+            if not self.edit_mode:
+                for abs_idx, l_rect in self.scroller_line_rects:
+                    if l_rect.collidepoint(mx, my):
+                        if (pygame.key.get_mods() & pygame.KMOD_SHIFT) and self.scroller_sel_start is not None:
+                            self.scroller_sel_end = abs_idx
+                        else:
+                            self.scroller_sel_start = abs_idx
+                            self.scroller_sel_end = abs_idx
+                        self.scroller_selecting = True
+                        self.status_toast = "Selected packet line(s) — drag to select range, Ctrl+C or [Copy] to copy"
+                        return True
+                return True
+            return False
 
-            # Chat panel buttons & interactive fields
-            if not self.edit_mode and self.chat_panel_rect.width > 0:
+        if top_pid == "chat":
+            self.last_scrolled_panel = "chat"
+            if not self.edit_mode:
                 for b_key, b_rect in self.chat_btn_rects.items():
                     if b_rect.collidepoint(mx, my):
-                        self.last_scrolled_panel = "chat"
                         if b_key == "mute":
                             self.chat_mute_all = not self.chat_mute_all
                             self.status_toast = f"Chat: Mute All {'ENABLED' if self.chat_mute_all else 'DISABLED'}"
@@ -6783,11 +8740,14 @@ class DispatcherPygameRenderer:
                             self.send_viewer_chat_message()
                         elif b_key == "input_message":
                             self.chat_active_field = "message"
+                            self._get_text_editor().click_in_box("chat:message", self.chat_input_buffer, mx)
                         elif b_key == "input_include_regex":
                             self.chat_active_field = "include_regex"
+                            self._get_text_editor().click_in_box("chat:include_regex", self.chat_include_regex, mx)
                             self.status_toast = "Chat: Editing Include RegEx filter (Enter/Esc when done)"
                         elif b_key == "input_exclude_regex":
                             self.chat_active_field = "exclude_regex"
+                            self._get_text_editor().click_in_box("chat:exclude_regex", self.chat_exclude_regex, mx)
                             self.status_toast = "Chat: Editing Exclude RegEx filter (Enter/Esc when done)"
                         elif b_key == "clear_include_regex":
                             self.chat_include_regex = ""
@@ -6795,26 +8755,18 @@ class DispatcherPygameRenderer:
                             self.chat_exclude_regex = ""
                         elif b_key in ("fmt_b", "fmt_i", "fmt_u", "fmt_color"):
                             self.insert_chat_markup(b_key[4:])
-                        return
+                        return True
                 for s_rect, sender_ident in self.chat_sender_rects:
                     if s_rect.collidepoint(mx, my):
                         self.open_chat_identity_modal(prefill_contact_id=sender_ident)
-                        return
-                if self.chat_panel_rect.collidepoint(mx, my):
-                    self.last_scrolled_panel = "chat"
-                else:
-                    if self.chat_active_field is not None:
-                        self.chat_active_field = None
-                    if self.emp_panel_rect.width > 0 and self.emp_panel_rect.collidepoint(mx, my):
-                        self.last_scrolled_panel = "emp_panel"
-            elif self.chat_active_field is not None:
-                self.chat_active_field = None
-            elif self.emp_panel_rect.width > 0 and self.emp_panel_rect.collidepoint(mx, my):
-                self.last_scrolled_panel = "emp_panel"
+                        return True
+                return True
+            return False
 
+        if top_pid == "train_board":
+            self.last_scrolled_panel = "train_board"
             for b_key, b_rect in getattr(self, "train_board_btn_rects", {}).items():
                 if b_rect.collidepoint(mx, my):
-                    self.last_scrolled_panel = "train_board"
                     page_step = max(1, getattr(self, "train_board_avail_rows", 8))
                     max_scroll = max(0, getattr(self, "train_board_total_items", 0) - page_step)
                     if b_key == "add_train":
@@ -6830,20 +8782,39 @@ class DispatcherPygameRenderer:
                         self.train_board_scroll_offset = max(0, self.train_board_scroll_offset - page_step)
                     elif b_key == "pgdn":
                         self.train_board_scroll_offset = min(max_scroll, self.train_board_scroll_offset + page_step)
-                    return
-
+                    return True
             for col_rect, col_key in getattr(self, "train_board_sort_rects", []):
                 if col_rect.collidepoint(mx, my):
-                    self.last_scrolled_panel = "train_board"
                     self.train_board_sort_col, self.train_board_sort_desc = cycle_train_board_sort(
                         self.train_board_sort_col, self.train_board_sort_desc, col_key
                     )
                     self.train_board_scroll_offset = 0
-                    return
+                    return True
+            for del_rect, tkey in getattr(self, "_train_scroller_del_rects", []):
+                if del_rect.collidepoint(mx, my):
+                    self.delete_train(tkey)
+                    return True
+            for gps_rect, trn in getattr(self, "_train_scroller_gps_rects", []):
+                if gps_rect.collidepoint(mx, my):
+                    self._select_train_loco_map(trn, state=state)
+                    return True
+            for row_rect, trn in getattr(self, "_train_scroller_row_rects", []):
+                if row_rect.collidepoint(mx, my):
+                    if trn.get("is_observed"):
+                        self.obs_train_selected_id = trn.get("obs_id") or trn.get("train_key")
+                        self.wiu_timeline_open = True
+                        self._bring_panel_to_front("wiu_timeline")
+                        self.wiu_timeline_mode = "observed"
+                        self.status_toast = f"Showing WIU/CTC discoveries for observed train {trn.get('train_name', self.obs_train_selected_id)}"
+                    else:
+                        self._open_train_assignment(trn)
+                    return True
+            return not self.edit_mode
 
+        if top_pid == "emp_panel":
+            self.last_scrolled_panel = "emp_panel"
             for b_key, b_rect in getattr(self, "emp_panel_btn_rects", {}).items():
                 if b_rect.collidepoint(mx, my):
-                    self.last_scrolled_panel = "emp_panel"
                     page_step = max(1, getattr(self, "emp_avail_rows", 8))
                     max_scroll = max(0, getattr(self, "emp_total_items", 0) - page_step)
                     if b_key == "recent":
@@ -6857,64 +8828,128 @@ class DispatcherPygameRenderer:
                         self.emp_scroll_offset = max(0, self.emp_scroll_offset - page_step)
                     elif b_key == "pgdn":
                         self.emp_scroll_offset = min(max_scroll, self.emp_scroll_offset + page_step)
-                    return
-
+                    return True
             for div_rect, div_key, cur_col_w in getattr(self, "emp_panel_col_dividers", []):
                 if div_rect.collidepoint(mx, my):
-                    self.last_scrolled_panel = "emp_panel"
                     self.emp_col_resizing_key = div_key
                     self.emp_col_resize_start_x = mx
                     self.emp_col_resize_start_w = int(cur_col_w)
                     self.status_toast = f"Resizing EMP column '{div_key}' (drag left/right)..."
-                    return
-
+                    return True
             for col_rect, col_key in getattr(self, "emp_panel_sort_rects", []):
                 if col_rect.collidepoint(mx, my):
-                    self.last_scrolled_panel = "emp_panel"
                     self.emp_sort_col, self.emp_sort_desc = cycle_emp_sort(
                         self.emp_sort_col, self.emp_sort_desc, col_key
                     )
                     self.emp_scroll_offset = 0
-                    return
-
+                    return True
             for del_rect, del_ck in getattr(self, "emp_panel_del_rects", []):
                 if del_rect.collidepoint(mx, my):
-                    self.last_scrolled_panel = "emp_panel"
                     self.delete_emp_conversation(del_ck)
-                    return
+                    return True
+            if not self.edit_mode:
+                for gps_rect, gps_row in getattr(self, "emp_panel_gps_rects", []):
+                    if gps_rect.collidepoint(mx, my):
+                        self._pin_emp_row_gps_map(gps_row)
+                        return True
+                if self._select_emp_row_map_at(mx, my):
+                    return True
+                return True
+            return False
 
-            if not self.edit_mode and self._select_emp_row_map_at(mx, my):
+        if top_pid == "special_locos_panel":
+            self.last_scrolled_panel = "special_locos_panel"
+            for b_key, b_rect in getattr(self, "special_loco_panel_btn_rects", {}).items():
+                if b_rect.collidepoint(mx, my):
+                    page_step = max(1, getattr(self, "special_loco_avail_rows", 8))
+                    max_scroll = max(0, getattr(self, "special_loco_total_items", 0) - page_step)
+                    if b_key == "edit":
+                        self.open_special_loco_modal()
+                    elif b_key == "sound":
+                        self.special_loco_sound_enabled = not bool(getattr(self, "special_loco_sound_enabled", True))
+                        self.status_toast = f"Special Loco packet alert sound: {'ON' if self.special_loco_sound_enabled else 'OFF'}"
+                    elif b_key == "recent":
+                        self.special_loco_sort_col, self.special_loco_sort_desc = cycle_special_loco_sort(
+                            self.special_loco_sort_col, self.special_loco_sort_desc, "recent"
+                        )
+                        self.special_loco_scroll_offset = 0
+                    elif b_key == "top":
+                        self.special_loco_scroll_offset = 0
+                    elif b_key == "pgup":
+                        self.special_loco_scroll_offset = max(0, self.special_loco_scroll_offset - page_step)
+                    elif b_key == "pgdn":
+                        self.special_loco_scroll_offset = min(max_scroll, self.special_loco_scroll_offset + page_step)
+                    return True
+            for div_rect, div_key, cur_col_w in getattr(self, "special_loco_panel_col_dividers", []):
+                if div_rect.collidepoint(mx, my):
+                    self.special_loco_col_resizing_key = div_key
+                    self.special_loco_col_resize_start_x = mx
+                    self.special_loco_col_resize_start_w = int(cur_col_w)
+                    self.status_toast = f"Resizing Special Locos column '{div_key}' (drag left/right)..."
+                    return True
+            for col_rect, col_key in getattr(self, "special_loco_panel_sort_rects", []):
+                if col_rect.collidepoint(mx, my):
+                    self.special_loco_sort_col, self.special_loco_sort_desc = cycle_special_loco_sort(
+                        self.special_loco_sort_col, self.special_loco_sort_desc, col_key
+                    )
+                    self.special_loco_scroll_offset = 0
+                    return True
+            if not self.edit_mode:
+                for clr_rect, sl_entry in getattr(self, "special_loco_clear_rects", []):
+                    if clr_rect.collidepoint(mx, my):
+                        sl_k = str(sl_entry.get("key") or sl_entry.get("name") or "").strip()
+                        if sl_k:
+                            self.clear_special_loco_spotted(sl_k)
+                        return True
+                for row_rect, sl_entry in getattr(self, "special_loco_row_rects", []):
+                    if row_rect.collidepoint(mx, my):
+                        sl_k = str(sl_entry.get("key") or sl_entry.get("name") or "").strip()
+                        if sl_k:
+                            self.select_special_loco(sl_k, state=state, entry=sl_entry)
+                        return True
+                return True
+            return False
+
+        return False
+
+    def _handle_mouse_down(self, event: pygame.event.Event):
+        mx, my = event.pos
+        if event.button == 1 and self._handle_hud_button_click(mx, my):
+            return
+        if (
+            event.button == 1
+            and self.renaming_active
+            and getattr(self, "rename_input_rect", None)
+            and self.rename_input_rect.width > 0
+            and self.rename_input_rect.collidepoint(mx, my)
+        ):
+            self._get_text_editor().click_in_box("rename", self.rename_buffer, mx)
+            return
+        if self.show_coverage_map and my >= 46:
+            consumed = self.coverage_map_view.handle_mouse_down(event, 46)
+            if getattr(self.coverage_map_view, "request_close", False):
+                self.show_coverage_map = False
+                self.coverage_map_view.request_close = False
+                self.status_toast = "Coverage Map closed"
+            if consumed:
                 return
 
-            for del_rect, tkey in getattr(self, "_train_scroller_del_rects", []):
-                if del_rect.collidepoint(mx, my):
-                    self.delete_train(tkey)
-                    return
+        top_pid = self._get_topmost_panel_at(mx, my, ignore_hud=True)
+        if top_pid is not None:
+            if self._handle_topmost_panel_mouse_down(top_pid, event, mx, my):
+                return
+        else:
+            if self.chat_active_field is not None:
+                self.chat_active_field = None
+            if event.button == 1:
+                if self.readonly_inspector_id and self.inspector_rect.width > 0 and not self.inspector_rect.collidepoint(mx, my):
+                    self.readonly_inspector_id = None
+                    self.inspector_active_field = None
+                    self.inspector_dragging = False
+                if (self.map_selected_id or self.map_selected_gps) and self.map_inset_rect.width > 0 and not self.map_inset_rect.collidepoint(mx, my):
+                    self._clear_map_selection()
 
-            for row_rect, trn in getattr(self, "_train_scroller_row_rects", []):
-                if row_rect.collidepoint(mx, my):
-                    if trn.get("is_observed"):
-                        self.obs_train_selected_id = trn.get("obs_id") or trn.get("train_key")
-                        self.wiu_timeline_open = True
-                        self.wiu_timeline_mode = "observed"
-                        self.status_toast = f"Showing WIU/CTC discoveries for observed train {trn.get('train_name', self.obs_train_selected_id)}"
-                    else:
-                        self._open_train_assignment(trn)
-                    return
-
-            if not self.edit_mode:
-                for abs_idx, l_rect in self.scroller_line_rects:
-                    if l_rect.collidepoint(mx, my):
-                        if (pygame.key.get_mods() & pygame.KMOD_SHIFT) and self.scroller_sel_start is not None:
-                            self.scroller_sel_end = abs_idx
-                        else:
-                            self.scroller_sel_start = abs_idx
-                            self.scroller_sel_end = abs_idx
-                        self.scroller_selecting = True
-                        self.status_toast = "Selected packet line(s) — drag to select range, Ctrl+C or [Copy] to copy"
-                        return
-
-            # Check informational panel bottom-right resize handles
+        if event.button == 1 and self.edit_mode:
             state = self.current_state()
             if state:
                 for pid, r_rect in self.panel_resize_rects.items():
@@ -6931,15 +8966,11 @@ class DispatcherPygameRenderer:
                             return
 
         if event.button == 3:
-            if not self.edit_mode and self._select_emp_row_map_at(mx, my):
-                return
             hit_id = self.pick_element_at_screen(mx, my)
             if hit_id:
                 self.selected_id = hit_id
+                self._clear_map_selection()
                 self.map_selected_id = hit_id
-                self.map_selected_gps = None
-                self.map_selected_label = ""
-                self.map_selected_conv_key = None
                 state = self.current_state()
                 sel_el = self._lookup_any_element(state, hit_id) if state else None
                 if sel_el and sel_el.get("gps"):
@@ -6947,12 +8978,12 @@ class DispatcherPygameRenderer:
                 else:
                     self.status_toast = f"Element '{hit_id}' has no GPS coordinates yet"
                 return
-            self.map_selected_id = None
-            self.map_selected_gps = None
-            self.map_selected_label = ""
-            self.map_selected_conv_key = None
+            self._clear_map_selection()
             self.emp_history_conv_key = None
             self.emp_history_dragging = False
+            self.train_path_history_key = None
+            self.train_path_history_dragging = False
+            self.train_path_history_resizing = False
             self.readonly_inspector_id = None
             self.inspector_active_field = None
             self.is_panning = True
@@ -6983,8 +9014,6 @@ class DispatcherPygameRenderer:
                         else:
                             self.status_toast = f"Opened Details Inspector for '{hit_id}' (Esc or click outside to close)"
                         return
-                        self.inspector_pos = (mx + 24, my + 12)
-                        self.status_toast = f"Opened Read-Only Inspector for '{hit_id}' (Esc to close)"
                     return
                 self.selected_id = hit_id
                 self.last_click_id = hit_id
@@ -6999,12 +9028,12 @@ class DispatcherPygameRenderer:
                         self.drag_offset_logical = (lx - mlx, ly - mly)
             else:
                 self.selected_id = None
-                self.map_selected_id = None
-                self.map_selected_gps = None
-                self.map_selected_label = ""
-                self.map_selected_conv_key = None
+                self._clear_map_selection()
                 self.emp_history_conv_key = None
                 self.emp_history_dragging = False
+                self.train_path_history_key = None
+                self.train_path_history_dragging = False
+                self.train_path_history_resizing = False
                 self.readonly_inspector_id = None
                 self.inspector_active_field = None
                 self.renaming_active = False
@@ -7022,6 +9051,8 @@ class DispatcherPygameRenderer:
                 self.inspector_dragging = False
             if self.ctc_panel_dragging:
                 self.ctc_panel_dragging = False
+            if self.ctc_panel_resizing:
+                self.ctc_panel_resizing = False
             if self.emp_history_dragging:
                 self.emp_history_dragging = False
             if self.emp_history_resizing:
@@ -7030,8 +9061,26 @@ class DispatcherPygameRenderer:
                     self.save_preferences()
                     self.status_toast = f"Saved EMP Link History size to '{self.prefs.filepath}'"
                 self.emp_history_resizing = False
+            if self.train_path_history_dragging:
+                self.train_path_history_dragging = False
+            if self.train_path_history_resizing:
+                if self.train_path_history_size:
+                    self.prefs.set_size("SYS_TRAIN_PATH_HISTORY", self.train_path_history_size[0], self.train_path_history_size[1])
+                    self.save_preferences()
+                    self.status_toast = f"Saved Path History size to '{self.prefs.filepath}'"
+                self.train_path_history_resizing = False
+            if self.special_loco_history_dragging:
+                self.special_loco_history_dragging = False
+            if self.special_loco_history_resizing:
+                if self.special_loco_history_size:
+                    self.prefs.set_size("SYS_SPECIAL_LOCO_HISTORY", self.special_loco_history_size[0], self.special_loco_history_size[1])
+                    self.save_preferences()
+                    self.status_toast = f"Saved Special Loco History size to '{self.prefs.filepath}'"
+                self.special_loco_history_resizing = False
             if self.wiu_panel_dragging:
                 self.wiu_panel_dragging = False
+            if self.wiu_panel_resizing:
+                self.wiu_panel_resizing = False
             if self.wiu_timeline_dragging:
                 self.wiu_timeline_dragging = False
             if self.wiu_timeline_resizing:
@@ -7051,6 +9100,18 @@ class DispatcherPygameRenderer:
                 self.save_preferences()
                 self.status_toast = f"Saved EMP column widths to '{self.prefs.filepath}'"
                 self.emp_col_resizing_key = None
+            if getattr(self, "special_loco_col_resizing_key", None):
+                self.prefs.set_special_loco_col_widths(
+                    self.special_loco_col_resize_elem_id, self.special_loco_col_widths
+                )
+                self.save_preferences()
+                self.status_toast = f"Saved Special Locos column widths to '{self.prefs.filepath}'"
+                self.special_loco_col_resizing_key = None
+            if getattr(self, "wiu_col_resizing_key", None):
+                self.prefs.set_wiu_col_widths(self.wiu_col_resize_elem_id, self.wiu_col_widths)
+                self.save_preferences()
+                self.status_toast = f"Saved WIU Table column widths to '{self.prefs.filepath}'"
+                self.wiu_col_resizing_key = None
             if self.dragging_id:
                 self.save_preferences()
                 self.status_toast = f"Updated position for {self.dragging_id} in '{self.prefs.filepath}'"
@@ -7065,6 +9126,13 @@ class DispatcherPygameRenderer:
                     self.scroller_sel_end = abs_idx
                     break
             return
+        if self.ctc_panel_resizing and self.ctc_panel_elem_id:
+            dx = mx - self.ctc_panel_resize_start_mouse[0]
+            dy = my - self.ctc_panel_resize_start_mouse[1]
+            new_w = max(240, min(max(240, self.width - 16), int(round(self.ctc_panel_resize_start_size[0] + dx))))
+            new_h = max(140, min(max(140, self.height - 80), int(round(self.ctc_panel_resize_start_size[1] + dy))))
+            self.ctc_panel_size = (new_w, new_h)
+            return
         if self.ctc_panel_dragging and self.ctc_panel_elem_id:
             self.ctc_panel_pos = (mx + self.ctc_panel_drag_offset[0], my + self.ctc_panel_drag_offset[1])
             return
@@ -7077,6 +9145,39 @@ class DispatcherPygameRenderer:
             return
         if self.emp_history_dragging and self.emp_history_conv_key:
             self.emp_history_pos = (mx + self.emp_history_drag_offset[0], my + self.emp_history_drag_offset[1])
+            return
+        if self.train_path_history_resizing and self.train_path_history_key:
+            dx = mx - self.train_path_history_resize_start_mouse[0]
+            dy = my - self.train_path_history_resize_start_mouse[1]
+            new_w = max(400, min(max(400, self.width - 16), int(round(self.train_path_history_resize_start_size[0] + dx))))
+            new_h = max(160, min(max(160, self.height - 80), int(round(self.train_path_history_resize_start_size[1] + dy))))
+            self.train_path_history_size = (new_w, new_h)
+            return
+        if self.train_path_history_dragging and self.train_path_history_key:
+            self.train_path_history_pos = (
+                mx + self.train_path_history_drag_offset[0],
+                my + self.train_path_history_drag_offset[1],
+            )
+            return
+        if self.special_loco_history_resizing and self.special_loco_history_key:
+            dx = mx - self.special_loco_history_resize_start_mouse[0]
+            dy = my - self.special_loco_history_resize_start_mouse[1]
+            new_w = max(440, min(max(440, self.width - 16), int(round(self.special_loco_history_resize_start_size[0] + dx))))
+            new_h = max(180, min(max(180, self.height - 80), int(round(self.special_loco_history_resize_start_size[1] + dy))))
+            self.special_loco_history_size = (new_w, new_h)
+            return
+        if self.special_loco_history_dragging and self.special_loco_history_key:
+            self.special_loco_history_pos = (
+                mx + self.special_loco_history_drag_offset[0],
+                my + self.special_loco_history_drag_offset[1],
+            )
+            return
+        if self.wiu_panel_resizing and self.wiu_panel_wiu_id:
+            dx = mx - self.wiu_panel_resize_start_mouse[0]
+            dy = my - self.wiu_panel_resize_start_mouse[1]
+            new_w = max(240, min(max(240, self.width - 16), int(round(self.wiu_panel_resize_start_size[0] + dx))))
+            new_h = max(140, min(max(140, self.height - 70), int(round(self.wiu_panel_resize_start_size[1] + dy))))
+            self.wiu_panel_size = (new_w, new_h)
             return
         if self.wiu_panel_dragging and self.wiu_panel_wiu_id:
             self.wiu_panel_pos = (mx + self.wiu_panel_drag_offset[0], my + self.wiu_panel_drag_offset[1])
@@ -7120,6 +9221,24 @@ class DispatcherPygameRenderer:
             self.emp_col_widths[k] = new_cw
             self.prefs.set_emp_col_widths(self.emp_col_resize_elem_id, self.emp_col_widths)
             return
+        if getattr(self, "special_loco_col_resizing_key", None):
+            k = self.special_loco_col_resizing_key
+            dx = mx - self.special_loco_col_resize_start_x
+            min_w, max_w = self.special_loco_col_resize_bounds.get(k, (55, 360))
+            new_cw = max(min_w, min(max_w, int(self.special_loco_col_resize_start_w + dx)))
+            self.special_loco_col_widths[k] = new_cw
+            self.prefs.set_special_loco_col_widths(
+                self.special_loco_col_resize_elem_id, self.special_loco_col_widths
+            )
+            return
+        if getattr(self, "wiu_col_resizing_key", None):
+            k = self.wiu_col_resizing_key
+            dx = mx - self.wiu_col_resize_start_x
+            min_w, max_w = self.wiu_col_resize_bounds.get(k, (26, 400))
+            new_cw = max(min_w, min(max_w, int(self.wiu_col_resize_start_w + dx)))
+            self.wiu_col_widths[k] = new_cw
+            self.prefs.set_wiu_col_widths(self.wiu_col_resize_elem_id, self.wiu_col_widths)
+            return
         if self.resizing_panel_id:
             dx = (mx - self.resize_start_mouse[0]) / max(0.25, self.zoom)
             dy = (my - self.resize_start_mouse[1]) / max(0.25, self.zoom)
@@ -7132,6 +9251,7 @@ class DispatcherPygameRenderer:
             new_x = round((mlx + self.drag_offset_logical[0]) * 2.0) / 2.0
             new_y = round((mly + self.drag_offset_logical[1]) * 2.0) / 2.0
             self.prefs.set_position(self.dragging_id, new_x, new_y)
+            self._geom_cache_ver = int(getattr(self, "_geom_cache_ver", 0)) + 1
         elif self.is_panning:
             dx = mx - self.pan_start_mouse[0]
             dy = my - self.pan_start_mouse[1]
@@ -7142,7 +9262,7 @@ class DispatcherPygameRenderer:
     def _lookup_any_element(state: Optional[dict], elem_id: str) -> Optional[dict]:
         if not state: return None
         if elem_id in state.get("elements", {}): return state["elements"][elem_id]
-        for sys_key in ("packet_scroller", "address_table", "train_scroller", "chat", "emp_panel"):
+        for sys_key in ("packet_scroller", "address_table", "train_scroller", "chat", "emp_panel", "special_locos_panel"):
             panel = state.get(sys_key)
             if panel and panel.get("id") == elem_id:
                 return panel
@@ -7156,8 +9276,18 @@ class DispatcherPygameRenderer:
         last_ts = float(el.get("last_packet_ts", 0.0) or 0.0)
 
         if el.get("occupied") or el.get("hw_occupied") or el.get("inferred_occupied"):
-            active_col = COLOR_TRACK_RED
-            dark_col = (120, 28, 28)
+            if el.get("out_of_service"):
+                active_col = COLOR_TRACK_RED
+                dark_col = (120, 28, 28)
+            elif el.get("inferred_occupied") and bool(el.get("inferred_confirmed", False)):
+                active_col = COLOR_TRACK_RED
+                dark_col = (120, 28, 28)
+            elif el.get("hw_occupied") or (el.get("occupied") and not el.get("inferred_occupied")):
+                active_col = COLOR_TRACK_HW_OCC_RED
+                dark_col = (130, 46, 26)
+            else:
+                active_col = COLOR_TRACK_LIGHT_RED
+                dark_col = (185, 75, 75)
             if el.get("is_dimmed"):
                 return dark_col
             if last_ts <= 0.0 or eff_age < 3.5:
@@ -7419,135 +9549,345 @@ class DispatcherPygameRenderer:
                         1,
                     )
 
+    @staticmethod
+    def _trim_screen_segment_ends(
+        s0: Tuple[int, int],
+        s1: Tuple[int, int],
+        trim0_px: float,
+        trim1_px: float,
+    ) -> Tuple[Tuple[int, int], Tuple[int, int]]:
+        """Pulls back track segment screen endpoints by trim0_px / trim1_px so inactive turnout gaps stay open."""
+        if trim0_px <= 0.0 and trim1_px <= 0.0:
+            return s0, s1
+        dx = float(s1[0] - s0[0])
+        dy = float(s1[1] - s0[1])
+        length = math.hypot(dx, dy)
+        if length < 2.0:
+            return s0, s1
+        t0 = min(max(0.0, trim0_px), length * 0.40)
+        t1 = min(max(0.0, trim1_px), length * 0.40)
+        if t0 + t1 > length * 0.72:
+            scale = (length * 0.72) / (t0 + t1)
+            t0 *= scale
+            t1 *= scale
+        ux = dx / length
+        uy = dy / length
+        ns0 = (int(round(s0[0] + ux * t0)), int(round(s0[1] + uy * t0))) if t0 > 0.0 else s0
+        ns1 = (int(round(s1[0] - ux * t1)), int(round(s1[1] - uy * t1))) if t1 > 0.0 else s1
+        return ns0, ns1
+
+    @staticmethod
+    def _slice_screen_polyline_px(
+        pts: List[Tuple[int, int]],
+        start_dist: float,
+        end_dist: float,
+    ) -> List[Tuple[int, int]]:
+        """Extracts sub-polyline between distances [start_dist, end_dist] along pts (in pixels)."""
+        if len(pts) < 2 or end_dist <= start_dist:
+            return []
+        out: List[Tuple[int, int]] = []
+        cum = 0.0
+        for i in range(len(pts) - 1):
+            p0 = pts[i]
+            p1 = pts[i + 1]
+            seg_len = math.hypot(p1[0] - p0[0], p1[1] - p0[1])
+            seg_end = cum + seg_len
+            if seg_len > 1e-6 and seg_end > start_dist and cum < end_dist:
+                if not out:
+                    if cum <= start_dist:
+                        frac = (start_dist - cum) / seg_len
+                        sx = int(round(p0[0] + (p1[0] - p0[0]) * frac))
+                        sy = int(round(p0[1] + (p1[1] - p0[1]) * frac))
+                        out.append((sx, sy))
+                    else:
+                        out.append(p0)
+                if seg_end >= end_dist:
+                    frac = (end_dist - cum) / seg_len
+                    ex = int(round(p0[0] + (p1[0] - p0[0]) * frac))
+                    ey = int(round(p0[1] + (p1[1] - p0[1]) * frac))
+                    if (ex, ey) != out[-1]:
+                        out.append((ex, ey))
+                    break
+                elif p1 != out[-1]:
+                    out.append(p1)
+            cum = seg_end
+        return out if len(out) >= 2 else []
+
+    def _draw_gapped_turnout_link(
+        self,
+        p1_log: Tuple[float, float],
+        p2_log: Tuple[float, float],
+        color: Tuple[int, int, int],
+        line_w: int,
+        gap_start_px: float,
+        gap_end_px: float,
+        min_tail_px: float,
+    ):
+        """Draws a turnout link leaving an open background gap on unlined switch end(s)."""
+        s_start = self.logical_to_screen(p1_log[0], p1_log[1])
+        s_end = self.logical_to_screen(p2_log[0], p2_log[1])
+        if not self._is_seg_visible(s_start, s_end, margin=100):
+            return
+        poly_log = self._compute_45deg_polyline(p1_log, p2_log)
+        scr_pts = [self.logical_to_screen(pt[0], pt[1]) for pt in poly_log]
+        total_len = 0.0
+        for i in range(len(scr_pts) - 1):
+            total_len += math.hypot(scr_pts[i + 1][0] - scr_pts[i][0], scr_pts[i + 1][1] - scr_pts[i][1])
+        if total_len <= gap_start_px + gap_end_px + min_tail_px:
+            return
+        trimmed = self._slice_screen_polyline_px(scr_pts, gap_start_px, total_len - gap_end_px)
+        if len(trimmed) >= 2:
+            if len(trimmed) == 2:
+                pygame.draw.line(self.screen, color, trimmed[0], trimmed[1], line_w)
+            else:
+                pygame.draw.lines(self.screen, color, False, trimmed, line_w)
+
     def draw_layout_state(self, state: dict, flash_on: bool, ref_now: Optional[float] = None):
         if ref_now is None:
             ref_now = self.get_reference_now(state)
         elements = state.get("elements", {})
+        if not elements:
+            self._frame_track_colors = {}
+            self._frame_track_screen_pts = {}
+            return
+
         drawn_pairs = set()
         line_w = max(2 if self.zoom < 0.45 else 3, int(5 * self.zoom))
+        gcache = self._get_viewer_geom_cache(elements, state)
+        vis_x0, vis_y0, vis_x1, vis_y1 = self._get_viewport_logical_bounds(220.0)
+        track_geoms = gcache["track_geoms"]
+        turnout_geoms = gcache["turnout_geoms"]
+        spatial_grid = gcache["spatial_grid"]
+        turnout_leg_pairs = gcache["turnout_leg_pairs"]
+        logical_to_screen = self.logical_to_screen
 
-        track_endpoints: Dict[str, Tuple[Tuple[float, float], Tuple[float, float]]] = {}
         track_screen_pts: Dict[str, Tuple[Tuple[int, int], Tuple[int, int]]] = {}
         visible_track_screen_pts: List[Tuple[Tuple[int, int], Tuple[int, int]]] = []
         track_colors: Dict[str, Tuple[int, int, int]] = {}
-        spatial_grid: Dict[Tuple[int, int], List[Tuple[str, Tuple[float, float]]]] = {}
+        vis_track_ids: List[str] = []
+        vis_turnout_ids: List[str] = []
 
-        for eid, el in elements.items():
-            et = el.get("elem_type")
-            if et == "track":
-                p0, p1 = self._get_track_endpoints_logical(el)
-                track_endpoints[eid] = (p0, p1)
-                s0 = self.logical_to_screen(p0[0], p0[1])
-                s1 = self.logical_to_screen(p1[0], p1[1])
-                track_screen_pts[eid] = (s0, s1)
-                track_colors[eid] = self._track_color(el, flash_on, ref_now)
-                if self._is_point_visible(s0[0], s0[1], 80, 80):
-                    c0 = (int(math.floor(p0[0] / 2.0)), int(math.floor(p0[1] / 2.0)))
-                    spatial_grid.setdefault(c0, []).append((eid, p0))
-                if self._is_point_visible(s1[0], s1[1], 80, 80):
-                    c1 = (int(math.floor(p1[0] / 2.0)), int(math.floor(p1[1] / 2.0)))
-                    spatial_grid.setdefault(c1, []).append((eid, p1))
-            elif et == "turnout":
-                track_colors[eid] = self._track_color(el, flash_on, ref_now)
+        def _get_col(cid: str) -> Tuple[int, int, int]:
+            c = track_colors.get(cid)
+            if c is None:
+                cel = elements.get(cid)
+                if cel is not None:
+                    c = self._track_color(cel, flash_on, ref_now)
+                    track_colors[cid] = c
+                else:
+                    c = COLOR_BG
+            return c
+
+        def _get_trk_pts(cid: str) -> Optional[Tuple[Tuple[int, int], Tuple[int, int]]]:
+            pts = track_screen_pts.get(cid)
+            if pts is None and cid in track_geoms:
+                g = track_geoms[cid]
+                pts = (logical_to_screen(g[2][0], g[2][1]), logical_to_screen(g[3][0], g[3][1]))
+                track_screen_pts[cid] = pts
+            return pts
+
+        for eid, tg in track_geoms.items():
+            if tg[5] >= vis_x0 and tg[4] <= vis_x1 and tg[7] >= vis_y0 and tg[6] <= vis_y1:
+                vis_track_ids.append(eid)
+                track_colors[eid] = self._track_color(elements[eid], flash_on, ref_now)
+                track_screen_pts[eid] = (logical_to_screen(tg[2][0], tg[2][1]), logical_to_screen(tg[3][0], tg[3][1]))
+
+        for tid, tgeom in turnout_geoms.items():
+            if tgeom[6] >= vis_x0 and tgeom[5] <= vis_x1 and tgeom[8] >= vis_y0 and tgeom[7] <= vis_y1:
+                vis_turnout_ids.append(tid)
+                track_colors[tid] = self._track_color(elements[tid], flash_on, ref_now)
 
         self._frame_track_colors = track_colors
         self._frame_track_screen_pts = track_screen_pts
 
-        # 1. Draw Track Bars & Topological Links
-        for eid, el in elements.items():
-            etype = el.get("elem_type")
-            if etype not in ("track", "turnout"):
-                continue
-            col1 = track_colors[eid]
-
-            if etype == "track":
-                p0, p1 = track_endpoints[eid]
-                s0, s1 = track_screen_pts[eid]
-                is_vis = self._is_seg_visible(s0, s1, margin=120)
-                if is_vis and self._is_seg_visible(s0, s1, margin=60):
-                    visible_track_screen_pts.append((s0, s1))
-                    if el.get("out_of_service"):
-                        self._draw_dotted_line(col1, s0, s1, line_w)
-                    else:
-                        pygame.draw.line(self.screen, col1, s0, s1, line_w)
-                        if el.get("green_path") and el.get("green_path_dir"):
-                            self._draw_track_bar_arrows(s0, s1, el["green_path_dir"])
-
-                if not is_vis:
-                    continue
-
-                nbr_ids = []
-                if isinstance(el.get("neighbors"), dict):
-                    nbr_ids = [nid for d_list in el.get("neighbors", {}).values() for nid in d_list]
-                for nid in nbr_ids:
-                    pair_key = (eid, nid) if eid < nid else (nid, eid)
-                    if pair_key in drawn_pairs or nid not in elements:
-                        continue
-                    nbr = elements[nid]
-                    if nbr.get("elem_type") == "turnout":
-                        continue
-                    drawn_pairs.add(pair_key)
-                    col2 = track_colors.get(nid) or self._track_color(nbr, flash_on, ref_now)
-                    if nid in track_endpoints:
-                        np0, np1 = track_endpoints[nid]
-                        best_pair = min(
-                            ((a, b) for a in (p0, p1) for b in (np0, np1)),
-                            key=lambda ab: math.hypot(ab[0][0] - ab[1][0], ab[0][1] - ab[1][1]),
-                        )
-                        g_dir = (el.get("green_path_dir") or nbr.get("green_path_dir")) if (el.get("green_path") and nbr.get("green_path")) else None
-                        self._draw_octilinear_link(best_pair[0], best_pair[1], col1, col2, line_w, green_dir=g_dir)
-
-            elif etype == "turnout":
-                t_log = self.get_elem_logical_pos(el)
-                tsx, tsy = self.logical_to_screen(t_log[0], t_log[1])
+        to_sz = max(4 if self.zoom < 0.55 else 6, int(7 * self.zoom))
+        gap_px = float(to_sz + max(6, int(10 * self.zoom)))
+        min_tail_px = float(max(6, int(8 * self.zoom)))
+        inactive_track_trims: Dict[Tuple[str, int], float] = {}
+        turnout_inactive_map: Dict[str, str] = {}
+        for tid in vis_turnout_ids:
+            tel = elements[tid]
+            tlx, tly, _, norm_id, rev_id, _, _, _, _ = turnout_geoms[tid]
+            inact_id = rev_id if tel.get("state", 0) == 0 else norm_id
+            turnout_inactive_map[tid] = inact_id
+            if inact_id and inact_id in track_geoms:
+                tsx, tsy = logical_to_screen(tlx, tly)
                 if not self._is_point_visible(tsx, tsy, margin_x=180, margin_y=180):
                     continue
-                common_id = el.get("common_neighbor", "")
-                norm_id = el.get("normal_neighbor", "")
-                rev_id = el.get("reverse_neighbor", "")
-                active_id = norm_id if el.get("state", 0) == 0 else rev_id
-                inactive_id = rev_id if el.get("state", 0) == 0 else norm_id
+                is0, is1 = _get_trk_pts(inact_id)
+                d0 = math.hypot(is0[0] - tsx, is0[1] - tsy)
+                d1 = math.hypot(is1[0] - tsx, is1[1] - tsy)
+                end_idx = 0 if d0 <= d1 else 1
+                near_d = d0 if end_idx == 0 else d1
+                if near_d < gap_px:
+                    need = gap_px - near_d
+                    key_tr = (inact_id, end_idx)
+                    if need > inactive_track_trims.get(key_tr, 0.0):
+                        inactive_track_trims[key_tr] = need
 
-                if inactive_id and inactive_id in elements:
-                    inbr = elements[inactive_id]
+        # 1. Draw Visible Track Bars & Topological Links
+        for eid in vis_track_ids:
+            el = elements[eid]
+            col1 = track_colors[eid]
+            _, _, p0, p1, _, _, _, _, nbr_ids = track_geoms[eid]
+            s0, s1 = track_screen_pts[eid]
+            draw_s0, draw_s1 = s0, s1
+            if inactive_track_trims:
+                t0_px = inactive_track_trims.get((eid, 0), 0.0)
+                t1_px = inactive_track_trims.get((eid, 1), 0.0)
+                if t0_px > 0.0 or t1_px > 0.0:
+                    draw_s0, draw_s1 = self._trim_screen_segment_ends(s0, s1, t0_px, t1_px)
+            is_vis = self._is_seg_visible(s0, s1, margin=120)
+            if is_vis and self._is_seg_visible(s0, s1, margin=60):
+                visible_track_screen_pts.append((draw_s0, draw_s1))
+                if el.get("out_of_service"):
+                    self._draw_dotted_line(col1, draw_s0, draw_s1, line_w)
+                else:
+                    pygame.draw.line(self.screen, col1, draw_s0, draw_s1, line_w)
+                    if (
+                        line_w >= 4
+                        and el.get("hw_occupied")
+                        and not (el.get("inferred_occupied") and el.get("inferred_confirmed", False))
+                    ):
+                        pygame.draw.line(self.screen, COLOR_BG, draw_s0, draw_s1, max(1, line_w - 4))
+                    if el.get("green_path") and el.get("green_path_dir"):
+                        self._draw_track_bar_arrows(draw_s0, draw_s1, el["green_path_dir"])
+
+            if not is_vis:
+                continue
+
+            for nid in nbr_ids:
+                pair_key = (eid, nid) if eid < nid else (nid, eid)
+                if pair_key in drawn_pairs or nid not in elements:
+                    continue
+                nbr = elements[nid]
+                if nbr.get("elem_type") == "turnout":
+                    continue
+                drawn_pairs.add(pair_key)
+                col2 = _get_col(nid)
+                if nid in track_geoms:
+                    np0, np1 = track_geoms[nid][2], track_geoms[nid][3]
+                    best_pair = min(
+                        ((a, b) for a in (p0, p1) for b in (np0, np1)),
+                        key=lambda ab: math.hypot(ab[0][0] - ab[1][0], ab[0][1] - ab[1][1]),
+                    )
+                    g_dir = (el.get("green_path_dir") or nbr.get("green_path_dir")) if (el.get("green_path") and nbr.get("green_path")) else None
+                    self._draw_octilinear_link(best_pair[0], best_pair[1], col1, col2, line_w, green_dir=g_dir)
+
+        for eid in vis_turnout_ids:
+            el = elements[eid]
+            col1 = track_colors[eid]
+            tlx, tly, common_id, norm_id, rev_id, _, _, _, _ = turnout_geoms[eid]
+            tsx, tsy = logical_to_screen(tlx, tly)
+            if not self._is_point_visible(tsx, tsy, margin_x=180, margin_y=180):
+                continue
+            t_log = (tlx, tly)
+            active_id = norm_id if el.get("state", 0) == 0 else rev_id
+            inactive_id = turnout_inactive_map.get(eid, rev_id if el.get("state", 0) == 0 else norm_id)
+
+            if inactive_id and inactive_id in elements:
+                inbr = elements[inactive_id]
+                if inactive_id in track_geoms:
+                    ip0, ip1 = track_geoms[inactive_id][2], track_geoms[inactive_id][3]
+                    target_pt = min((ip0, ip1), key=lambda p: math.hypot(p[0] - t_log[0], p[1] - t_log[1]))
+                elif inactive_id in turnout_geoms:
+                    target_pt = (turnout_geoms[inactive_id][0], turnout_geoms[inactive_id][1])
+                else:
                     target_pt = self.get_elem_logical_pos(inbr)
-                    if inactive_id in track_endpoints:
-                        ip0, ip1 = track_endpoints[inactive_id]
-                        target_pt = min((ip0, ip1), key=lambda p: math.hypot(p[0] - t_log[0], p[1] - t_log[1]))
-                    self._draw_octilinear_link(t_log, target_pt, COLOR_TURNOUT_TIE, COLOR_TURNOUT_TIE, max(1, line_w - 2))
+                if inbr.get("elem_type") == "turnout":
+                    to_pair = ("_TO_LINK", eid, inactive_id) if eid < inactive_id else ("_TO_LINK", inactive_id, eid)
+                    if to_pair not in drawn_pairs:
+                        drawn_pairs.add(to_pair)
+                        other_inact_id = turnout_inactive_map.get(inactive_id)
+                        if other_inact_id is None:
+                            other_inact_id = inbr.get("reverse_neighbor", "") if inbr.get("state", 0) == 0 else inbr.get("normal_neighbor", "")
+                        other_inact = (other_inact_id == eid)
+                        other_com = inbr.get("common_neighbor", "")
+                        other_act = inbr.get("normal_neighbor", "") if inbr.get("state", 0) == 0 else inbr.get("reverse_neighbor", "")
+                        if not other_inact and eid in (other_com, other_act):
+                            to_col = _get_col(inactive_id)
+                            to_lw = line_w
+                        else:
+                            to_col = COLOR_TURNOUT_TIE
+                            to_lw = max(1, line_w - 2)
+                        self._draw_gapped_turnout_link(
+                            t_log, target_pt, to_col, to_lw,
+                            gap_px, gap_px if other_inact else 0.0, min_tail_px,
+                        )
+                else:
+                    self._draw_gapped_turnout_link(
+                        t_log, target_pt, COLOR_TURNOUT_TIE, max(1, line_w - 2),
+                        gap_px, 0.0, min_tail_px,
+                    )
 
-                for leg_id in (common_id, active_id):
-                    if leg_id and leg_id in elements:
-                        lnbr = elements[leg_id]
-                        leg_col = track_colors.get(leg_id) or self._track_color(lnbr, flash_on, ref_now)
+            for leg_id in (common_id, active_id):
+                if leg_id and leg_id in elements:
+                    lnbr = elements[leg_id]
+                    leg_col = _get_col(leg_id)
+                    if leg_id in track_geoms:
+                        lp0, lp1 = track_geoms[leg_id][2], track_geoms[leg_id][3]
+                        target_pt = min((lp0, lp1), key=lambda p: math.hypot(p[0] - t_log[0], p[1] - t_log[1]))
+                    elif leg_id in turnout_geoms:
+                        target_pt = (turnout_geoms[leg_id][0], turnout_geoms[leg_id][1])
+                    else:
                         target_pt = self.get_elem_logical_pos(lnbr)
-                        if leg_id in track_endpoints:
-                            lp0, lp1 = track_endpoints[leg_id]
-                            target_pt = min((lp0, lp1), key=lambda p: math.hypot(p[0] - t_log[0], p[1] - t_log[1]))
-                        g_dir = (el.get("green_path_dir") or lnbr.get("green_path_dir")) if (el.get("green_path") and lnbr.get("green_path")) else None
+                    g_dir = (el.get("green_path_dir") or lnbr.get("green_path_dir")) if (el.get("green_path") and lnbr.get("green_path")) else None
+                    if lnbr.get("elem_type") == "turnout":
+                        to_pair = ("_TO_LINK", eid, leg_id) if eid < leg_id else ("_TO_LINK", leg_id, eid)
+                        if to_pair not in drawn_pairs:
+                            drawn_pairs.add(to_pair)
+                            other_inact_id = turnout_inactive_map.get(leg_id)
+                            if other_inact_id is None:
+                                other_inact_id = lnbr.get("reverse_neighbor", "") if lnbr.get("state", 0) == 0 else lnbr.get("normal_neighbor", "")
+                            if other_inact_id == eid:
+                                self._draw_gapped_turnout_link(
+                                    t_log, target_pt, col1, line_w, 0.0, gap_px, min_tail_px,
+                                )
+                            else:
+                                self._draw_octilinear_link(t_log, target_pt, col1, leg_col, line_w, green_dir=g_dir)
+                    else:
                         self._draw_octilinear_link(t_log, target_pt, col1, leg_col, line_w, green_dir=g_dir)
 
         # 1a. Dim track section separators (visible tracks only)
         self._draw_section_separators(visible_track_screen_pts)
 
-        # 1b. Draw TrackJump Line-Break Links to Connected Track/Turnout
-        for eid, el in elements.items():
-            if el.get("elem_type") == "track_jump":
-                conn_id = el.get("connected_element", "")
-                if conn_id and conn_id in elements:
-                    j_log = self.get_elem_logical_pos(el)
-                    cnbr = elements[conn_id]
-                    c_col = track_colors.get(conn_id) or self._track_color(cnbr, flash_on, ref_now)
+        # 1b. Draw TrackJump Line-Break Links (visible viewport only)
+        for eid, conn_id, jlx, jly in gcache["track_jumps"]:
+            if not (vis_x0 <= jlx <= vis_x1 and vis_y0 <= jly <= vis_y1):
+                continue
+            if conn_id and conn_id in elements:
+                j_log = (jlx, jly)
+                cnbr = elements[conn_id]
+                c_col = _get_col(conn_id)
+                if conn_id in track_geoms:
+                    cp0, cp1 = track_geoms[conn_id][2], track_geoms[conn_id][3]
+                    target_pt = min((cp0, cp1), key=lambda p: math.hypot(p[0] - jlx, p[1] - jly))
+                else:
                     target_pt = self.get_elem_logical_pos(cnbr)
-                    if conn_id in track_endpoints:
-                        cp0, cp1 = track_endpoints[conn_id]
-                        target_pt = min((cp0, cp1), key=lambda p: math.hypot(p[0] - j_log[0], p[1] - j_log[1]))
-                    g_dir = cnbr.get("green_path_dir") if cnbr.get("green_path") else None
-                    self._draw_octilinear_link(j_log, target_pt, c_col, c_col, line_w, green_dir=g_dir)
+                g_dir = cnbr.get("green_path_dir") if cnbr.get("green_path") else None
+                self._draw_octilinear_link(j_log, target_pt, c_col, c_col, line_w, green_dir=g_dir)
 
-        # 2. Gapless 1-Cell Welding (O(N) via 2.0-unit spatial grid buckets)
+        # 2. Gapless 1-Cell Welding (ONLY spatial grid buckets inside visible viewport!)
         NEIGHBOR_OFFSETS = ((0, 0), (1, 0), (0, 1), (1, 1), (-1, 1))
-        for (gx, gy), bucket_a in spatial_grid.items():
+        gx0 = int(math.floor(vis_x0))
+        gx1 = int(math.ceil(vis_x1))
+        gy0 = int(math.floor(vis_y0))
+        gy1 = int(math.ceil(vis_y1))
+        span_cells = max(0, gx1 - gx0 + 1) * max(0, gy1 - gy0 + 1)
+        if span_cells <= len(spatial_grid):
+            vis_buckets = []
+            for gx in range(gx0, gx1 + 1):
+                for gy in range(gy0, gy1 + 1):
+                    b_hit = spatial_grid.get((gx, gy))
+                    if b_hit:
+                        vis_buckets.append(((gx, gy), b_hit))
+        else:
+            vis_buckets = [
+                ((gx, gy), b) for (gx, gy), b in spatial_grid.items()
+                if gx0 <= gx <= gx1 and gy0 <= gy <= gy1
+            ]
+
+        for (gx, gy), bucket_a in vis_buckets:
             for ox, oy in NEIGHBOR_OFFSETS:
                 bucket_b = spatial_grid.get((gx + ox, gy + oy))
                 if not bucket_b:
@@ -7556,21 +9896,23 @@ class DispatcherPygameRenderer:
                 n_a = len(bucket_a)
                 for i in range(n_a):
                     tid_a, pa = bucket_a[i]
-                    col_a = track_colors[tid_a]
+                    col_a = _get_col(tid_a)
                     start_j = (i + 1) if same_cell else 0
                     for j in range(start_j, len(bucket_b)):
                         tid_b, pb = bucket_b[j]
                         if tid_a == tid_b:
                             continue
                         pair_key = (tid_a, tid_b) if tid_a < tid_b else (tid_b, tid_a)
-                        if pair_key in drawn_pairs:
+                        if pair_key in drawn_pairs or pair_key in turnout_leg_pairs:
                             continue
                         dx = pa[0] - pb[0]
                         dy = pa[1] - pb[1]
-                        if dx * dx + dy * dy <= 2.25:  # <= 1.5 units
+                        if dx * dx + dy * dy <= 0.25:  # <= 0.5 units (touching/sub-tile seam only)
                             drawn_pairs.add(pair_key)
-                            col_b = track_colors[tid_b]
-                            g_dir = (elements[tid_a].get("green_path_dir") or elements[tid_b].get("green_path_dir")) if (elements[tid_a].get("green_path") and elements[tid_b].get("green_path")) else None
+                            col_b = _get_col(tid_b)
+                            ea = elements[tid_a]
+                            eb = elements[tid_b]
+                            g_dir = (ea.get("green_path_dir") or eb.get("green_path_dir")) if (ea.get("green_path") and eb.get("green_path")) else None
                             self._draw_octilinear_link(pa, pb, col_a, col_b, line_w, green_dir=g_dir)
 
     def _get_obs_signal_halo_surface(self, r: int, rgb: Tuple[int, int, int], dim: bool = False) -> pygame.Surface:
@@ -7637,6 +9979,7 @@ class DispatcherPygameRenderer:
 
     def _draw_all_signals(self, elements: Dict[str, dict], flash_on: bool, ref_now: float, state: Optional[dict] = None):
         self._drawn_obs_signal_halos = {}
+        self._drawn_signal_screen_pts = {}
         obs_sig_map = (
             self._collect_observed_signal_halos(state if state is not None else self.current_state())
             if getattr(self, "research_mode", False) else {}
@@ -7648,14 +9991,9 @@ class DispatcherPygameRenderer:
             "ln": (205, 235, 255), "fln": (205, 235, 255),
             "bk": (135, 148, 170),
         }
-        groups: Dict[Tuple[Any, Any, str, str], List[dict]] = {}
-        for el in elements.values():
-            if el.get("elem_type") != "signal":
-                continue
-            key = (el.get("wiu_id"), el.get("sig_bit_offset"), el.get("direction", "E"), el.get("protects_element", el["id"]))
-            groups.setdefault(key, []).append(el)
-
-        pos_rank = {"top": 0, "middle": 1, "bottom": 2}
+        gcache = self._get_viewer_geom_cache(elements, state if state is not None else self.current_state())
+        vis_x0, vis_y0, vis_x1, vis_y1 = self._get_viewport_logical_bounds(220.0)
+        sel_id = self.selected_id
         zoomed_out = self.zoom < 0.55
         r = max(4 if zoomed_out else 6, int(7.5 * self.zoom))
         spacing = r * 2 + 4
@@ -7671,13 +10009,16 @@ class DispatcherPygameRenderer:
         default_dir_px = (ext, 0)
         default_chev = None if zoomed_out else chev_map["E"]
 
-        for (_, _, direction, protects_id), heads in groups.items():
-            heads.sort(key=lambda h: pos_rank.get(str(h.get("position", "top")).lower(), 0))
+        for group_wiu_id, direction, protects_id, head_ids, g_min_x, g_max_x, g_min_y, g_max_y in gcache["signal_groups"]:
+            if not (g_max_x >= vis_x0 and g_min_x <= vis_x1 and g_max_y >= vis_y0 and g_min_y <= vis_y1):
+                if not (sel_id and sel_id in head_ids) and not obs_sig_map:
+                    continue
+            heads = [elements[sid] for sid in head_ids if sid in elements]
+            if not heads:
+                continue
             anchor_head = heads[0]
             alx, aly = self.get_elem_logical_pos(anchor_head)
             asx, asy = self.logical_to_screen(alx, aly)
-            if not self._is_point_visible(asx, asy, margin_x=120, margin_y=120):
-                continue
 
             prot_el = elements.get(protects_id)
             if prot_el:
@@ -7694,12 +10035,36 @@ class DispatcherPygameRenderer:
                 step_dx = 0
                 step_dy = -spacing if psy >= asy else spacing
 
+            # Preserve each signal's Creator/layout coordinates; only auto-stack co-located heads
+            placed_base_pts: List[Tuple[float, float]] = []
+            placed_screen_pts: List[Tuple[int, int]] = []
+            has_colocated = False
+            coloc_idx = 0
+            for idx, h_el in enumerate(heads):
+                hlx, hly = self.get_elem_logical_pos(h_el)
+                has_ovr_x = (h_el["id"] in self.prefs.overrides and "x" in self.prefs.overrides[h_el["id"]])
+                if idx > 0 and not has_ovr_x and any(abs(hlx - bx) < 1e-3 and abs(hly - by) < 1e-3 for bx, by in placed_base_pts):
+                    has_colocated = True
+                    coloc_idx += 1
+                    hx = asx + coloc_idx * step_dx
+                    hy = asy + coloc_idx * step_dy
+                else:
+                    hx, hy = self.logical_to_screen(hlx, hly)
+                placed_base_pts.append((hlx, hly))
+                placed_screen_pts.append((hx, hy))
+
+            if not any(self._is_point_visible(hx, hy, margin_x=120, margin_y=120) for hx, hy in placed_screen_pts):
+                continue
+
             is_stale, _ = self.get_element_inactivity(anchor_head, ref_now)
             mast_col = COLOR_TRACK_STALE_GRAY if is_stale else COLOR_SIGNAL_MAST
-            if len(heads) > 1 and not zoomed_out:
-                end_x = asx + step_dx * (len(heads) - 1)
-                end_y = asy + step_dy * (len(heads) - 1)
-                draw_line(screen, mast_col, (asx, asy), (end_x, end_y), 3)
+            if len(placed_screen_pts) > 1 and not zoomed_out and (group_wiu_id is not None or has_colocated):
+                max_mast_span = max(48, int(64 * self.zoom))
+                for m_i in range(len(placed_screen_pts) - 1):
+                    mp0 = placed_screen_pts[m_i]
+                    mp1 = placed_screen_pts[m_i + 1]
+                    if math.hypot(mp1[0] - mp0[0], mp1[1] - mp0[1]) <= max_mast_span:
+                        draw_line(screen, mast_col, mp0, mp1, 3)
 
             if zoomed_out:
                 dir_dx, dir_dy = dir_px_map.get(direction, default_dir_px)
@@ -7708,13 +10073,9 @@ class DispatcherPygameRenderer:
 
             head_screen_pts: List[Tuple[int, int]] = []
             for idx, h_el in enumerate(heads):
-                if h_el["id"] in self.prefs.overrides and "x" in self.prefs.overrides[h_el["id"]]:
-                    hlx, hly = self.get_elem_logical_pos(h_el)
-                    hx, hy = self.logical_to_screen(hlx, hly)
-                else:
-                    hx = asx + idx * step_dx
-                    hy = asy + idx * step_dy
+                hx, hy = placed_screen_pts[idx]
                 head_screen_pts.append((hx, hy))
+                self._drawn_signal_screen_pts[h_el["id"]] = (hx, hy)
 
                 obs_info = obs_sig_map.get(h_el["id"]) if obs_sig_map else None
                 if obs_info is not None:
@@ -7740,7 +10101,7 @@ class DispatcherPygameRenderer:
 
                 h_stale, age = self.get_element_inactivity(h_el, ref_now)
 
-                curr_color = h_el.get("base_color")
+                curr_color = str(h_el.get("base_color") or "").upper()
                 if curr_color and curr_color not in ("GRAY", "DARK", "BLACK"):
                     self.last_seen_signal_colors[h_el["id"]] = curr_color
 
@@ -7759,9 +10120,16 @@ class DispatcherPygameRenderer:
                     (max(10, int(active_rgb[0] * 0.42)), max(10, int(active_rgb[1] * 0.42)), max(10, int(active_rgb[2] * 0.42)))
                 )
 
+                is_reported_dark = (
+                    curr_color in ("DARK", "BLACK")
+                    or str(h_el.get("status") or "").upper() == "DARK"
+                )
                 h_stale, age, h_eff_age, fade_ratio = self.get_element_fade_metrics(h_el, ref_now)
                 if float(h_el.get("last_packet_ts", 0.0) or 0.0) <= 0.0:
                     lamp_rgb = DARK_LAMP_COLORS.get(last_col_name, DARK_LAMP_COLORS["GRAY"])
+                elif is_reported_dark:
+                    # Approach-lit DARK/BLACK signal must not render at full bright permissive intensity
+                    lamp_rgb = dark_rgb
                 elif h_eff_age < 3.5:
                     lamp_rgb = active_rgb
                     if h_el.get("flashing", False) and not flash_on:
@@ -7863,19 +10231,69 @@ class DispatcherPygameRenderer:
         curr_state = self.current_state()
         ts_data = curr_state.get("train_scroller", {}) if isinstance(curr_state, dict) else {}
         self._draw_all_signals(elements, flash_on, ref_now, state=curr_state)
+        if not elements:
+            return
         frame_colors = getattr(self, "_frame_track_colors", {})
         show_elem_labels = self.show_labels and (self.zoom >= 0.42)
+        drawn_train_keys: Set[str] = set()
+        self.hovered_train_card_rect = None
+        hovered_card_spec: Optional[Tuple[int, int, str, bool, bool]] = None
+        m_pos_cards = pygame.mouse.get_pos()
+        cards_hover_ok = (
+            not getattr(self, "is_panning", False)
+            and 46 <= m_pos_cards[1] <= (self.height - 26)
+            and self._get_topmost_panel_at(m_pos_cards[0], m_pos_cards[1]) is None
+        )
+        gcache = self._get_viewer_geom_cache(elements, curr_state)
+        vis_x0, vis_y0, vis_x1, vis_y1 = self._get_viewport_logical_bounds(220.0)
+        sel_id = self.selected_id
 
-        for eid, el in elements.items():
-            etype = el["elem_type"]
-            if etype == "signal":
+        has_board_trains = bool(ts_data and "trains" in ts_data)
+        trn_by_elem_id: Dict[str, dict] = {}
+        trn_by_name: Dict[str, dict] = {}
+        if has_board_trains:
+            for trn in ts_data["trains"]:
+                ceid = trn.get("current_element_id")
+                if ceid:
+                    trn_by_elem_id.setdefault(ceid, trn)
+                leid = trn.get("last_element_id")
+                if leid:
+                    trn_by_elem_id.setdefault(leid, trn)
+                for oeid in (trn.get("occupied_elements") or ()):
+                    trn_by_elem_id.setdefault(oeid, trn)
+                t_nm = trn.get("train_name")
+                if t_nm:
+                    trn_by_name.setdefault(t_nm, trn)
+                a_nm = trn.get("assigned_name")
+                if a_nm:
+                    trn_by_name.setdefault(a_nm, trn)
+
+        vis_items: List[Tuple[str, float, float]] = []
+        for eid, tg in gcache["track_geoms"].items():
+            if eid == sel_id or (tg[5] >= vis_x0 and tg[4] <= vis_x1 and tg[7] >= vis_y0 and tg[6] <= vis_y1):
+                vis_items.append((eid, tg[0], tg[1]))
+        for eid, tgeom in gcache["turnout_geoms"].items():
+            if eid == sel_id or (tgeom[6] >= vis_x0 and tgeom[5] <= vis_x1 and tgeom[8] >= vis_y0 and tgeom[7] <= vis_y1):
+                vis_items.append((eid, tgeom[0], tgeom[1]))
+        lbl_pad = max(6.0, 240.0 / max(1e-6, LOGICAL_GRID_SCALE * float(self.zoom)))
+        for eid, etype, lx, ly in gcache["other_nodes"]:
+            if eid == sel_id or (
+                (vis_x0 - lbl_pad if etype == "label" else vis_x0) <= lx <= (vis_x1 + lbl_pad if etype == "label" else vis_x1)
+                and vis_y0 <= ly <= vis_y1
+            ):
+                vis_items.append((eid, lx, ly))
+        for eid, etype, lx, ly in gcache["panel_nodes"]:
+            vis_items.append((eid, lx, ly))
+
+        for eid, lx, ly in vis_items:
+            el = elements.get(eid)
+            if el is None:
                 continue
-
-            lx, ly = self.get_elem_logical_pos(el)
+            etype = el["elem_type"]
             sx, sy = self.logical_to_screen(lx, ly)
-            is_sel = (eid == self.selected_id)
+            is_sel = (eid == sel_id)
 
-            if etype not in ("ptc_datetime", "date_time", "datetime", "packet_scroller", "address_table", "train_scroller", "chat", "emp_panel"):
+            if etype not in ("ptc_datetime", "date_time", "datetime", "packet_scroller", "address_table", "train_scroller", "chat", "emp_panel", "special_locos_panel"):
                 if etype == "label":
                     if not is_sel and not self._is_point_visible(sx, sy, margin_x=240, margin_y=60):
                         continue
@@ -7924,55 +10342,58 @@ class DispatcherPygameRenderer:
                         is_dimmed = el.get("is_dimmed", False)
 
                         is_rx = False
-                        trn_st = "INFERRED" if is_inferred else "CONFIRMED"
-                        matched_trn = None
-                        if ts_data and "trains" in ts_data:
-                            for trn in ts_data["trains"]:
-                                occ_els = trn.get("occupied_elements") or []
-                                if (
-                                    trn.get("current_element_id") == eid
-                                    or trn.get("last_element_id") == eid
-                                    or eid in occ_els
-                                    or trn.get("train_name") == tname
-                                    or trn.get("assigned_name") == tname
-                                ):
-                                    matched_trn = trn
-                                    is_dimmed = is_dimmed or trn.get("is_dimmed", False)
-                                    is_rx = trn.get("is_receiving_packets", False)
-                                    trn_st = trn.get("status", trn_st).upper()
-                                    if trn.get("assigned_name"):
-                                        tname = trn["assigned_name"]
-                                    if spd is None and trn.get("speed_mph") is not None:
-                                        spd = trn.get("speed_mph")
-                                    break
+                        matched_trn = trn_by_elem_id.get(eid) or trn_by_name.get(tname) if has_board_trains else None
+                        if matched_trn is not None:
+                            is_dimmed = is_dimmed or matched_trn.get("is_dimmed", False)
+                            is_rx = matched_trn.get("is_receiving_packets", False)
+                            if matched_trn.get("assigned_name"):
+                                tname = matched_trn["assigned_name"]
+                            if spd is None and matched_trn.get("speed_mph") is not None:
+                                spd = matched_trn.get("speed_mph")
 
-                        # For a multi-track continuous train, draw ONE clean badge on its lead element
-                        # instead of repeating identical badges on every trailing occupied block.
-                        occ_span = list(matched_trn.get("occupied_elements") or []) if matched_trn else []
-                        lead_id = matched_trn.get("current_element_id") if matched_trn else None
-                        if len(occ_span) > 1 and lead_id and lead_id != eid and lead_id in elements:
+                        # Leave unconfirmed inference trains and bare hardware-occupied tracks off layout tags
+                        if matched_trn is not None:
+                            if not is_train_tagged_on_layout(matched_trn):
+                                continue
+                        elif has_board_trains or is_inferred or not (el.get("inferred_occupied") and el.get("inferred_confirmed", False)):
                             continue
 
+                        # Draw ONE clean badge strictly on this train's lead element per frame
+                        # (never repeat identical badges across trailing spans or multiple track sections)
+                        tkey_badge = str(matched_trn.get("train_key") or matched_trn.get("train_name") or tname)
+                        occ_span = list(matched_trn.get("inferred_span_elements") or matched_trn.get("occupied_elements") or [])
+                        lead_id = matched_trn.get("current_element_id")
+                        lead_el = elements.get(lead_id) if lead_id else None
+                        if lead_el is not None and lead_el.get("elem_type") == "track" and lead_id != eid:
+                            continue
+                        if tkey_badge in drawn_train_keys:
+                            continue
+                        drawn_train_keys.add(tkey_badge)
+
                         rx_dot = "● " if is_rx else ""
-                        dim_tag = " (DIMMED)" if is_dimmed else ""
+                        dim_tag = " (DIM)" if is_dimmed else ""
                         span_tag = f" ({len(occ_span)}blk)" if len(occ_span) > 1 else ""
-                        spd_txt = f"{spd:.1f}MPH" if spd is not None else ("Unk." if is_inferred else "")
-                        badge_txt = f"{rx_dot}{tname} [{trn_st[:4]}] {tdir} {spd_txt}{span_tag}{dim_tag}".strip()
+                        spd_txt = f"{spd:.1f}MPH" if spd is not None else "-.-MPH"
+                        tag_parts = [p for p in (f"{rx_dot}{tname}", tdir, spd_txt) if p]
+                        badge_txt = f"{' '.join(tag_parts)}{span_tag}{dim_tag}".strip()
 
-                        b_col = (175, 185, 195) if is_dimmed else (240, 248, 255)
-                        b_surf = self._render_cached_text(self.font_sm_bold, badge_txt, b_col)
-                        pad_w, pad_h = b_surf.get_width() + 12, b_surf.get_height() + 6
-                        badge_box = pygame.Surface((pad_w, pad_h), pygame.SRCALPHA)
-
-                        bg_rgba = (35, 45, 60, 130) if is_dimmed else (25, 95, 215, 175)
-                        border_rgba = (95, 105, 120, 160) if is_dimmed else (90, 175, 255, 215)
-                        pygame.draw.rect(badge_box, bg_rgba, (0, 0, pad_w, pad_h), border_radius=5)
-                        pygame.draw.rect(badge_box, border_rgba, (0, 0, pad_w, pad_h), 1, border_radius=5)
-                        badge_box.blit(b_surf, (6, 3))
-
+                        tag_font = getattr(self, "font_xs", self.font_sm_thin)
+                        b_col = (175, 185, 195) if is_dimmed else (225, 240, 255)
+                        b_surf = self._render_cached_text(tag_font, badge_txt, b_col)
+                        pad_w, pad_h = b_surf.get_width() + 6, b_surf.get_height() + 2
                         badge_pos = "bottom" if lpos == "top" else ("top" if lpos == "bottom" else ("right" if lpos == "left" else "left"))
-                        bx, by = self._get_label_rect(sx, sy, pad_w, pad_h, badge_pos, int(12 * self.zoom))
-                        self.screen.blit(badge_box, (bx, by))
+                        bx, by = self._get_label_rect(sx, sy, pad_w, pad_h, badge_pos, max(6, int(8 * self.zoom)))
+
+                        if cards_hover_ok and pygame.Rect(bx, by, pad_w, pad_h).collidepoint(m_pos_cards):
+                            hovered_card_spec = (bx + pad_w // 2, by + pad_h // 2, badge_txt, bool(is_dimmed), False)
+                        else:
+                            badge_box = pygame.Surface((pad_w, pad_h), pygame.SRCALPHA)
+                            bg_rgba = (30, 40, 55, 70) if is_dimmed else (24, 88, 195, 85)
+                            border_rgba = (95, 105, 120, 95) if is_dimmed else (95, 170, 245, 125)
+                            pygame.draw.rect(badge_box, bg_rgba, (0, 0, pad_w, pad_h), border_radius=3)
+                            pygame.draw.rect(badge_box, border_rgba, (0, 0, pad_w, pad_h), 1, border_radius=3)
+                            badge_box.blit(b_surf, (3, 1))
+                            self.screen.blit(badge_box, (bx, by))
 
             elif etype == "turnout":
                 col = frame_colors.get(eid) or self._track_color(el, flash_on, ref_now)
@@ -8125,6 +10546,90 @@ class DispatcherPygameRenderer:
                 if eid == self.selected_id:
                     pygame.draw.rect(self.screen, COLOR_SELECT_RING, (sx - 2, sy - 2, w + 4, h + 4), 2, border_radius=8)
 
+        if hovered_card_spec is not None:
+            hc_cx, hc_cy, hc_txt, hc_dim, _ = hovered_card_spec
+            big_font = getattr(self, "font_lg", getattr(self, "font_md", self.font_sm_bold))
+            big_col = (230, 236, 245) if hc_dim else (255, 255, 255)
+            big_surf = self._render_cached_text(big_font, hc_txt, big_col)
+            big_w, big_h = big_surf.get_width() + 14, big_surf.get_height() + 8
+            big_x = max(6, min(self.width - big_w - 6, hc_cx - big_w // 2))
+            big_y = max(48, min(self.height - big_h - 28, hc_cy - big_h // 2))
+            big_box = pygame.Surface((big_w, big_h), pygame.SRCALPHA)
+            big_bg = (42, 50, 65, 255) if hc_dim else (16, 68, 165, 255)
+            big_bd = (155, 168, 185, 255) if hc_dim else (140, 215, 255, 255)
+            pygame.draw.rect(big_box, big_bg, (0, 0, big_w, big_h), border_radius=5)
+            pygame.draw.rect(big_box, big_bd, (0, 0, big_w, big_h), 2, border_radius=5)
+            big_box.blit(big_surf, (7, 4))
+            self.screen.blit(big_box, (big_x, big_y))
+            self.hovered_train_card_rect = pygame.Rect(big_x, big_y, big_w, big_h)
+
+    def draw_changed_element_pulses(self, elements: Dict[str, dict], now_mono: Optional[float] = None):
+        """Draw concentric radiating circles for ~3 seconds around signals/turnouts whose state changed."""
+        pulses = getattr(self, "_elem_change_pulses", None)
+        if not pulses or not isinstance(elements, dict):
+            return
+        ts_now = time.monotonic() if now_mono is None else float(now_mono)
+        dur = float(getattr(self, "CHANGE_PULSE_DURATION_SEC", 3.0))
+        zoom_scale = max(0.70, min(1.60, float(self.zoom)))
+        base_r = max(8, int(round(10 * zoom_scale)))
+        max_r = base_r + max(18, int(round(32 * zoom_scale)))
+        box_half = max_r + 4
+        box_dim = box_half * 2
+        ring_surf = getattr(self, "_pulse_ring_scratch_surf", None)
+        if ring_surf is None or ring_surf.get_size() != (box_dim, box_dim):
+            ring_surf = pygame.Surface((box_dim, box_dim), pygame.SRCALPHA)
+            self._pulse_ring_scratch_surf = ring_surf
+        sig_pts = getattr(self, "_drawn_signal_screen_pts", {}) or {}
+        expired: List[str] = []
+
+        for eid, (t0, rgb) in list(pulses.items()):
+            elapsed = ts_now - t0
+            if elapsed < 0.0:
+                elapsed = 0.0
+            if elapsed >= dur:
+                expired.append(eid)
+                continue
+            el = elements.get(eid)
+            if not isinstance(el, dict):
+                continue
+            etype = el.get("elem_type")
+            if etype not in ("signal", "turnout"):
+                continue
+            if etype == "signal" and eid in sig_pts:
+                sx, sy = sig_pts[eid]
+            else:
+                lx, ly = self.get_elem_logical_pos(el)
+                sx, sy = self.logical_to_screen(lx, ly)
+            if not self._is_point_visible(sx, sy, margin_x=box_half + 16, margin_y=box_half + 16):
+                continue
+
+            fade_env = min(1.0, max(0.0, (dur - elapsed) / 0.85))
+            ring_surf.fill((0, 0, 0, 0))
+            drew_any = False
+            for ring_i in (0, 1, 2):
+                wave_raw = (elapsed * 1.0) - (ring_i / 3.0)
+                if wave_raw < 0.0:
+                    continue
+                phase = wave_raw % 1.0
+                rad = max(4, int(round(base_r + phase * (max_r - base_r))))
+                alpha = int(round(225.0 * (1.0 - phase) * fade_env))
+                if alpha <= 6:
+                    continue
+                stroke_w = 2 if phase < 0.55 else 1
+                pygame.draw.circle(
+                    ring_surf,
+                    (rgb[0], rgb[1], rgb[2], alpha),
+                    (box_half, box_half),
+                    rad,
+                    stroke_w,
+                )
+                drew_any = True
+            if drew_any:
+                self.screen.blit(ring_surf, (sx - box_half, sy - box_half))
+
+        for eid in expired:
+            pulses.pop(eid, None)
+
     # -----------------------------------------------------------------
     # Telemetry Panels, Resize Grips, & Read-Only Inspector
     # -----------------------------------------------------------------
@@ -8136,8 +10641,53 @@ class DispatcherPygameRenderer:
             pygame.draw.line(panel_surf, col, (pw - step, ph - 2), (pw - 2, ph - step), 2)
         self.panel_resize_rects[pid] = pygame.Rect(px + pw - grip_sz, py + ph - grip_sz, grip_sz, grip_sz)
 
+    def _refresh_telemetry_panel_rects(self, state: dict):
+        """Synchronize screen rects of visible telemetry panels before Z-ordered draw/hover checks."""
+        specs = (
+            ("packet_scroller", "packet_scroller", "scroller_panel_rect", 220, 85),
+            ("address_table", "address_table", "addr_table_panel_rect", 220, 85),
+            ("train_board", "train_scroller", "train_board_panel_rect", 360, 95),
+            ("chat", "chat", "chat_panel_rect", 320, 150),
+            ("emp_panel", "emp_panel", "emp_panel_rect", 360, 110),
+            ("special_locos_panel", "special_locos_panel", "special_locos_panel_rect", 360, 110),
+        )
+        for pid, sys_key, rect_attr, min_w, min_h in specs:
+            panel = state.get(sys_key)
+            if not panel and sys_key == "chat":
+                for el in (state.get("elements") or {}).values():
+                    if isinstance(el, dict) and el.get("elem_type") == "chat":
+                        panel = el
+                        break
+            if panel and isinstance(panel, dict):
+                lx, ly = self.get_elem_logical_pos(panel)
+                px, py = self.logical_to_screen(lx, ly)
+                base_w, base_h = self.get_panel_base_size(sys_key, panel)
+                w, h = max(min_w, int(base_w * self.zoom)), max(min_h, int(base_h * self.zoom))
+                setattr(self, rect_attr, pygame.Rect(px, py, w, h))
+            else:
+                setattr(self, rect_attr, pygame.Rect(0, 0, 0, 0))
+
     def draw_telemetry_panels(self, state: dict):
         self.panel_resize_rects.clear()
+        self._refresh_telemetry_panel_rects(state)
+        dispatch = {
+            "packet_scroller": self._draw_telem_scroller,
+            "address_table": self._draw_telem_addr_table,
+            "train_board": self._draw_telem_train_board,
+            "chat": self._draw_telem_chat,
+            "emp_panel": self._draw_telem_emp_panel,
+            "special_locos_panel": self._draw_telem_special_locos,
+        }
+        order = list(getattr(self, "telemetry_panel_z_order", ()))
+        for k in dispatch:
+            if k not in order:
+                order.append(k)
+        for pid in order:
+            fn = dispatch.get(pid)
+            if fn is not None:
+                fn(state)
+
+    def _draw_telem_scroller(self, state: dict):
         self.scroller_btn_rects.clear()
         self.scroller_line_rects.clear()
         self.scroller_panel_rect = pygame.Rect(0, 0, 0, 0)
@@ -8178,22 +10728,26 @@ class DispatcherPygameRenderer:
             self.scroller_panel_rect = pygame.Rect(px, py, w, h)
             if self.scroller_scroll_offset > 0:
                 title = f"{title} [SCROLLED +{self.scroller_scroll_offset} | Home=Top]"
-            btn_defs = [("copy", "Copy"), ("pgdn", "PgDn>"), ("pgup", "<PgUp"), ("top", "Top(Home)")]
+            btn_defs = [("clear_pkts", "Clr Cache"), ("copy", "Copy"), ("pgdn", "PgDn>"), ("pgup", "<PgUp"), ("top", "Top(Home)")]
             bx_cur = w - 8
             for b_key, b_lbl in btn_defs:
-                ts = self.font_sm_bold.render(b_lbl, True, (235, 245, 255))
+                ts = self.font_sm_bold.render(b_lbl, True, (255, 220, 220) if b_key == "clear_pkts" else (235, 245, 255))
                 bw_btn = ts.get_width() + 10
                 bx_cur -= bw_btn
-                if bx_cur < 170:
+                if bx_cur < 105:
                     break
                 local_r = pygame.Rect(bx_cur, 5, bw_btn, 19)
-                bg_b = (210, 120, 25) if (b_key == "top" and self.scroller_scroll_offset > 0) else (38, 52, 74)
+                bg_b = (110, 38, 46) if b_key == "clear_pkts" else ((210, 120, 25) if (b_key == "top" and self.scroller_scroll_offset > 0) else (38, 52, 74))
+                border_b = (210, 95, 105) if b_key == "clear_pkts" else COLOR_HUD_BORDER
                 pygame.draw.rect(panel_surf, bg_b, local_r, border_radius=4)
-                pygame.draw.rect(panel_surf, COLOR_HUD_BORDER, local_r, 1, border_radius=4)
+                pygame.draw.rect(panel_surf, border_b, local_r, 1, border_radius=4)
                 panel_surf.blit(ts, (bx_cur + 5, 7))
                 self.scroller_btn_rects[b_key] = pygame.Rect(px + bx_cur, py + 5, bw_btn, 19)
                 bx_cur -= 4
+            prev_sc_tc = panel_surf.get_clip()
+            panel_surf.set_clip(pygame.Rect(8, 4, max(40, bx_cur - 8), 22))
             panel_surf.blit(self.font_md.render(title, True, COLOR_CROSSING_OPEN), (10, 7))
+            panel_surf.set_clip(prev_sc_tc)
 
             start_ts = scroller.get("start_time")
             if not self.paused and start_ts:
@@ -8246,6 +10800,13 @@ class DispatcherPygameRenderer:
             self._draw_panel_resize_grip(panel_surf, scroller["id"], px, py)
             self.screen.blit(panel_surf, (px, py))
 
+    def _draw_telem_addr_table(self, state: dict):
+        self.addr_table_panel_rect = pygame.Rect(0, 0, 0, 0)
+        self.addr_table_btn_rects.clear()
+        self.wiu_col_dividers = []
+        self.hovered_wiu_row = None
+        self.hovered_wiu_row_rect = None
+        self.wiu_table_row_rects = []
         addr_table = state.get("address_table")
         if addr_table:
             lx, ly = self.get_elem_logical_pos(addr_table)
@@ -8263,7 +10824,20 @@ class DispatcherPygameRenderer:
             wius_dict = addr_table.get("wius", {})
             wius_list = list(wius_dict.items())
 
-            # Sort wius_list according to self.wiu_sort_by ("wiu", "rssi", "pkts")
+            layout_elements = state.get("elements", {})
+
+            def _resolve_layout_row_name(wid_v, winfo_v, is_ctc_v: bool) -> str:
+                wid_s_v = str(wid_v).strip()
+                if is_ctc_v:
+                    nm = self._lookup_ctc_layout_name(wid_s_v, layout_elements)
+                    if nm and nm.lower() != wid_s_v.lower():
+                        return nm
+                    cand = str(winfo_v.get("wiu_name") or "").strip()
+                    return cand if (cand and cand.lower() != wid_s_v.lower()) else ""
+                cand = str(self.lookup_wiu_name(wid_v) or winfo_v.get("wiu_name") or "").strip()
+                return cand if (cand and cand.lower() != wid_s_v.lower()) else ""
+
+            # Sort wius_list according to self.wiu_sort_by ("wiu", "name", "rssi", "pkts")
             def _get_wiu_numeric_key(item):
                 wid, winfo = item
                 wid_str = str(wid).strip()
@@ -8272,7 +10846,16 @@ class DispatcherPygameRenderer:
 
             cur_sort = getattr(self, "wiu_sort_by", "wiu")
             cur_desc = getattr(self, "wiu_sort_desc", False)
-            if cur_sort == "rssi":
+            if cur_sort == "name":
+                def _sort_key_name(item):
+                    wid, winfo = item
+                    wid_s = str(wid)
+                    is_c = bool(winfo.get("is_ctc")) or (not wid_s.lstrip("-").isdigit() and str(winfo.get("rr_code", "")).upper() == "CTC")
+                    nm = _resolve_layout_row_name(wid, winfo, is_c).lower()
+                    return (0 if nm else 1, nm, _get_wiu_numeric_key(item))
+                wius_list.sort(key=lambda item: _sort_key_name(item)[1:], reverse=cur_desc)
+                wius_list.sort(key=lambda item: _sort_key_name(item)[0])
+            elif cur_sort == "rssi":
                 def _sort_key(item):
                     wid, winfo = item
                     r = winfo.get("avg_rssi", winfo.get("rssi_avg"))
@@ -8314,17 +10897,18 @@ class DispatcherPygameRenderer:
             else:
                 title = f"{title_base}  (Total: {total_unique})"
 
-            # Clickable timeline (Research Mode), paging, and sort header buttons: [Sort] [Top] [<PgUp] [PgDn>] [Tl]
-            sort_lbl = f"Sort:{cur_sort.upper()}"
-            btn_defs = ([("timeline", "Tl")] if getattr(self, "research_mode", False) else []) + [
-                ("pgdn", "PgDn>"), ("pgup", "<PgUp"), ("top", "Top"), ("sort_cycle", sort_lbl)
-            ]
+            # Clickable clear cache, timeline (Research Mode), paging, and sort header buttons
+            sort_lbl = f"Sort:{'ID' if cur_sort == 'wiu' else cur_sort.upper()}"
+            btn_defs = [("clear_wiu", "Clr Cache")] + ([("timeline", "Tl")] if getattr(self, "research_mode", False) else [])
+            if total_items > avail_rows:
+                btn_defs.extend([("pgdn", "PgDn>"), ("pgup", "<PgUp"), ("top", "Top")])
+            btn_defs.append(("sort_cycle", sort_lbl))
             bx_cur = w - 8
             for b_key, b_lbl in btn_defs:
-                ts = self.font_sm_bold.render(b_lbl, True, (235, 245, 255))
+                ts = self.font_sm_bold.render(b_lbl, True, (255, 220, 220) if b_key == "clear_wiu" else (235, 245, 255))
                 bw_btn = ts.get_width() + 10
                 bx_cur -= bw_btn
-                if bx_cur < 155:
+                if bx_cur < 75:
                     break
                 local_r = pygame.Rect(bx_cur, 5, bw_btn, 19)
                 is_active = (b_key == "top" and self.wiu_scroll_offset > 0) or \
@@ -8332,50 +10916,108 @@ class DispatcherPygameRenderer:
                             (b_key == "pgdn" and self.wiu_scroll_offset < max_scroll) or \
                             (b_key == "sort_cycle") or \
                             (b_key == "timeline" and self.wiu_timeline_open)
-                bg_b = (20, 85, 125) if is_active else (32, 42, 58)
-                border_b = (0, 210, 255) if is_active else COLOR_HUD_BORDER
+                if b_key == "clear_wiu":
+                    bg_b = (110, 38, 46)
+                    border_b = (210, 95, 105)
+                else:
+                    bg_b = (20, 85, 125) if is_active else (32, 42, 58)
+                    border_b = (0, 210, 255) if is_active else COLOR_HUD_BORDER
                 pygame.draw.rect(panel_surf, bg_b, local_r, border_radius=4)
                 pygame.draw.rect(panel_surf, border_b, local_r, 1, border_radius=4)
                 panel_surf.blit(ts, (bx_cur + 5, 7))
                 self.addr_table_btn_rects[b_key] = pygame.Rect(px + bx_cur, py + 5, bw_btn, 19)
                 bx_cur -= 4
 
+            prev_at_tc = panel_surf.get_clip()
+            panel_surf.set_clip(pygame.Rect(8, 4, max(40, bx_cur - 8), 22))
             panel_surf.blit(self.font_md.render(title, True, COLOR_CROSSING_OPEN), (10, 7))
+            panel_surf.set_clip(prev_at_tc)
+
+            at_id = str(addr_table.get("id") or "SYS_ADDRESS_TABLE")
+            self.wiu_col_resize_elem_id = at_id
+            if not getattr(self, "wiu_col_widths", None):
+                self.wiu_col_widths = self.prefs.get_wiu_col_widths(at_id)
 
             scale_x = max(1.0, w / 520.0)
-            col_x = [int(round(ox * scale_x)) for ox in (10, 78, 174, 218, 254, 326, 396, 434, 478)]
-            hdr_cols = [
-                ("AVG RSSI", "rssi"),
-                ("WIU", "wiu"),
-                ("RR", None),
-                ("CH", None),
-                ("LAST RSSI", None),
-                ("MAX RSSI", None),
-                ("BITS/D", None),
-                ("SEQ", None),
-                ("PKTS", "pkts"),
-            ]
-            for ci, (cname, col_key) in enumerate(hdr_cols):
-                if col_x[ci] < w - 18:
-                    if col_key and cur_sort == col_key:
+            col_specs = (
+                ("avg_rssi", "AVG RSSI", "rssi", 56, 36),
+                ("id", "ID", "wiu", 72, 42),
+                ("name", "NAME", "name", 80, 44),
+                ("rr", "RR", None, 36, 24),
+                ("ch", "CH", None, 30, 24),
+                ("last_rssi", "LAST RSSI", None, 58, 36),
+                ("max_rssi", "MAX RSSI", None, 58, 36),
+                ("bits", "BITS/D", None, 42, 30),
+                ("seq", "SEQ", None, 38, 24),
+                ("pkts", "PKTS", "pkts", 42, 32),
+            )
+            col_x: List[int] = []
+            col_w: List[int] = []
+            cur_cx = 10
+            for c_pref_k, _cname, _skey, def_cw, min_cw in col_specs:
+                self.wiu_col_resize_bounds[c_pref_k] = (min_cw, 380)
+                if c_pref_k in self.wiu_col_widths:
+                    eff_cw = max(min_cw, min(380, int(self.wiu_col_widths[c_pref_k])))
+                else:
+                    eff_cw = max(min_cw, int(round(def_cw * scale_x)))
+                col_x.append(cur_cx)
+                col_w.append(eff_cw)
+                cur_cx += eff_cw
+
+            m_pos = pygame.mouse.get_pos()
+            can_hover = self._is_panel_hovered_active("address_table", m_pos[0], m_pos[1])
+
+            prev_hdr_clip = panel_surf.get_clip()
+            for ci, (c_pref_k, cname, col_key, _def_cw, _min_cw) in enumerate(col_specs):
+                cx = col_x[ci]
+                cw_i = col_w[ci]
+                if cx < w - 18:
+                    is_sorted = bool(col_key and cur_sort == col_key)
+                    if is_sorted:
                         arrow = " \u25bc" if cur_desc else " \u25b2"
                         disp_hdr = cname + arrow
                         hdr_col = (0, 240, 255)
                     else:
                         disp_hdr = cname
                         hdr_col = COLOR_LANDMARK
-                    txt_surf = self.font_sm_bold.render(disp_hdr, True, hdr_col)
-                    panel_surf.blit(txt_surf, (col_x[ci], 28))
+                    avail_hdr_w = max(14, min(cw_i - 5, (w - 10) - cx))
                     if col_key:
-                        next_x = col_x[ci + 1] if ci + 1 < len(col_x) else w - 10
-                        hdr_click_w = max(txt_surf.get_width() + 4, min(next_x - col_x[ci] - 2, 70))
-                        self.addr_table_btn_rects[f"sort_{col_key}"] = pygame.Rect(px + col_x[ci], py + 26, hdr_click_w, 18)
+                        hdr_btn_r = pygame.Rect(px + cx - 2, py + 26, avail_hdr_w + 2, 18)
+                        self.addr_table_btn_rects[f"sort_{col_key}"] = hdr_btn_r
+                        is_hdr_hov = can_hover and hdr_btn_r.collidepoint(m_pos)
+                        if is_sorted:
+                            pygame.draw.rect(panel_surf, (24, 58, 86), (cx - 2, 26, avail_hdr_w + 2, 17), border_radius=3)
+                        elif is_hdr_hov:
+                            pygame.draw.rect(panel_surf, (24, 44, 66), (cx - 2, 26, avail_hdr_w + 2, 17), border_radius=3)
+                            hdr_col = (120, 230, 255)
+                    txt_surf = self.font_sm_bold.render(disp_hdr, True, hdr_col)
+                    panel_surf.set_clip(pygame.Rect(cx, 26, avail_hdr_w, 18))
+                    panel_surf.blit(txt_surf, (cx, 28))
+                    panel_surf.set_clip(prev_hdr_clip)
 
-            layout_elements = state.get("elements", {})
+                # Interactive column resize divider at right edge of every column except the last
+                if ci < len(col_specs) - 1:
+                    div_x = cx + cw_i - 3
+                    if div_x < w - 14:
+                        div_scr_rect = pygame.Rect(px + div_x - 4, py + 25, 8, 19)
+                        self.wiu_col_dividers.append((div_scr_rect, c_pref_k, cw_i))
+                        is_div_active = (getattr(self, "wiu_col_resizing_key", None) == c_pref_k) or (
+                            can_hover and div_scr_rect.collidepoint(m_pos)
+                        )
+                        div_col = (110, 235, 255) if is_div_active else (62, 85, 115)
+                        pygame.draw.line(panel_surf, div_col, (div_x, 27), (div_x, 42), 2 if is_div_active else 1)
+                        if is_div_active:
+                            pygame.draw.line(panel_surf, (45, 115, 150), (div_x, 45), (div_x, h - 8), 1)
+
             layout_wiu_ids = {
                 int(el["wiu_id"])
                 for el in layout_elements.values()
                 if el.get("wiu_id") is not None and str(el.get("wiu_id")).lstrip("-").isdigit()
+            }
+            layout_radio_strs = {
+                str(el["radio_id"]).strip().lower()
+                for el in layout_elements.values()
+                if el.get("elem_type") == "base" and el.get("radio_id") is not None and str(el.get("radio_id")).strip()
             }
             layout_ctc_specs = [
                 str(el.get("ctc_id")).strip()
@@ -8383,12 +11025,6 @@ class DispatcherPygameRenderer:
                 if el.get("ctc_id") and str(el.get("ctc_id")).strip()
             ]
             ref_now_wiu = self.get_reference_now(state)
-
-            m_pos = pygame.mouse.get_pos()
-            can_hover = (not self.train_assign_active and not self.show_coverage_map)
-            if can_hover and self.readonly_inspector_id and self.inspector_rect.width > 0:
-                if self.inspector_rect.collidepoint(m_pos):
-                    can_hover = False
 
             self.hovered_wiu_row = None
             self.hovered_wiu_row_rect = None
@@ -8401,7 +11037,7 @@ class DispatcherPygameRenderer:
                     break
                 chs = ",".join(map(str, winfo.get("channels", [])))
                 rr_code = str(winfo.get("rr_code", "DEF"))
-                wid_str = str(wid)
+                wid_str = str(wid).strip()
                 is_ctc_row = bool(winfo.get("is_ctc")) or (
                     not wid_str.lstrip("-").isdigit() and rr_code.upper() == "CTC"
                 )
@@ -8413,7 +11049,11 @@ class DispatcherPygameRenderer:
                     else:
                         on_layout = bool(winfo.get("on_layout"))
                 else:
-                    on_layout = bool(winfo.get("on_layout")) or (wid_str.lstrip("-").isdigit() and int(wid_str) in layout_wiu_ids)
+                    on_layout = (
+                        bool(winfo.get("on_layout"))
+                        or (wid_str.lstrip("-").isdigit() and int(wid_str) in layout_wiu_ids)
+                        or (wid_str.lower() in layout_radio_strs)
+                    )
                 last_seen = float(winfo.get("last_seen", 0.0) or 0.0)
                 age_s = max(0.0, ref_now_wiu - last_seen) if last_seen > 0 else self.stale_timeout_sec
                 fade = min(1.0, max(0.0, age_s / max(1.0, self.stale_timeout_sec)))
@@ -8428,11 +11068,23 @@ class DispatcherPygameRenderer:
                     g_c = int(round(255 + (116 - 255) * fade))
                     b_c = int(round(255 + (128 - 255) * fade))
                 row_col = (r_c, g_c, b_c)
+
+                raw_layout_name = _resolve_layout_row_name(wid, winfo, is_ctc_row)
                 if is_ctc_row:
-                    disp_wiu = wid_str
+                    id_raw = wid_str
+                    disp_name = raw_layout_name if raw_layout_name else "---"
+                    disp_wiu = raw_layout_name or wid_str
                 else:
-                    wiu_name = winfo.get("wiu_name") or self.lookup_wiu_name(wid)
-                    disp_wiu = winfo.get("wiu_display_name") or format_wiu_display_name(wiu_name, wid)
+                    wiu_num_raw = winfo.get("wiu_id", wid)
+                    id_raw = str(wiu_num_raw).strip() if wiu_num_raw is not None else wid_str
+                    if not id_raw.lstrip("-").isdigit():
+                        m_dig = re.fullmatch(r"\D*(-?\d+)\D*", wid_str)
+                        if wid_str.lstrip("-").isdigit():
+                            id_raw = wid_str
+                        elif m_dig and str(rr_code).upper() != "RADIO":
+                            id_raw = m_dig.group(1)
+                    disp_name = raw_layout_name if raw_layout_name else "---"
+                    disp_wiu = format_wiu_display_name(raw_layout_name, id_raw) if raw_layout_name else id_raw
 
                 # Row hit-testing for hover pointer & click-to-research
                 row_screen_rect = pygame.Rect(px + 6, py + row_y, w - 12, 18)
@@ -8443,11 +11095,12 @@ class DispatcherPygameRenderer:
                         "wid": wid,
                         "winfo": winfo,
                         "disp_wiu": disp_wiu,
+                        "wiu_name": raw_layout_name,
                         "is_ctc": is_ctc_row,
                         "rect": row_screen_rect,
                     }
                     self.hovered_wiu_row_rect = row_screen_rect
-                    row_hl = pygame.Surface((w - 12, 18), pygame.SRCALPHA)
+                    row_hl = self._get_telem_scratch_surface("wiu_row_hl", w - 12, 18)
                     row_hl.fill((20, 80, 120, 150))
                     panel_surf.blit(row_hl, (6, row_y))
                     pygame.draw.rect(panel_surf, (0, 230, 255, 220), (6, row_y, w - 12, 18), 1, border_radius=3)
@@ -8460,12 +11113,20 @@ class DispatcherPygameRenderer:
                 max_r_str = f"{float(max_r):.1f}dBm" if max_r is not None else "---"
 
                 font_row = self.font_sm_bold if fade < 0.25 else self.font_sm_thin
-                wiu_col_max_px = max(48, col_x[2] - col_x[1] - 6)
-                disp_wiu_cell = disp_wiu
-                if font_row.size(disp_wiu_cell)[0] > wiu_col_max_px:
-                    while len(disp_wiu_cell) > 3 and font_row.size(disp_wiu_cell + "..")[0] > wiu_col_max_px:
-                        disp_wiu_cell = disp_wiu_cell[:-1]
-                    disp_wiu_cell = disp_wiu_cell + ".."
+
+                def _clip_cell_text(txt_s: str, max_px: int) -> str:
+                    s_out = str(txt_s or "")
+                    if font_row.size(s_out)[0] > max_px:
+                        while len(s_out) > 2 and font_row.size(s_out + "..")[0] > max_px:
+                            s_out = s_out[:-1]
+                        if len(s_out) < len(str(txt_s or "")):
+                            s_out = s_out + ".."
+                    return s_out
+
+                id_col_max_px = max(24, col_w[1] - 5)
+                name_col_max_px = max(24, col_w[2] - 5)
+                disp_id_cell = _clip_cell_text(id_raw, id_col_max_px)
+                disp_name_cell = _clip_cell_text(disp_name, name_col_max_px)
 
                 b_bits = int(winfo.get("base_bits") or 0)
                 chg_n = int(winfo.get("change_count") or 0)
@@ -8473,27 +11134,39 @@ class DispatcherPygameRenderer:
 
                 vals = (
                     avg_r_str,
-                    disp_wiu_cell,
-                    rr_name[:7],
-                    chs[:4],
+                    disp_id_cell,
+                    disp_name_cell,
+                    rr_name,
+                    chs,
                     last_r_str,
                     max_r_str,
-                    bits_d_str[:7],
+                    bits_d_str,
                     str(winfo.get("last_sequence", 0)),
                     str(winfo.get("packet_count", 0)),
                 )
+                prev_cell_clip = panel_surf.get_clip()
                 for ci, cval in enumerate(vals):
                     if col_x[ci] < w - 14:
-                        c_rgb = (255, 205, 85) if (ci == 6 and not is_ctc_row and chg_n > 0) else row_col
-                        panel_surf.blit(font_row.render(cval, True, c_rgb), (col_x[ci], row_y))
+                        max_cw = max(14, min(col_w[ci] - 5, (w - 10) - col_x[ci]))
+                        cell_txt = cval if ci in (1, 2) else _clip_cell_text(cval, max_cw)
+                        c_rgb = (255, 205, 85) if (ci == 7 and not is_ctc_row and chg_n > 0) else row_col
+                        panel_surf.set_clip(pygame.Rect(col_x[ci], row_y - 1, max_cw + 1, 19))
+                        panel_surf.blit(font_row.render(cell_txt, True, c_rgb), (col_x[ci], row_y))
+                panel_surf.set_clip(prev_cell_clip)
 
             self._draw_panel_resize_grip(panel_surf, addr_table["id"], px, py)
             self.screen.blit(panel_surf, (px, py))
 
+    def _draw_telem_train_board(self, state: dict):
         train_scroller = state.get("train_scroller")
         self.train_board_panel_rect = pygame.Rect(0, 0, 0, 0)
         self.train_board_btn_rects = {}
         self.train_board_sort_rects = []
+        self._train_scroller_row_rects = []
+        self._train_scroller_del_rects = []
+        self._train_scroller_gps_rects = []
+        self.hovered_train = None
+        self.hovered_train_rect = None
         if train_scroller:
             lx, ly = self.get_elem_logical_pos(train_scroller)
             px, py = self.logical_to_screen(lx, ly)
@@ -8505,9 +11178,12 @@ class DispatcherPygameRenderer:
             border_col = COLOR_SELECT_RING if self.selected_id == train_scroller["id"] else COLOR_HUD_BORDER
             pygame.draw.rect(panel_surf, border_col, (0, 0, w, h), 2, border_radius=6)
 
-            # Filter visible trains, then apply active column / recent-activity sort (or pinned board_order)
+            # Filter visible trains (omit un-dropped Potential paths; show Tentative 'Inferred' & Confirmed),
+            # then apply active column / recent-activity sort (or pinned board_order)
             filtered_trains = []
             for trn in train_scroller.get("trains", []):
+                if not is_train_visible_on_board(trn):
+                    continue
                 if not self.show_inferred_trains and not trn.get("is_rf_train"):
                     le = trn.get("last_element_id") or trn.get("current_element_id")
                     if le and le in state.get("elements", {}):
@@ -8539,6 +11215,7 @@ class DispatcherPygameRenderer:
 
             # Right-aligned header buttons: [Recent v/^] always available + [Top] [<PgUp] [PgDn>] when multi-page
             m_pos = pygame.mouse.get_pos()
+            can_hover_tb = self._is_panel_hovered_active("train_board", m_pos[0], m_pos[1])
             bx_cur = w - 8
             hdr_btns: List[Tuple[str, str, bool]] = []
             if total_items > avail_rows:
@@ -8564,7 +11241,7 @@ class DispatcherPygameRenderer:
                     break
                 local_r = pygame.Rect(bx_cur, 5, bw_btn, 19)
                 scr_r = pygame.Rect(px + bx_cur, py + 5, bw_btn, 19)
-                is_hov = scr_r.collidepoint(m_pos)
+                is_hov = can_hover_tb and scr_r.collidepoint(m_pos)
                 if b_key == "add_train":
                     bg_b = (32, 118, 82) if (is_active or is_hov) else (24, 78, 56)
                     border_b = (85, 245, 175)
@@ -8606,7 +11283,7 @@ class DispatcherPygameRenderer:
                     disp_hdr = f"{clbl}{arrow}"
                     hit_w = min(cw, max(24, (w - 26) - cx))
                     hdr_scr_rect = pygame.Rect(px + cx - 2, py + 26, hit_w, 16)
-                    is_hdr_hov = (sort_k is not None and hdr_scr_rect.collidepoint(m_pos))
+                    is_hdr_hov = (can_hover_tb and sort_k is not None and hdr_scr_rect.collidepoint(m_pos))
                     if sort_k is not None:
                         self.train_board_sort_rects.append((hdr_scr_rect, sort_k))
                     if is_sorted:
@@ -8623,14 +11300,12 @@ class DispatcherPygameRenderer:
             drawn_idx = 0
             self._train_scroller_row_rects = []
             self._train_scroller_del_rects = []
+            self._train_scroller_gps_rects = []
             self.hovered_train = None
             self.hovered_train_rect = None
             now_wall = time.time()
 
-            can_hover = (not self.train_assign_active and not self.show_coverage_map)
-            if can_hover and self.readonly_inspector_id and self.inspector_rect.width > 0:
-                if self.inspector_rect.collidepoint(m_pos):
-                    can_hover = False
+            can_hover = can_hover_tb
             visible_trains = filtered_trains[self.train_board_scroll_offset : self.train_board_scroll_offset + avail_rows]
             for trn in visible_trains:
                 if 46 + (drawn_idx + 1) * 19 > h - 4:
@@ -8648,7 +11323,9 @@ class DispatcherPygameRenderer:
                 disp_name = trn.get("assigned_name") or trn.get("train_name", "TRN")
                 if trn.get("assigned_id"):
                     disp_name = f"{disp_name} (#{trn['assigned_id']})"
-                spd_txt = trn.get("speed_str") or (f"{trn.get('speed_mph', 0.0):.1f}MPH" if trn.get("speed_mph") is not None else "Unk.")
+                spd_txt = trn.get("speed_str") or (f"{trn.get('speed_mph', 0.0):.1f}MPH" if trn.get("speed_mph") is not None else "-.-MPH")
+                if str(spd_txt).strip().upper() in ("", "UNK.", "UNK", "---"):
+                    spd_txt = "-.-MPH"
                 spd_txt = spd_txt.replace(" MPH", "MPH")
                 dir_txt = str(trn.get("direction") or "---")
                 rssi_avg = trn.get("rssi_avg")
@@ -8669,22 +11346,66 @@ class DispatcherPygameRenderer:
                 del_btn_rect = pygame.Rect(px + w - 24, py + row_y + 1, 16, 16)
                 t_del_key = trn.get("train_key") or trn.get("train_name")
                 self._train_scroller_del_rects.append((del_btn_rect, t_del_key))
-                is_del_h = del_btn_rect.collidepoint(m_pos)
+                is_del_h = can_hover and del_btn_rect.collidepoint(m_pos)
                 del_c = (255, 75, 75) if is_del_h else (160, 80, 80)
                 del_surf = self.font_sm_bold.render("x", True, del_c)
                 del_x = (w - 24) + (16 - del_surf.get_width()) // 2
                 del_y = (row_y + 1) + (16 - del_surf.get_height()) // 2
                 panel_surf.blit(del_surf, (del_x, del_y))
 
-                # Highlight row if hovered
-                is_row_hovered = can_hover and row_screen_rect.collidepoint(m_pos) and not is_del_h
+                # Highlight row if Special Loco or hovered
+                sl_key_t = str(trn.get("special_loco_key") or "").strip()
+                sl_col_t = parse_hex_color_rgb(trn.get("special_loco_color"), default=(255, 195, 40)) if sl_key_t else None
+                sl_subdued_t = self._subdue_special_loco_rgb(sl_col_t) if sl_col_t is not None else None
+                sl_age_t = age_sec
+                if sl_key_t:
+                    sl_ent_t = self._resolve_special_loco_entry(sl_key_t, state)
+                    sl_ls_t = float((sl_ent_t or {}).get("last_seen") or 0.0)
+                    eff_rx_t = max(last_rx_ts, sl_ls_t) if sl_ls_t > 0.0 else last_rx_ts
+                    sl_age_t = max(0.0, now_wall - eff_rx_t)
+                sl_fade_max_t = max(5.0, float((state.get("special_locos_panel") or {}).get("fade_timeout_sec", fade_max) or fade_max))
+                sl_faded_t = (
+                    sl_subdued_t
+                    if (sl_col_t is not None and is_dimmed)
+                    else (
+                        self._fade_special_loco_rgb(sl_col_t, sl_age_t, sl_fade_max_t)
+                        if sl_col_t is not None
+                        else None
+                    )
+                )
+                is_sl_sel_t = bool(sl_key_t and getattr(self, "special_loco_history_key", None) == sl_key_t)
+
+                loco_gps_info = self._resolve_train_board_loco_gps(trn, state)
+                has_gps_btn = loco_gps_info is not None and w >= 120
+                gps_btn_local = None
+                is_gps_h = False
+                is_gps_active = False
+                if has_gps_btn:
+                    gps_btn_local = pygame.Rect(w - 60, row_y + 1, 32, 15)
+                    gps_btn_rect = pygame.Rect(px + gps_btn_local.x, py + gps_btn_local.y, gps_btn_local.width, gps_btn_local.height)
+                    self._train_scroller_gps_rects.append((gps_btn_rect, trn))
+                    is_gps_h = can_hover and gps_btn_rect.collidepoint(m_pos)
+                    tkey_cur = str(t_del_key or "").strip()
+                    is_gps_active = bool(tkey_cur and self.map_selected_train_key == tkey_cur and self.map_selected_gps is not None)
+
+                is_row_hovered = can_hover and row_screen_rect.collidepoint(m_pos) and not is_del_h and not is_gps_h
+                if sl_key_t and sl_col_t is not None and sl_faded_t is not None:
+                    draw_sl_t = sl_col_t if (is_row_hovered or is_sl_sel_t) else sl_faded_t
+                    row_hl = self._get_telem_scratch_surface("tb_row_hl", w - 38, 18)
+                    alpha_sl = 80 if (is_row_hovered or is_sl_sel_t) else 42
+                    row_hl.fill((draw_sl_t[0], draw_sl_t[1], draw_sl_t[2], alpha_sl))
+                    panel_surf.blit(row_hl, (10, row_y))
+                    ring_a = 255 if (is_row_hovered or is_sl_sel_t) else 190
+                    pygame.draw.rect(panel_surf, (draw_sl_t[0], draw_sl_t[1], draw_sl_t[2], ring_a), (10, row_y, w - 38, 18), 2 if is_sl_sel_t else 1, border_radius=3)
+                    pygame.draw.rect(panel_surf, draw_sl_t, (11, row_y + 2, 4, 14), border_radius=2)
                 if is_row_hovered:
                     self.hovered_train = trn
                     self.hovered_train_rect = row_screen_rect
-                    row_hl = pygame.Surface((w - 38, 18), pygame.SRCALPHA)
-                    row_hl.fill((35, 75, 125, 160))
-                    panel_surf.blit(row_hl, (10, row_y))
-                    pygame.draw.rect(panel_surf, (80, 200, 255, 230), (10, row_y, w - 38, 18), 1, border_radius=3)
+                    if not sl_key_t:
+                        row_hl = self._get_telem_scratch_surface("tb_row_hl", w - 38, 18)
+                        row_hl.fill((35, 75, 125, 160))
+                        panel_surf.blit(row_hl, (10, row_y))
+                        pygame.draw.rect(panel_surf, (80, 200, 255, 230), (10, row_y, w - 38, 18), 1, border_radius=3)
 
                 # Base source & text colors
                 if src == "Observed" or trn.get("is_observed"):
@@ -8724,34 +11445,53 @@ class DispatcherPygameRenderer:
                         base_src_col = (90, 255, 130)
                         base_col = (180, 255, 190)
 
-                if is_dimmed:
+                if sl_key_t and sl_faded_t is not None and sl_subdued_t is not None:
+                    st_col = sl_faded_t
+                    col = sl_subdued_t if is_dimmed else fade_rgb_by_age(base_col, sl_age_t, sl_fade_max_t, target_rgb=sl_subdued_t)
+                    trd_target = sl_subdued_t
+                    trd_age = sl_age_t
+                    trd_max = sl_fade_max_t
+                elif is_dimmed:
                     st_col = (120, 125, 135)
                     col = (130, 135, 145)
+                    trd_target = (78, 84, 96)
+                    trd_age = age_sec
+                    trd_max = fade_max
                 else:
                     st_col = fade_rgb_by_age(base_src_col, age_sec, fade_max)
                     col = fade_rgb_by_age(base_col, age_sec, fade_max)
+                    trd_target = (78, 84, 96)
+                    trd_age = age_sec
+                    trd_max = fade_max
 
                 if trend_code == "TOWARDS":
-                    trd_col = fade_rgb_by_age((70, 245, 135), age_sec, fade_max)
+                    trd_col = fade_rgb_by_age((70, 245, 135), trd_age, trd_max, target_rgb=trd_target)
                 elif trend_code == "AWAY":
-                    trd_col = fade_rgb_by_age((255, 125, 85), age_sec, fade_max)
+                    trd_col = fade_rgb_by_age((255, 125, 85), trd_age, trd_max, target_rgb=trd_target)
                 else:
-                    trd_col = fade_rgb_by_age((145, 155, 170), age_sec, fade_max)
+                    trd_col = fade_rgb_by_age((145, 155, 170), trd_age, trd_max, target_rgb=trd_target)
 
                 mot_col = fade_rgb_by_age(
                     (80, 245, 140) if mot_txt == "MOV" else ((255, 195, 70) if mot_txt == "STOP" else (125, 130, 140)),
-                    age_sec, fade_max,
+                    trd_age, trd_max, target_rgb=trd_target,
                 )
                 lgt_col = fade_rgb_by_age(
                     (255, 235, 95) if lgt_txt == "ON" else (125, 130, 140),
-                    age_sec, fade_max,
+                    trd_age, trd_max, target_rgb=trd_target,
                 )
 
-                # Draw columns within panel bounds (leaving space for [x] button)
-                right_lim = w - 28
-                panel_surf.blit(self.font_sm_bold.render(src_badge[:11], True, st_col), (10, row_y))
-                if 102 + 20 < right_lim:
-                    panel_surf.blit(self.font_sm_thin.render(disp_name[:18], True, col), (102, row_y))
+                # Draw columns within panel bounds (leaving space for optional [GPS] and [x] buttons)
+                right_lim = (w - 64) if has_gps_btn else (w - 28)
+                prev_row_clip = panel_surf.get_clip()
+                panel_surf.set_clip(pygame.Rect(10, row_y, max(20, right_lim - 10), 18))
+                name_x_t = 102
+                disp_show_t = disp_name[:18]
+                if sl_key_t and sl_faded_t is not None:
+                    sl_badge_n = str(trn.get("special_loco_name") or disp_name or sl_key_t).strip()
+                    disp_show_t = f"*{sl_badge_n}"[:18]
+                panel_surf.blit(self.font_sm_bold.render(src_badge[:11], True, sl_faded_t if sl_faded_t is not None else st_col), (14 if sl_key_t else 10, row_y))
+                if name_x_t + 20 < right_lim:
+                    panel_surf.blit(self.font_sm_bold.render(disp_show_t, True, sl_faded_t) if sl_faded_t is not None else self.font_sm_thin.render(disp_show_t, True, col), (name_x_t, row_y))
                 if 234 + 20 < right_lim:
                     panel_surf.blit(self.font_sm_thin.render(spd_txt[:9], True, col), (234, row_y))
                 if 302 + 16 < right_lim:
@@ -8769,10 +11509,23 @@ class DispatcherPygameRenderer:
                 if 562 + 24 < right_lim and loc_txt:
                     rem_chars = max(6, int((right_lim - 562) / 6.5))
                     panel_surf.blit(self.font_sm_thin.render(loc_txt[:rem_chars], True, col), (562, row_y))
+                panel_surf.set_clip(prev_row_clip)
+
+                if has_gps_btn and gps_btn_local is not None:
+                    gps_bg = (30, 118, 146) if (is_gps_h or is_gps_active) else (22, 68, 86)
+                    gps_bd = (0, 240, 255) if (is_gps_h or is_gps_active) else (0, 185, 220)
+                    gps_fg = (242, 254, 255) if (is_gps_h or is_gps_active) else (200, 244, 255)
+                    pygame.draw.rect(panel_surf, gps_bg, gps_btn_local, border_radius=3)
+                    pygame.draw.rect(panel_surf, gps_bd, gps_btn_local, 1, border_radius=3)
+                    gps_surf = self.font_sm.render("GPS", True, gps_fg)
+                    gx_off = gps_btn_local.x + max(1, (gps_btn_local.width - gps_surf.get_width()) // 2)
+                    gy_off = gps_btn_local.y + max(0, (gps_btn_local.height - gps_surf.get_height()) // 2)
+                    panel_surf.blit(gps_surf, (gx_off, gy_off))
                 drawn_idx += 1
             self._draw_panel_resize_grip(panel_surf, train_scroller["id"], px, py)
             self.screen.blit(panel_surf, (px, py))
 
+    def _draw_telem_chat(self, state: dict):
         # 4. CHAT PANEL
         self.chat_panel_rect = pygame.Rect(0, 0, 0, 0)
         self.chat_btn_rects.clear()
@@ -8837,18 +11590,29 @@ class DispatcherPygameRenderer:
             inc_valid = (not self.chat_include_regex.strip()) or (compile_safe_chat_regex(self.chat_include_regex) is not None)
             exc_valid = (not self.chat_exclude_regex.strip()) or (compile_safe_chat_regex(self.chat_exclude_regex) is not None)
 
+            te_ch = self._get_text_editor()
             pygame.draw.rect(panel_surf, (14, 20, 30), inc_rect_local, border_radius=3)
             inc_bd = (255, 85, 85) if not inc_valid else ((80, 225, 255) if inc_act else (55, 75, 100))
             pygame.draw.rect(panel_surf, inc_bd, inc_rect_local, 1, border_radius=3)
-            inc_txt = f"Incl RegEx: {self.chat_include_regex}" + ("|" if (inc_act and cursor_on) else "")
-            panel_surf.blit(self.font_sm_thin.render(inc_txt[:max(10, (inc_rect_local.width - 10) // 7)], True, (190, 235, 255) if inc_act or self.chat_include_regex else (120, 140, 165)), (inc_rect_local.x + 5, inc_rect_local.y + 2))
+            te_ch.draw_text_in_box(
+                panel_surf, inc_rect_local, self.font_sm_thin, self.chat_include_regex,
+                "chat:include_regex", is_active=inc_act,
+                text_color=(190, 235, 255) if inc_act or self.chat_include_regex else (120, 140, 165),
+                pad_x=5, text_y=inc_rect_local.y + 2, prefix="Incl RegEx: ",
+                prefix_color=(140, 185, 215), screen_offset=(px, py),
+            )
             self.chat_btn_rects["input_include_regex"] = pygame.Rect(px + inc_rect_local.x, py + inc_rect_local.y, inc_rect_local.width, inc_rect_local.height)
 
             pygame.draw.rect(panel_surf, (14, 20, 30), exc_rect_local, border_radius=3)
             exc_bd = (255, 85, 85) if not exc_valid else ((255, 175, 80) if exc_act else (55, 75, 100))
             pygame.draw.rect(panel_surf, exc_bd, exc_rect_local, 1, border_radius=3)
-            exc_txt = f"Excl RegEx: {self.chat_exclude_regex}" + ("|" if (exc_act and cursor_on) else "")
-            panel_surf.blit(self.font_sm_thin.render(exc_txt[:max(10, (exc_rect_local.width - 10) // 7)], True, (255, 210, 175) if exc_act or self.chat_exclude_regex else (120, 140, 165)), (exc_rect_local.x + 5, exc_rect_local.y + 2))
+            te_ch.draw_text_in_box(
+                panel_surf, exc_rect_local, self.font_sm_thin, self.chat_exclude_regex,
+                "chat:exclude_regex", is_active=exc_act,
+                text_color=(255, 210, 175) if exc_act or self.chat_exclude_regex else (120, 140, 165),
+                pad_x=5, text_y=exc_rect_local.y + 2, prefix="Excl RegEx: ",
+                prefix_color=(215, 165, 130), screen_offset=(px, py),
+            )
             self.chat_btn_rects["input_exclude_regex"] = pygame.Rect(px + exc_rect_local.x, py + exc_rect_local.y, exc_rect_local.width, exc_rect_local.height)
 
             # Permanent Chat notice banner (always visible regardless of Clear, Mute, Scroll, or RegEx filters)
@@ -8967,23 +11731,25 @@ class DispatcherPygameRenderer:
             msg_act = (self.chat_active_field == "message")
             pygame.draw.rect(panel_surf, (12, 16, 24), inp_loc, border_radius=4)
             pygame.draw.rect(panel_surf, (80, 230, 255) if msg_act else (65, 85, 110), inp_loc, 2 if msg_act else 1, border_radius=4)
-            if self.chat_input_buffer or msg_act:
-                max_inp_chars = max(8, (inp_w - 12) // 7)
-                disp_inp = self.chat_input_buffer[-max_inp_chars:] + ("|" if (msg_act and cursor_on) else "")
-                panel_surf.blit(self.font_sm.render(disp_inp, True, (245, 250, 255)), (inp_loc.x + 6, inp_loc.y + 3))
-            else:
-                ph = "Type message (@name, **bold**, [red]..."
-                panel_surf.blit(self.font_sm_thin.render(ph[:max(8, (inp_w - 12) // 7)], True, (110, 125, 145)), (inp_loc.x + 6, inp_loc.y + 3))
+            te_ch.draw_text_in_box(
+                panel_surf, inp_loc, self.font_sm, self.chat_input_buffer,
+                "chat:message", is_active=msg_act, text_color=(245, 250, 255),
+                placeholder="Type message (@name, **bold**, [red]...",
+                placeholder_color=(110, 125, 145), pad_x=6, text_y=inp_loc.y + 3,
+                screen_offset=(px, py),
+            )
             self.chat_btn_rects["input_message"] = pygame.Rect(px + inp_loc.x, py + inp_loc.y, inp_loc.width, inp_loc.height)
 
             self._draw_panel_resize_grip(panel_surf, chat_panel.get("id", "SYS_CHAT"), px, py)
             self.screen.blit(panel_surf, (px, py))
 
+    def _draw_telem_emp_panel(self, state: dict):
         # 5. EMP CONVERSATION TRACKER PANEL
         self.emp_panel_rect = pygame.Rect(0, 0, 0, 0)
         self.emp_panel_btn_rects = {}
         self.emp_panel_sort_rects = []
         self.emp_panel_row_rects = []
+        self.emp_panel_gps_rects = []
         self.emp_panel_del_rects = []
         self.emp_panel_col_dividers = []
         self.emp_panel_cell_rects = []
@@ -9000,7 +11766,7 @@ class DispatcherPygameRenderer:
             w, h = max(360, int(base_w * self.zoom)), max(110, int(base_h * self.zoom))
             self.emp_panel_rect = pygame.Rect(px, py, w, h)
 
-            panel_surf = pygame.Surface((w, h), pygame.SRCALPHA)
+            panel_surf = self._get_telem_scratch_surface("emp_panel_surf", w, h)
             panel_surf.fill(COLOR_HUD_BG)
             ep_id = emp_panel.get("id", "SYS_EMP_PANEL")
             border_col = COLOR_SELECT_RING if self.selected_id == ep_id else COLOR_HUD_BORDER
@@ -9040,6 +11806,7 @@ class DispatcherPygameRenderer:
 
             # Right-aligned scroll + Recent sort buttons matching Train Board & Packet Scroller
             m_pos = pygame.mouse.get_pos()
+            can_hover_emp = self._is_panel_hovered_active("emp_panel", m_pos[0], m_pos[1])
             bx_cur = w - 8
             hdr_btns: List[Tuple[str, str, bool]] = []
             if total_items > avail_rows:
@@ -9064,7 +11831,7 @@ class DispatcherPygameRenderer:
                     break
                 local_r = pygame.Rect(bx_cur, 5, bw_btn, 19)
                 scr_r = pygame.Rect(px + bx_cur, py + 5, bw_btn, 19)
-                is_hov = scr_r.collidepoint(m_pos)
+                is_hov = can_hover_emp and scr_r.collidepoint(m_pos)
                 if b_key == "recent" and is_active:
                     bg_b = (42, 92, 132)
                     border_b = (255, 210, 75)
@@ -9103,9 +11870,10 @@ class DispatcherPygameRenderer:
             link_w = max(85, min(link_max, int(self.emp_col_widths.get("link") or def_link_w)))
             sum_x = link_x + link_w + 6
             del_x = w - 20 - sb_pad
-            rssi_x = w - 128 - sb_pad
-            cnt_x = w - 68 - sb_pad
-            sum_w = max(40, (rssi_x if w >= 480 else del_x) - sum_x - 6)
+            gps_btn_x = del_x - 34
+            cnt_x = gps_btn_x - 42
+            rssi_x = cnt_x - 56
+            sum_w = max(40, (rssi_x if w >= 480 else (gps_btn_x if w >= 300 else del_x)) - sum_x - 6)
 
             emp_cols: List[Tuple[int, int, str, str]] = [
                 (10, msg_w, "MSG", "msg"),
@@ -9125,7 +11893,7 @@ class DispatcherPygameRenderer:
                 arrow = (" v" if cur_sort_desc else " ^") if is_sorted else ""
                 disp_hdr = f"{clbl}{arrow}"
                 hdr_scr_rect = pygame.Rect(px + cx - 2, py + col_y - 2, max(20, cw - 3), 16)
-                is_hdr_hov = hdr_scr_rect.collidepoint(m_pos)
+                is_hdr_hov = can_hover_emp and hdr_scr_rect.collidepoint(m_pos)
                 self.emp_panel_sort_rects.append((hdr_scr_rect, sort_k))
                 if is_sorted:
                     pygame.draw.rect(panel_surf, (28, 66, 98), (cx - 2, col_y - 2, max(20, cw), 16), border_radius=3)
@@ -9149,7 +11917,7 @@ class DispatcherPygameRenderer:
                     continue
                 div_scr_rect = pygame.Rect(px + div_x - 5, py + col_y - 2, 10, 18)
                 self.emp_panel_col_dividers.append((div_scr_rect, div_key, div_cur_w))
-                is_div_active = (getattr(self, "emp_col_resizing_key", None) == div_key) or div_scr_rect.collidepoint(m_pos)
+                is_div_active = (getattr(self, "emp_col_resizing_key", None) == div_key) or (can_hover_emp and div_scr_rect.collidepoint(m_pos))
                 div_col = (110, 235, 255) if is_div_active else (70, 95, 130)
                 pygame.draw.line(panel_surf, div_col, (div_x, col_y - 1), (div_x, col_y + 14), 2 if is_div_active else 1)
                 if is_div_active:
@@ -9194,7 +11962,7 @@ class DispatcherPygameRenderer:
                     ry = 50 + idx * row_h
                     row_local_rect = pygame.Rect(6, ry - 1, w - 18, row_h)
                     row_scr_rect = pygame.Rect(px + 6, py + ry - 1, w - 18, row_h)
-                    corr_matches = find_correlated_elements_for_emp(entry, elements_map)
+                    corr_matches = self._find_correlated_elements_for_emp_cached(entry, elements_map, state=state)
                     eff_lat, eff_lon, corr_eid, corr_el = resolve_emp_row_gps(entry, corr_matches)
                     is_correlated = bool(corr_matches)
                     has_gps = eff_lat is not None and eff_lon is not None
@@ -9212,9 +11980,24 @@ class DispatcherPygameRenderer:
                     conv_k = str(entry.get("conv_key") or f"{entry.get('src', '?')}->{entry.get('dst', '?')}")
                     del_btn_scr = pygame.Rect(px + del_x, py + ry, 16, 15)
                     self.emp_panel_del_rects.append((del_btn_scr, conv_k))
-                    is_del_hov = del_btn_scr.collidepoint(m_pos)
+                    is_del_hov = can_hover_emp and del_btn_scr.collidepoint(m_pos)
 
-                    is_row_hov = row_scr_rect.collidepoint(m_pos) and not is_del_hov
+                    has_gps_btn = bool(has_gps and w >= 300)
+                    gps_btn_local = None
+                    is_gps_hov = False
+                    is_gps_active = False
+                    if has_gps_btn:
+                        gps_btn_local = pygame.Rect(gps_btn_x, ry + 1, 30, 15)
+                        gps_btn_scr = pygame.Rect(px + gps_btn_x, py + ry + 1, 30, 15)
+                        self.emp_panel_gps_rects.append((gps_btn_scr, row_entry))
+                        is_gps_hov = can_hover_emp and gps_btn_scr.collidepoint(m_pos) and not is_del_hov
+                        is_gps_active = bool(
+                            self.map_selected_conv_key
+                            and self.map_selected_conv_key == entry.get("conv_key")
+                            and self.map_selected_gps is not None
+                        )
+
+                    is_row_hov = can_hover_emp and row_scr_rect.collidepoint(m_pos) and not is_del_hov and not is_gps_hov
                     if is_row_hov:
                         self.hovered_emp_any_row = row_entry
                         self.hovered_emp_any_rect = row_scr_rect
@@ -9228,32 +12011,50 @@ class DispatcherPygameRenderer:
                                 packet_count=int(entry.get("packet_count", 0) or 0),
                             )
 
+                    sl_key_e = str(entry.get("special_loco_key") or "").strip()
+                    sl_rgb_e = parse_hex_color_rgb(entry.get("special_loco_color"), default=(255, 195, 40)) if sl_key_e else None
+                    tier = str(entry.get("tier", "normal")).lower()
+                    is_persistent = bool(entry.get("persistent", tier in ("red", "cyan", "blue")))
+                    last_seen = float(entry.get("last_seen", 0.0) or 0.0)
+                    age_sec = max(0.0, now_ts - last_seen) if last_seen > 0.0 else float(entry.get("age_sec", fade_max) or fade_max)
+                    if sl_key_e and sl_rgb_e is not None:
+                        sl_ent_e = self._resolve_special_loco_entry(sl_key_e, state)
+                        sl_ls_e = float((sl_ent_e or {}).get("last_seen") or 0.0)
+                        ls_eff_e = max(last_seen, sl_ls_e) if sl_ls_e > 0.0 else last_seen
+                        sl_age_e = max(0.0, now_ts - ls_eff_e) if ls_eff_e > 0.0 else age_sec
+                        sl_fade_e = sl_rgb_e if is_persistent else self._fade_special_loco_rgb(sl_rgb_e, sl_age_e, fade_max)
+                    else:
+                        sl_fade_e = None
                     is_row_map_sel = bool(
-                        has_gps
-                        and self.map_selected_conv_key
-                        and self.map_selected_conv_key == entry.get("conv_key")
+                        (has_gps and self.map_selected_conv_key and self.map_selected_conv_key == entry.get("conv_key"))
+                        or (sl_key_e and self.special_loco_history_key == sl_key_e)
                     )
                     is_row_hist_sel = bool(
                         self.emp_history_conv_key
                         and self.emp_history_conv_key == entry.get("conv_key")
                     )
                     if is_row_map_sel or is_row_hist_sel:
-                        fill_sel = (74, 24, 58, 190) if is_correlated else (24, 72, 92, 180)
-                        ring_sel = (255, 110, 205) if is_correlated else (0, 225, 255)
+                        fill_sel = (sl_rgb_e[0], sl_rgb_e[1], sl_rgb_e[2], 78) if sl_rgb_e else ((74, 24, 58, 190) if is_correlated else (24, 72, 92, 180))
+                        ring_sel = sl_rgb_e if sl_rgb_e else ((255, 110, 205) if is_correlated else (0, 225, 255))
                         pygame.draw.rect(panel_surf, fill_sel, row_local_rect, border_radius=3)
-                        pygame.draw.rect(panel_surf, ring_sel, row_local_rect, 1, border_radius=3)
+                        pygame.draw.rect(panel_surf, ring_sel, row_local_rect, 2 if sl_rgb_e else 1, border_radius=3)
+                    elif sl_fade_e is not None:
+                        draw_e_rgb = sl_rgb_e if is_row_hov else sl_fade_e
+                        sl_fill = (draw_e_rgb[0], draw_e_rgb[1], draw_e_rgb[2], 58 if is_row_hov else 36)
+                        sl_ring = (draw_e_rgb[0], draw_e_rgb[1], draw_e_rgb[2], 230 if is_row_hov else 165)
+                        pygame.draw.rect(panel_surf, sl_fill, row_local_rect, border_radius=3)
+                        pygame.draw.rect(panel_surf, sl_ring, row_local_rect, 1, border_radius=3)
                     elif is_row_hov and is_correlated:
                         pygame.draw.rect(panel_surf, (68, 26, 56, 170), row_local_rect, border_radius=3)
                         pygame.draw.rect(panel_surf, (255, 110, 205), row_local_rect, 1, border_radius=3)
                     elif is_row_hov and has_gps:
                         pygame.draw.rect(panel_surf, (30, 58, 78, 150), row_local_rect, border_radius=3)
 
-                    tier = str(entry.get("tier", "normal")).lower()
-                    is_persistent = bool(entry.get("persistent", tier in ("red", "cyan", "blue")))
-                    base_col = (255, 110, 205) if is_correlated else tier_colors.get(tier, (195, 205, 220))
-                    last_seen = float(entry.get("last_seen", 0.0) or 0.0)
-                    age_sec = max(0.0, now_ts - last_seen) if last_seen > 0.0 else float(entry.get("age_sec", fade_max) or fade_max)
-                    row_col = base_col if is_persistent else fade_rgb_by_age(base_col, age_sec, fade_max)
+                    base_col = sl_rgb_e if sl_rgb_e is not None else ((255, 110, 205) if is_correlated else tier_colors.get(tier, (195, 205, 220)))
+                    if sl_fade_e is not None:
+                        row_col = sl_fade_e
+                    else:
+                        row_col = base_col if is_persistent else fade_rgb_by_age(base_col, age_sec, fade_max)
 
                     del_col = (255, 80, 80) if is_del_hov else ((210, 110, 115) if is_persistent else (155, 85, 90))
                     del_surf = self.font_sm_bold.render("x", True, del_col)
@@ -9278,13 +12079,33 @@ class DispatcherPygameRenderer:
                         corr_lbl = str((corr_el or {}).get("label") or corr_eid).strip()
                         if corr_lbl and corr_lbl not in info_txt:
                             info_txt = f"@{corr_lbl} | {info_txt}".strip(" |")
-                    if has_gps and not info_txt.startswith("[GPS]"):
+                    if has_gps and not has_gps_btn and not info_txt.startswith("[GPS]"):
                         info_txt = f"[GPS] {info_txt}".strip()
+                    if sl_key_e:
+                        sl_nm_e = str(entry.get("special_loco_name") or sl_key_e).strip()
+                        if sl_nm_e and sl_nm_e not in info_txt:
+                            info_txt = f"*{sl_nm_e} {info_txt}".strip()
+                        elif not info_txt.startswith("*"):
+                            info_txt = f"*{info_txt}".strip()
 
                     _blit_emp_cell(10, msg_w, conv_k, "msg", self.font_sm_bold, msg_cell, row_col)
                     _blit_emp_cell(link_x, link_w, conv_k, "link", self.font_sm, pair_txt, row_col)
                     if w >= 420 and sum_w >= 48:
                         _blit_emp_cell(sum_x, sum_w, conv_k, "summary", self.font_sm, info_txt, row_col)
+                    if has_gps_btn and gps_btn_local is not None:
+                        gps_bg = (30, 118, 146) if (is_gps_hov or is_gps_active) else (22, 68, 86)
+                        gps_bd = (0, 240, 255) if (is_gps_hov or is_gps_active) else (0, 185, 220)
+                        gps_fg = (242, 254, 255) if (is_gps_hov or is_gps_active) else (200, 244, 255)
+                        pygame.draw.rect(panel_surf, gps_bg, gps_btn_local, border_radius=3)
+                        pygame.draw.rect(panel_surf, gps_bd, gps_btn_local, 1, border_radius=3)
+                        gps_s = self.font_sm.render("GPS", True, gps_fg)
+                        panel_surf.blit(
+                            gps_s,
+                            (
+                                gps_btn_local.x + max(1, (gps_btn_local.width - gps_s.get_width()) // 2),
+                                gps_btn_local.y + max(0, (gps_btn_local.height - gps_s.get_height()) // 2),
+                            ),
+                        )
                     if w >= 480:
                         lrssi = entry.get("last_rssi")
                         rssi_txt = f"{int(round(float(lrssi)))}dB" if lrssi is not None else "--"
@@ -9306,11 +12127,378 @@ class DispatcherPygameRenderer:
             self._draw_panel_resize_grip(panel_surf, ep_id, px, py)
             self.screen.blit(panel_surf, (px, py))
 
+    def _draw_telem_special_locos(self, state: dict):
+        # 6. SPECIAL LOCOS PANEL
+        self.special_locos_panel_rect = pygame.Rect(0, 0, 0, 0)
+        self.special_loco_row_rects = []
+        self.special_loco_clear_rects = []
+        self.special_loco_panel_btn_rects = {}
+        self.special_loco_panel_sort_rects = []
+        self.special_loco_panel_col_dividers = []
+        self.special_loco_col_resize_bounds = {}
+        special_panel = state.get("special_locos_panel")
+        if special_panel and isinstance(special_panel, dict):
+            lx, ly = self.get_elem_logical_pos(special_panel)
+            px, py = self.logical_to_screen(lx, ly)
+            base_w, base_h = self.get_panel_base_size("special_locos_panel", special_panel)
+            w, h = max(360, int(base_w * self.zoom)), max(110, int(base_h * self.zoom))
+            self.special_locos_panel_rect = pygame.Rect(px, py, w, h)
+
+            panel_surf = self._get_telem_scratch_surface("special_locos_panel_surf", w, h)
+            panel_surf.fill(COLOR_HUD_BG)
+            sp_id = special_panel.get("id", "SYS_SPECIAL_LOCOS")
+            border_col = COLOR_SELECT_RING if self.selected_id == sp_id else COLOR_HUD_BORDER
+            pygame.draw.rect(panel_surf, border_col, (0, 0, w, h), 2, border_radius=6)
+
+            now_ts = float(state.get("timestamp", time.time()) or time.time())
+            raw_entries = list(special_panel.get("entries") or [])
+            entries = sort_special_loco_rows(
+                raw_entries,
+                sort_col=getattr(self, "special_loco_sort_col", "recent"),
+                sort_desc=getattr(self, "special_loco_sort_desc", True),
+                now_ts=now_ts,
+            )
+            tot_watched = int(special_panel.get("total_watched", len(entries)) or 0)
+            tot_spotted = int(special_panel.get("total_spotted", 0) or 0)
+            pkts_matched = int(special_panel.get("packets_matched", 0) or 0)
+
+            row_h = 19
+            avail_rows = max(1, (h - 54) // row_h)
+            total_items = len(entries)
+            self.special_loco_avail_rows = avail_rows
+            self.special_loco_total_items = total_items
+            max_scroll = max(0, total_items - avail_rows)
+            self.special_loco_scroll_offset = max(0, min(max_scroll, self.special_loco_scroll_offset))
+
+            raw_lbl = self.get_elem_label(special_panel) if special_panel.get("label") else ""
+            lbl_str = f" | {raw_lbl}" if raw_lbl and raw_lbl.upper() not in ("SPECIAL LOCOS", "SPECIAL LOCOMOTIVES") else ""
+            curr_page = (self.special_loco_scroll_offset // avail_rows) + 1 if avail_rows > 0 else 1
+            total_pages = max(1, (total_items + avail_rows - 1) // avail_rows) if avail_rows > 0 else 1
+            pg_suffix = f" Pg {curr_page}/{total_pages}" if total_items > avail_rows else ""
+            hdr_txt = f"SPECIAL LOCOS{lbl_str}  [{tot_spotted}/{tot_watched} Spotted | {pkts_matched} Pkts{pg_suffix}]"
+            hdr_col = (255, 205, 70)
+
+            m_pos = pygame.mouse.get_pos()
+            can_hover_sl = self._is_panel_hovered_active("special_locos_panel", m_pos[0], m_pos[1])
+            bx_cur = w - 8
+            hdr_btns: List[Tuple[str, str, bool]] = []
+            if total_items > avail_rows:
+                hdr_btns.extend([
+                    ("pgdn", "PgDn>", self.special_loco_scroll_offset < max_scroll),
+                    ("pgup", "<PgUp", self.special_loco_scroll_offset > 0),
+                    ("top", "Top", self.special_loco_scroll_offset > 0),
+                ])
+            rec_active = (getattr(self, "special_loco_sort_col", "recent") == "recent")
+            rec_desc = getattr(self, "special_loco_sort_desc", True)
+            rec_lbl = ("Recent v" if rec_desc else "Recent ^") if rec_active else "Recent"
+            hdr_btns.append(("recent", rec_lbl, rec_active))
+            hdr_btns.append(("edit", "Edit...", bool(getattr(self, "special_loco_modal", None))))
+            sl_snd_on = bool(getattr(self, "special_loco_sound_enabled", True))
+            hdr_btns.append(("sound", "Snd:ON" if sl_snd_on else "Snd:OFF", sl_snd_on))
+            for b_key, b_lbl, is_active in hdr_btns:
+                ts_b = self.font_sm_bold.render(
+                    b_lbl,
+                    True,
+                    (255, 235, 130) if (b_key == "recent" and is_active) else ((255, 240, 190) if b_key == "edit" else (235, 245, 255)),
+                )
+                bw_btn = ts_b.get_width() + 10
+                bx_cur -= bw_btn
+                if bx_cur < 185:
+                    break
+                local_r = pygame.Rect(bx_cur, 5, bw_btn, 19)
+                screen_r = pygame.Rect(px + bx_cur, py + 5, bw_btn, 19)
+                self.special_loco_panel_btn_rects[b_key] = screen_r
+                hov_b = can_hover_sl and screen_r.collidepoint(m_pos)
+                if b_key == "edit":
+                    fill_b = (145, 95, 28) if (is_active or hov_b) else (92, 62, 22)
+                    ring_b = (255, 210, 95) if (is_active or hov_b) else (195, 145, 65)
+                elif b_key == "recent" and is_active:
+                    fill_b = (42, 92, 132)
+                    ring_b = (255, 210, 75)
+                elif is_active or hov_b:
+                    fill_b = (42, 85, 130)
+                    ring_b = (100, 210, 255)
+                else:
+                    fill_b = (22, 30, 44)
+                    ring_b = (75, 110, 150)
+                pygame.draw.rect(panel_surf, fill_b, local_r, border_radius=4)
+                pygame.draw.rect(panel_surf, ring_b, local_r, 1, border_radius=4)
+                panel_surf.blit(ts_b, (bx_cur + 5, 8))
+                bx_cur -= 4
+
+            prev_hc = panel_surf.get_clip()
+            panel_surf.set_clip(pygame.Rect(8, 4, max(40, bx_cur - 12), 20))
+            panel_surf.blit(self.font_md.render(hdr_txt, True, hdr_col), (10, 6))
+            panel_surf.set_clip(prev_hc)
+
+            # Resizable & sortable column layout
+            col_y = 29
+            self.special_loco_col_resize_elem_id = sp_id
+            if not getattr(self, "special_loco_col_widths", None):
+                self.special_loco_col_widths = self.prefs.get_special_loco_col_widths(sp_id)
+
+            sb_pad = 12 if total_items > avail_rows else 6
+            clr_x = w - 32 - sb_pad
+            right_edge_lim = clr_x - 6
+            show_rssi_age = (w >= 540)
+            rssi_x = clr_x - 86
+            age_x = clr_x - 38
+            loc_end_lim = (rssi_x - 6) if show_rssi_age else right_edge_lim
+
+            show_via = (w >= 280)
+            show_dir = (w >= 400)
+            show_loc = (w >= 500)
+            min_name_w = 70
+            min_via_w = 60 if show_via else 0
+            min_dir_w = 50 if show_dir else 0
+            min_loc_w = 64 if show_loc else 0
+            gaps = 6 * ((1 if show_via else 0) + (1 if show_dir else 0) + (1 if show_loc else 0))
+
+            avail_dyn_w = max(90, loc_end_lim - 10)
+            name_max = max(min_name_w, avail_dyn_w - min_via_w - min_dir_w - min_loc_w - gaps)
+            name_w = max(min_name_w, min(name_max, int(self.special_loco_col_widths.get("name") or 132)))
+            self.special_loco_col_resize_bounds["name"] = (min_name_w, name_max)
+
+            via_x = 10 + name_w + 6
+            via_max = max(min_via_w, avail_dyn_w - name_w - min_dir_w - min_loc_w - gaps)
+            via_w = max(min_via_w, min(via_max, int(self.special_loco_col_widths.get("via") or 104))) if show_via else 0
+            if show_via:
+                self.special_loco_col_resize_bounds["via"] = (min_via_w, via_max)
+
+            dir_x = via_x + (via_w + 6 if show_via else 0)
+            dir_max = max(min_dir_w, avail_dyn_w - name_w - via_w - min_loc_w - gaps)
+            dir_w = max(min_dir_w, min(dir_max, int(self.special_loco_col_widths.get("dir_spd") or 76))) if show_dir else 0
+            if show_dir:
+                self.special_loco_col_resize_bounds["dir_spd"] = (min_dir_w, dir_max)
+
+            loc_x = dir_x + (dir_w + 6 if show_dir else 0)
+            loc_w = max(40, loc_end_lim - loc_x) if show_loc else 0
+
+            sl_cols: List[Tuple[int, int, str, str]] = [
+                (10, name_w, "Unit / Name", "name"),
+            ]
+            if show_via:
+                sl_cols.append((via_x, via_w, "Via / Match", "via"))
+            if show_dir:
+                sl_cols.append((dir_x, dir_w, "Dir / Spd", "dir_spd"))
+            if show_loc and loc_w >= 40:
+                sl_cols.append((loc_x, loc_w, "Best Known Location", "location"))
+            if show_rssi_age:
+                sl_cols.append((rssi_x, 44, "RSSI", "rssi"))
+                sl_cols.append((age_x, 34, "Age", "age"))
+
+            cur_sl_sort = getattr(self, "special_loco_sort_col", "recent")
+            cur_sl_desc = getattr(self, "special_loco_sort_desc", True)
+            prev_sh_clip = panel_surf.get_clip()
+            for cx, cw, clbl, sort_k in sl_cols:
+                is_sorted = (cur_sl_sort == sort_k)
+                arrow = (" v" if cur_sl_desc else " ^") if is_sorted else ""
+                disp_hdr = f"{clbl}{arrow}"
+                hdr_scr_rect = pygame.Rect(px + cx - 2, py + col_y - 2, max(20, cw - 3), 16)
+                is_hdr_hov = can_hover_sl and hdr_scr_rect.collidepoint(m_pos)
+                self.special_loco_panel_sort_rects.append((hdr_scr_rect, sort_k))
+                if is_sorted:
+                    pygame.draw.rect(panel_surf, (28, 66, 98), (cx - 2, col_y - 2, max(20, cw), 16), border_radius=3)
+                    hdr_c = (255, 225, 95)
+                elif is_hdr_hov:
+                    pygame.draw.rect(panel_surf, (24, 46, 70), (cx - 2, col_y - 2, max(20, cw), 16), border_radius=3)
+                    hdr_c = (120, 230, 255)
+                else:
+                    hdr_c = (215, 225, 238)
+                panel_surf.set_clip(pygame.Rect(cx - 2, col_y - 2, max(20, cw), 16))
+                panel_surf.blit(self.font_sm_bold.render(disp_hdr, True, hdr_c), (cx, col_y))
+                panel_surf.set_clip(prev_sh_clip)
+
+            divider_specs: List[Tuple[str, int, int]] = [("name", 10 + name_w + 3, name_w)]
+            if show_via:
+                divider_specs.append(("via", via_x + via_w + 3, via_w))
+            if show_dir:
+                divider_specs.append(("dir_spd", dir_x + dir_w + 3, dir_w))
+            for div_key, div_x, div_cur_w in divider_specs:
+                if div_x >= w - 16:
+                    continue
+                div_scr_rect = pygame.Rect(px + div_x - 5, py + col_y - 2, 10, 18)
+                self.special_loco_panel_col_dividers.append((div_scr_rect, div_key, div_cur_w))
+                is_div_active = (getattr(self, "special_loco_col_resizing_key", None) == div_key) or (can_hover_sl and div_scr_rect.collidepoint(m_pos))
+                div_col = (110, 235, 255) if is_div_active else (70, 95, 130)
+                pygame.draw.line(panel_surf, div_col, (div_x, col_y - 1), (div_x, col_y + 14), 2 if is_div_active else 1)
+                if is_div_active:
+                    pygame.draw.line(panel_surf, (45, 115, 150), (div_x, 47), (div_x, h - 8), 1)
+            pygame.draw.line(panel_surf, (60, 75, 100), (10, 46), (w - 10, 46), 1)
+
+            if not entries:
+                panel_surf.blit(
+                    self.font_sm.render("No special locos configured. Click [Edit...] to add watched locomotives.", True, (135, 145, 165)),
+                    (12, 54),
+                )
+            else:
+                visible_rows = entries[self.special_loco_scroll_offset : self.special_loco_scroll_offset + avail_rows]
+                fade_max_sl = max(5.0, float(special_panel.get("fade_timeout_sec", 300.0) or 300.0))
+                fade_ref_now = max(time.time(), now_ts)
+                prev_sl_clip = panel_surf.get_clip()
+                for idx_r, entry in enumerate(visible_rows):
+                    ry = 50 + idx_r * row_h
+                    row_local = pygame.Rect(8, ry - 1, w - 20, row_h - 1)
+                    row_screen = pygame.Rect(px + 8, py + ry - 1, w - 20, row_h - 1)
+                    self.special_loco_row_rects.append((row_screen, entry))
+
+                    sl_rgb = parse_hex_color_rgb(entry.get("color"), default=(255, 195, 40))
+                    is_spotted = bool(entry.get("spotted", False))
+                    is_sel = bool(self.special_loco_history_key and self.special_loco_history_key == entry.get("key"))
+
+                    ls_ts = float(entry.get("last_seen", 0.0) or 0.0)
+                    if is_spotted and ls_ts > 0.0:
+                        age_sl = max(0.0, fade_ref_now - ls_ts)
+                    elif is_spotted and entry.get("age_sec") is not None:
+                        age_sl = max(0.0, float(entry.get("age_sec") or 0.0))
+                    else:
+                        age_sl = 0.0
+                    faded_sl_rgb = self._fade_special_loco_rgb(sl_rgb, age_sl, fade_max_sl) if is_spotted else sl_rgb
+
+                    clr_local = None
+                    is_clr_h = False
+                    if is_spotted and clr_x >= 180:
+                        clr_local = pygame.Rect(clr_x, ry + 1, 26, 15)
+                        clr_screen = pygame.Rect(px + clr_local.x, py + clr_local.y, clr_local.width, clr_local.height)
+                        self.special_loco_clear_rects.append((clr_screen, entry))
+                        is_clr_h = can_hover_sl and (not self.edit_mode) and clr_screen.collidepoint(m_pos)
+
+                    is_hov = can_hover_sl and (not self.edit_mode) and row_screen.collidepoint(m_pos) and not is_clr_h
+
+                    if is_sel or is_spotted or is_hov:
+                        fill_a = 85 if (is_sel or is_hov) else 34
+                        hl_rgb = sl_rgb if (is_sel or is_hov) else faded_sl_rgb
+                        pygame.draw.rect(panel_surf, (hl_rgb[0], hl_rgb[1], hl_rgb[2], fill_a), row_local, border_radius=3)
+                        if is_sel or is_hov:
+                            pygame.draw.rect(panel_surf, sl_rgb, row_local, 2 if is_sel else 1, border_radius=3)
+
+                    bar_col = faded_sl_rgb if is_spotted else (85, 92, 105)
+                    pygame.draw.rect(panel_surf, bar_col, (10, ry + 2, 5, 13), border_radius=2)
+                    name_col = faded_sl_rgb if is_spotted else (150, 158, 172)
+                    dim_col = (
+                        self._fade_special_loco_rgb(sl_rgb, age_sl, fade_max_sl, start_rgb=(225, 232, 245))
+                        if is_spotted
+                        else (115, 122, 136)
+                    )
+
+                    unit_name = str(entry.get("name") or entry.get("key") or "?")
+                    panel_surf.set_clip(pygame.Rect(18, ry - 1, max(12, name_w - 8), row_h))
+                    panel_surf.blit(self._render_cached_text(self.font_sm_bold, unit_name, name_col), (18, ry))
+
+                    if show_via:
+                        via_txt = str(entry.get("matched_via") or ("SPOTTED" if is_spotted else "SCANNING"))
+                        if entry.get("matched_id") and is_spotted and len(via_txt) < 12:
+                            via_txt = f"{via_txt}:{entry.get('matched_id')}"
+                        panel_surf.set_clip(pygame.Rect(via_x, ry - 1, max(12, via_w), row_h))
+                        panel_surf.blit(self._render_cached_text(self.font_sm, via_txt, dim_col), (via_x, ry))
+
+                    if show_dir:
+                        cmp_dir = str(entry.get("heading_compass") or "--")
+                        spd_v = entry.get("speed_mph")
+                        dir_spd = f"{cmp_dir}" + (f" {int(round(float(spd_v)))}m" if spd_v is not None else "")
+                        panel_surf.set_clip(pygame.Rect(dir_x, ry - 1, max(12, dir_w), row_h))
+                        panel_surf.blit(self._render_cached_text(self.font_sm, dir_spd, dim_col), (dir_x, ry))
+
+                    if show_loc and loc_w >= 40:
+                        blat = entry.get("best_lat")
+                        blon = entry.get("best_lon")
+                        if blat is not None and blon is not None:
+                            rad_v = entry.get("best_radius_mi")
+                            rad_s = f" ±{float(rad_v):.1f}m" if rad_v is not None else ""
+                            bs_src = str(entry.get("best_source") or "")
+                            loc_str = f"{float(blat):.4f},{float(blon):.4f}{rad_s}" + (f" ({bs_src})" if bs_src else "")
+                            if entry.get("best_stale"):
+                                loc_str = f"[OLD] {loc_str}"
+                        else:
+                            loc_str = "Awaiting RF/GPS fix..." if is_spotted else "Listening for CTC/Radio/EMP/DPU/EOT"
+                        panel_surf.set_clip(pygame.Rect(loc_x, ry - 1, max(12, loc_w), row_h))
+                        panel_surf.blit(self._render_cached_text(self.font_sm, loc_str, dim_col), (loc_x, ry))
+
+                    panel_surf.set_clip(prev_sl_clip)
+
+                    if show_rssi_age:
+                        lrssi = entry.get("last_rssi")
+                        rssi_s = f"{int(round(float(lrssi)))}dB" if lrssi is not None else "--"
+                        ls_ts = float(entry.get("last_seen", 0.0) or 0.0)
+                        if is_spotted and ls_ts > 0:
+                            age_s = max(0, int(round(now_ts - ls_ts)))
+                            age_txt = f"{age_s}s" if age_s < 60 else f"{age_s // 60}m"
+                        else:
+                            age_txt = "--"
+                        panel_surf.blit(self._render_cached_text(self.font_sm, rssi_s[:6], dim_col), (rssi_x, ry))
+                        panel_surf.blit(self._render_cached_text(self.font_sm, age_txt[:6], dim_col), (age_x, ry))
+
+                    if clr_local is not None:
+                        c_bg = (128, 62, 38) if is_clr_h else (52, 34, 30)
+                        c_bd = (255, 175, 85) if is_clr_h else (165, 110, 75)
+                        c_fg = (255, 242, 225) if is_clr_h else (235, 195, 155)
+                        pygame.draw.rect(panel_surf, c_bg, clr_local, border_radius=3)
+                        pygame.draw.rect(panel_surf, c_bd, clr_local, 1, border_radius=3)
+                        cs = self._render_cached_text(self.font_sm, "Clr", c_fg)
+                        panel_surf.blit(cs, (clr_local.x + max(1, (clr_local.width - cs.get_width()) // 2), clr_local.y + max(0, (clr_local.height - cs.get_height()) // 2)))
+
+                if total_items > avail_rows:
+                    sb_x = w - 9
+                    sb_y = 50
+                    sb_h = max(20, avail_rows * row_h - 2)
+                    pygame.draw.rect(panel_surf, (30, 38, 52), (sb_x, sb_y, 5, sb_h), border_radius=2)
+                    thumb_h = max(14, int(sb_h * (avail_rows / float(total_items))))
+                    travel = max(1, sb_h - thumb_h)
+                    thumb_y = sb_y + int(travel * (self.special_loco_scroll_offset / float(max(1, max_scroll))))
+                    pygame.draw.rect(panel_surf, (255, 200, 75), (sb_x, thumb_y, 5, thumb_h), border_radius=2)
+
+            self._draw_panel_resize_grip(panel_surf, sp_id, px, py)
+            self.screen.blit(panel_surf, (px, py))
+
+    def _place_hover_card_away_from_panels(
+        self,
+        card_w: int,
+        card_h: int,
+        avoid_rects: Optional[List[Optional[pygame.Rect]]] = None,
+        prefer_rect: Optional[pygame.Rect] = None,
+    ) -> Tuple[int, int]:
+        """Places a hover tooltip/card in a clear window corner away from active panel rows."""
+        blocked: List[pygame.Rect] = []
+        base_avoid = list(avoid_rects or ()) + [
+            getattr(self, "train_board_panel_rect", None),
+            getattr(self, "emp_panel_rect", None),
+            getattr(self, "special_locos_panel_rect", None),
+        ]
+        for r in base_avoid:
+            if r is not None and r.width > 0 and r.height > 0:
+                blocked.append(r)
+
+        min_x = 12
+        max_x = max(12, self.width - card_w - 12)
+        min_y = 50
+        max_y = max(50, self.height - card_h - 30)
+        corners = [
+            (max_x, max_y),  # Bottom-Right
+            (min_x, max_y),  # Bottom-Left
+            (max_x, min_y),  # Top-Right
+            (min_x, min_y),  # Top-Left
+        ]
+
+        def _score(pos: Tuple[int, int]) -> Tuple[int, float]:
+            cand = pygame.Rect(pos[0], pos[1], card_w, card_h)
+            overlap = 0
+            for br in blocked:
+                ir = cand.clip(br)
+                if ir.width > 0 and ir.height > 0:
+                    overlap += ir.width * ir.height
+            dist = 0.0
+            if prefer_rect is not None and prefer_rect.width > 0:
+                dist = math.hypot(cand.centerx - prefer_rect.centerx, cand.centery - prefer_rect.centery)
+            # Smallest overlap first; tie-break by preferring farther away from hovered row
+            return (overlap, -dist)
+
+        return min(corners, key=_score)
+
     def draw_hovered_train_locator(self, state: dict):
         """Draws visual indicators on the layout canvas to pinpoint where the train is when hovering over its row in Train Scroller."""
         if not self.hovered_train or not isinstance(state, dict):
             return
-        if self.train_assign_active or self.show_coverage_map or self.obs_sig_modal_active or self.obs_train_modal_active:
+        if not self._is_panel_hovered_active("train_board"):
             return
 
         trn = self.hovered_train
@@ -9392,8 +12580,9 @@ class DispatcherPygameRenderer:
                 ]
                 bw = max(s.get_width() for s in surfs) + 20
                 bh = sum(s.get_height() + 3 for s in surfs) + 14
-                bx = max(10, min(self.width - bw - 10, rr.left))
-                by = rr.bottom + 6 if (rr.bottom + bh + 12 < self.height) else max(35, rr.top - bh - 6)
+                bx, by = self._place_hover_card_away_from_panels(
+                    bw, bh, avoid_rects=[getattr(self, "train_board_panel_rect", None)], prefer_rect=rr
+                )
                 card = pygame.Surface((bw, bh), pygame.SRCALPHA)
                 card.fill((14, 22, 34, 238))
                 pygame.draw.rect(card, (75, 230, 195, 235), (0, 0, bw, bh), 2, border_radius=6)
@@ -9533,7 +12722,10 @@ class DispatcherPygameRenderer:
         if trn.get("assigned_id"):
             disp_name = f"{disp_name} (#{trn['assigned_id']})"
         spd_val = trn.get("speed_mph")
-        spd_str = f"{spd_val:.1f} MPH" if spd_val is not None else trn.get("speed_str", "Unk.")
+        raw_spd_s = trn.get("speed_str")
+        if raw_spd_s in (None, "", "Unk.", "UNK."):
+            raw_spd_s = "-.-MPH"
+        spd_str = f"{spd_val:.1f} MPH" if spd_val is not None else raw_spd_s
         dir_str = str(trn.get("direction") or "")
         loc_str = str(trn.get("last_location") or target_id)
         rx_tag = " [● RX ACTIVE]" if trn.get("is_receiving_packets") else ""
@@ -9554,6 +12746,21 @@ class DispatcherPygameRenderer:
             box_y = sy + base_r + 14
         box_x = max(10, min(self.width - box_w - 10, box_x))
         box_y = max(35, min(self.height - box_h - 35, box_y))
+        box_rect = pygame.Rect(box_x, box_y, box_w, box_h)
+        avoid_panel_rects = [
+            r for r in (
+                getattr(self, "train_board_panel_rect", None),
+                getattr(self, "emp_panel_rect", None),
+                getattr(self, "special_locos_panel_rect", None),
+            )
+            if r is not None and r.width > 0 and r.height > 0
+        ]
+        relocated = False
+        if any(box_rect.colliderect(r) for r in avoid_panel_rects):
+            box_x, box_y = self._place_hover_card_away_from_panels(
+                box_w, box_h, avoid_rects=avoid_panel_rects, prefer_rect=getattr(self, "hovered_train_rect", None)
+            )
+            relocated = True
 
         pygame.draw.rect(overlay_surf, badge_bg, (box_x, box_y, box_w, box_h), border_radius=6)
         pygame.draw.rect(overlay_surf, (*theme_rgb, 240), (box_x, box_y, box_w, box_h), 2, border_radius=6)
@@ -9562,11 +12769,12 @@ class DispatcherPygameRenderer:
         overlay_surf.blit(surf1, (box_x + 10, box_y + 6))
         overlay_surf.blit(surf2, (box_x + 10, box_y + 8 + surf1.get_height()))
 
-        if box_y < sy:
-            ptr_pts = [(sx, sy - base_r - 2), (sx - 6, box_y + box_h), (sx + 6, box_y + box_h)]
-        else:
-            ptr_pts = [(sx, sy + base_r + 2), (sx - 6, box_y), (sx + 6, box_y)]
-        pygame.draw.polygon(overlay_surf, (*theme_rgb, 240), ptr_pts)
+        if not relocated:
+            if box_y < sy:
+                ptr_pts = [(sx, sy - base_r - 2), (sx - 6, box_y + box_h), (sx + 6, box_y + box_h)]
+            else:
+                ptr_pts = [(sx, sy + base_r + 2), (sx - 6, box_y), (sx + 6, box_y)]
+            pygame.draw.polygon(overlay_surf, (*theme_rgb, 240), ptr_pts)
 
         self.screen.blit(overlay_surf, (0, 0))
 
@@ -9732,6 +12940,22 @@ class DispatcherPygameRenderer:
         if box_y < 40:
             box_y = sy + base_r + 14
         box_y = max(35, min(self.height - box_h - 35, box_y))
+        box_rect = pygame.Rect(box_x, box_y, box_w, box_h)
+        avoid_panel_rects = [
+            r for r in (
+                getattr(self, "emp_panel_rect", None),
+                getattr(self, "train_board_panel_rect", None),
+                getattr(self, "special_locos_panel_rect", None),
+                getattr(self, "ctc_panel_rect", None),
+                getattr(self, "wiu_panel_rect", None),
+                getattr(self, "wiu_timeline_rect", None),
+            )
+            if r is not None and r.width > 0 and r.height > 0
+        ]
+        if any(box_rect.colliderect(r) for r in avoid_panel_rects):
+            box_x, box_y = self._place_hover_card_away_from_panels(
+                box_w, box_h, avoid_rects=avoid_panel_rects, prefer_rect=row_rect
+            )
 
         pygame.draw.rect(overlay_surf, badge_bg, (box_x, box_y, box_w, box_h), border_radius=6)
         pygame.draw.rect(overlay_surf, (*theme_rgb, 220), (box_x, box_y, box_w, box_h), 1, border_radius=6)
@@ -9744,7 +12968,7 @@ class DispatcherPygameRenderer:
         """Draws visual indicators on the layout canvas to pinpoint layout elements corresponding to the hovered WIU in the address table."""
         if not self.hovered_wiu_row or not isinstance(state, dict):
             return
-        if self.train_assign_active or self.show_coverage_map or self.obs_sig_modal_active or self.obs_train_modal_active:
+        if not self._is_panel_hovered_active("address_table"):
             return
 
         elements = state.get("elements", {})
@@ -9788,7 +13012,7 @@ class DispatcherPygameRenderer:
         """Points from a hovered CTC-correlated EMP row to its matching layout element(s)."""
         if not getattr(self, "hovered_emp_row", None) or not isinstance(state, dict):
             return
-        if self.train_assign_active or self.show_coverage_map or self.obs_sig_modal_active or self.obs_train_modal_active:
+        if not self._is_panel_hovered_active("emp_panel"):
             return
         elements = state.get("elements", {})
         if not elements:
@@ -9822,6 +13046,68 @@ class DispatcherPygameRenderer:
             line3,
         )
 
+    def draw_hovered_ctc_check_locator(self, state: Optional[dict]):
+        """Points from a hovered CTC Research Panel checkmark or K/C bit token to its layout element(s)."""
+        if not isinstance(state, dict) or not self.ctc_panel_elem_id:
+            return
+        if not self._is_panel_hovered_active("ctc_panel"):
+            return
+        hov = getattr(self, "ctc_panel_hovered_elem", None)
+        if hov:
+            m_eid, m_el, chk_rect = hov
+            if not isinstance(m_el, dict):
+                return
+            etype = str(m_el.get("elem_type") or "element").upper()
+            lbl = str(m_el.get("label") or m_eid).strip()
+            m_cid = str(m_el.get("ctc_id") or "").strip() or "(none)"
+            m_rules = str(m_el.get("ctc_rules") or "").strip() or "(no rules)"
+            gps = m_el.get("gps")
+            gps_s = f" | GPS: {float(gps[0]):.4f},{float(gps[1]):.4f}" if (isinstance(gps, (list, tuple)) and len(gps) >= 2) else ""
+            self._draw_canvas_element_locator(
+                [(m_eid, m_el)],
+                chk_rect,
+                (0, 235, 255),
+                (14, 38, 58, 230),
+                f"CTC {lbl} ({etype}) (OFF-SCREEN)",
+                f"ELEMENT: {lbl} ({etype} / {m_eid})",
+                f"CTC ID: {m_cid}",
+                f"RULES: {m_rules}{gps_s}",
+            )
+            return
+
+        tok_elems = getattr(self, "ctc_panel_hovered_text_elems", None) or []
+        if not tok_elems:
+            return
+        tok_rect = getattr(self, "ctc_panel_hovered_text_rect", None)
+        tok_bit_info = getattr(self, "ctc_panel_hovered_text_bit_col", None)
+        if isinstance(tok_bit_info, tuple) and len(tok_bit_info) >= 3:
+            h_bn, h_kc, h_col = tok_bit_info[:3]
+            bit_lbl = f"{h_kc if h_kc in ('K', 'C', 'Z') else ''}{h_bn}".strip() or f"Bit {h_bn}"
+        else:
+            h_col = (0, 235, 255)
+            bit_lbl = "CTC Bit"
+        primary_id, primary_el = tok_elems[0]
+        if not isinstance(primary_el, dict):
+            return
+        etype = str(primary_el.get("elem_type") or "element").upper()
+        lbl = str(primary_el.get("label") or primary_id).strip()
+        m_cid = str(primary_el.get("ctc_id") or "").strip() or "(none)"
+        m_rules = str(primary_el.get("ctc_rules") or "").strip() or "(no rules)"
+        gps = primary_el.get("gps")
+        gps_s = f" | GPS: {float(gps[0]):.4f},{float(gps[1]):.4f}" if (isinstance(gps, (list, tuple)) and len(gps) >= 2) else ""
+        extra_s = f" (+{len(tok_elems) - 1} more)" if len(tok_elems) > 1 else ""
+        badge_bg = (max(14, h_col[0] // 5), max(16, h_col[1] // 5), max(22, h_col[2] // 5), 232)
+        self._draw_canvas_element_locator(
+            tok_elems,
+            tok_rect,
+            h_col,
+            badge_bg,
+            f"CTC {bit_lbl} -> {lbl}{extra_s} (OFF-SCREEN)",
+            f"BIT {bit_lbl} -> {lbl} ({etype} / {primary_id}){extra_s}",
+            f"CTC ID: {m_cid}",
+            f"RULES: {m_rules}{gps_s}",
+        )
+
     @staticmethod
     def _fmt_switch_val(el: dict) -> str:
         raw = el.get("raw_switch_val")
@@ -9837,7 +13123,7 @@ class DispatcherPygameRenderer:
             return "No data"
         return f"{int(raw)} - {'OCCUPIED' if int(raw) == 1 else 'CLEAR'}"
 
-    def _build_readonly_inspector_fields(self, el: dict, ref_now: float) -> List[Tuple[str, str, bool]]:
+    def _build_readonly_inspector_fields(self, el: dict, ref_now: float, state: Optional[dict] = None) -> List[Tuple[str, str, bool]]:
         """Returns list of (label, value, is_telemetry_highlight) for the Read-Only Element Inspector."""
         etype = el.get("elem_type", "unknown")
         lx, ly = self.get_elem_logical_pos(el)
@@ -10035,6 +13321,28 @@ class DispatcherPygameRenderer:
             except (ValueError, TypeError):
                 fields.append(("Last RSSI", f"{last_rssi} dBm", True))
 
+        if self._is_why_enabled(state):
+            inf_why = str(el.get("inference_why") or "").strip()
+            if inf_why:
+                fields.append(("Inference Why", inf_why, True))
+            if etype == "signal" and isinstance(state, dict):
+                m_diag = ((state.get("inference_debug") or {}).get("masts") or {}).get(el.get("id"))
+                if isinstance(m_diag, dict):
+                    out_c = m_diag.get("outcome") or ""
+                    rc_c = m_diag.get("reason_code") or ""
+                    sum_c = m_diag.get("summary") or ""
+                    if out_c or sum_c:
+                        fields.append(("Last Drop Outcome", f"{out_c} [{rc_c}] {sum_c}".strip(), True))
+                    hist = m_diag.get("history") or []
+                    for h_idx, h_item in enumerate(reversed(hist[-3:]), 1):
+                        if h_idx == 1:
+                            continue
+                        fields.append((
+                            f"Drop History #{h_idx}",
+                            f"{h_item.get('time_str', '')} {h_item.get('outcome', '')} {h_item.get('summary', '')}".strip(),
+                            False,
+                        ))
+
         return fields
 
     def draw_readonly_inspector(self, state: Optional[dict], ref_now: float):
@@ -10045,7 +13353,7 @@ class DispatcherPygameRenderer:
             self.readonly_inspector_id = None
             return
 
-        rows = self._build_readonly_inspector_fields(target, ref_now)
+        rows = self._build_readonly_inspector_fields(target, ref_now, state=state)
         row_h = 25
         is_base = (target.get("elem_type") == "base")
         title = f"[BASE STATION] {target.get('id')} — 6 TRANSMITTED CHANNELS" if is_base else f"[READ-ONLY] ELEMENT INSPECTOR: {target.get('id')} ({target.get('elem_type', '').upper()})"
@@ -10175,26 +13483,29 @@ class DispatcherPygameRenderer:
                     raw_v = target.get(edit_key)
                     self.inspector_edit_buffers[edit_key] = str(raw_v) if raw_v is not None else ""
                 disp_v = self.inspector_edit_buffers.get(edit_key, "")
-                if is_active_fld:
-                    disp_v = f"{disp_v}_"
                 bg_c = (44, 58, 86) if is_active_fld else (30, 42, 62)
                 bd_c = COLOR_EDIT_ACCENT if is_active_fld else COLOR_SELECT_RING
                 v_col = (255, 235, 120) if is_active_fld else (150, 230, 255)
+                pygame.draw.rect(self.screen, bg_c, box_rect, border_radius=4)
+                pygame.draw.rect(self.screen, bd_c, box_rect, 1, border_radius=4)
+                self._get_text_editor().draw_text_in_box(
+                    self.screen, box_rect, self.font_sm_bold, disp_v, f"insp:{edit_key}",
+                    is_active=is_active_fld, text_color=v_col, pad_x=8, text_y=box_rect.y + 4,
+                    clip_rect=box_rect.inflate(-6, -2),
+                )
             else:
                 disp_v = fval
                 bg_c = (28, 42, 58) if is_telem else (24, 30, 42)
                 bd_c = COLOR_SELECT_RING if is_telem else COLOR_HUD_BORDER
                 v_col = (110, 245, 150) if is_telem else COLOR_TEXT
-            pygame.draw.rect(self.screen, bg_c, box_rect, border_radius=4)
-            pygame.draw.rect(self.screen, bd_c, box_rect, 1, border_radius=4)
-            prev_clip = self.screen.get_clip()
-            self.screen.set_clip(box_rect.inflate(-6, -2))
-            txt_s = self.font_sm_bold.render(disp_v, True, v_col)
-            txt_x = box_rect.x + 8
-            if is_active_fld and txt_s.get_width() > box_rect.width - 14:
-                txt_x = box_rect.right - 8 - txt_s.get_width()
-            self.screen.blit(txt_s, (txt_x, box_rect.y + 4))
-            self.screen.set_clip(prev_clip)
+                pygame.draw.rect(self.screen, bg_c, box_rect, border_radius=4)
+                pygame.draw.rect(self.screen, bd_c, box_rect, 1, border_radius=4)
+                prev_clip = self.screen.get_clip()
+                self.screen.set_clip(box_rect.inflate(-6, -2))
+                txt_s = self.font_sm_bold.render(disp_v, True, v_col)
+                txt_x = box_rect.x + 8
+                self.screen.blit(txt_s, (txt_x, box_rect.y + 4))
+                self.screen.set_clip(prev_clip)
 
         # Render Raw Packet Hex string section
         hex_y = py + 36 + (rack_h + 10 if is_base else 0) + len(rows) * row_h
@@ -10274,7 +13585,7 @@ class DispatcherPygameRenderer:
             return None
         mx, my = pygame.mouse.get_pos()
         # Ignore mouse hover if cursor is over the CTC panel itself
-        over_ctc = bool(self.ctc_panel_elem_id and self.ctc_panel_rect.width > 0 and self.ctc_panel_rect.collidepoint(mx, my))
+        over_ctc = bool(self._get_topmost_panel_at(mx, my) is not None)
         if not over_ctc:
             hov_id = self.pick_layout_element_at_screen(mx, my)
             if hov_id and hov_id in elements:
@@ -10298,6 +13609,8 @@ class DispatcherPygameRenderer:
                 self.ctc_panel_elem_id = target_id
                 self.ctc_panel_lsb_override = None
                 self.ctc_panel_dragging = False
+                self.ctc_panel_scroll_offset = 0
+                self._bring_panel_to_front("ctc_panel")
                 tgt_el = self._lookup_any_element(state, target_id) if state else None
                 tgt_cid = str((tgt_el or {}).get("ctc_id") or "").strip()
                 if tgt_cid:
@@ -10311,7 +13624,7 @@ class DispatcherPygameRenderer:
             self.status_toast = "Highlight or select an element, then press 'c' to inspect CTC bits"
 
     @staticmethod
-    def _collect_ctc_packets_for_element(state: Optional[dict], el: dict, limit: int = 6) -> List[dict]:
+    def _collect_ctc_packets_for_element(state: Optional[dict], el: dict, limit: int = 35) -> List[dict]:
         """Collects the most recent CTC packets matching this element's `ctc_id`, newest first."""
         if not state or not el:
             return []
@@ -10401,6 +13714,17 @@ class DispatcherPygameRenderer:
             and immediately see if packet bits align better with configured rules.
         """
         self.ctc_panel_cell_hits = []
+        self.ctc_panel_hovered_elem = None
+        self.ctc_panel_hovered_bit_cols = []
+        self.ctc_panel_unconfigured_changed_bits = []
+        self.ctc_panel_underscored_tokens = []
+        self.ctc_panel_uncfg_banner_text = ""
+        self.ctc_panel_text_token_hits = []
+        self.ctc_panel_hovered_text_bit_col = None
+        self.ctc_panel_hovered_text_elems = []
+        self.ctc_panel_hovered_text_check_rects = []
+        self.ctc_panel_hovered_text_rect = None
+        self.ctc_panel_resize_rect = pygame.Rect(0, 0, 0, 0)
         if not state or not self.ctc_panel_elem_id:
             self.ctc_panel_rect = pygame.Rect(0, 0, 0, 0)
             return
@@ -10427,10 +13751,14 @@ class DispatcherPygameRenderer:
         COL_Z_PALE   = (174, 96, 148)
         COL_Z_ZERO   = (58, 34, 50)
 
-        f_xs = self._get_adjusted_font(9, bold=False)
-        f_xs_b = self._get_adjusted_font(9, bold=True)
-        f_sm = self._get_adjusted_font(10, bold=False)
-        f_sm_b = self._get_adjusted_font(10, bold=True)
+        COL_UNCFG_CHG_BRIGHT = (255, 95, 115)
+        COL_UNCFG_CHG_ZERO   = (245, 145, 155)
+        COL_UNCFG_CHG_HALO   = (110, 26, 38)
+
+        f_xs = self._get_adjusted_font(10, bold=False)
+        f_xs_b = self._get_adjusted_font(10, bold=True)
+        f_sm = self._get_adjusted_font(11, bold=False)
+        f_sm_b = self._get_adjusted_font(11, bold=True)
 
         eid = str(target.get("id", ""))
         etype = str(target.get("elem_type", "element")).upper()
@@ -10447,9 +13775,98 @@ class DispatcherPygameRenderer:
         self.ctc_panel_effective_lsb_left = view_lsb_left
         lsb_flipped = (view_lsb_left != cfg_lsb_left)
 
-        cfg_bits: Dict[int, List[dict]] = spec.get("bits", {})
+        # Discover all configured layout elements sharing the selected element's CTC ID
+        elements_map = state.get("elements") or {}
+        cid_norm = el_cid.lower()
+        matching_elems: List[Tuple[str, dict]] = []
+        for o_eid, o_el in elements_map.items():
+            if not isinstance(o_el, dict):
+                continue
+            o_cid = str(o_el.get("ctc_id") or "").strip()
+            o_rules = str(o_el.get("ctc_rules") or "").strip()
+            if o_eid != eid and not o_rules:
+                continue
+            if o_eid == eid or (o_cid and cid_norm and (ctc_id_matches(el_cid, o_cid) or ctc_id_matches(o_cid, el_cid))):
+                matching_elems.append((o_eid, o_el))
+        _type_ord = {"turnout": 0, "signal": 1, "crossing": 2, "track": 3}
+        matching_elems.sort(key=lambda pair: (0 if pair[0] == eid else 1, _type_ord.get(str(pair[1].get("elem_type") or ""), 4), str(pair[0])))
+
+        chk_scope_key = (eid, cid_norm)
+        if getattr(self, "_ctc_panel_checks_for_cid", None) != chk_scope_key:
+            self._ctc_panel_checks_for_cid = chk_scope_key
+            self.ctc_panel_checked_eids = {eid}
+        valid_matching_ids = {m_eid for m_eid, _ in matching_elems}
+        checked_eids = set(getattr(self, "ctc_panel_checked_eids", set()) or set()) & valid_matching_ids
+        self.ctc_panel_checked_eids = checked_eids
+
+        # Merge configured rule bit specs across all checked elements
+        cfg_bits: Dict[int, List[dict]] = {}
+        bit_owners: Dict[int, List[str]] = {}
+        non_primary_cfg_bits: set = set()
+        for m_eid, m_el in matching_elems:
+            if m_eid not in checked_eids:
+                continue
+            m_rules = str(m_el.get("ctc_rules") or "").strip()
+            if not m_rules:
+                continue
+            m_spec = parse_ctc_rule_bit_specs(m_rules)
+            for bn, b_entries in (m_spec.get("bits") or {}).items():
+                dst = cfg_bits.setdefault(bn, [])
+                owners_dst = bit_owners.setdefault(bn, [])
+                if m_eid not in owners_dst:
+                    owners_dst.append(m_eid)
+                if m_eid != eid:
+                    non_primary_cfg_bits.add(bn)
+                for e in b_entries:
+                    ec = dict(e)
+                    ec["eid"] = m_eid
+                    dst.append(ec)
+
+        # Track ALL bits configured on ANY element for this CTC ID (checked or unchecked)
+        all_ctc_id_cfg_bits: Dict[int, set] = {}
+        all_bit_owner_elems: Dict[int, List[Tuple[str, dict, set]]] = {}
+        for m_eid_a, m_el_a in matching_elems:
+            m_rules_a = str(m_el_a.get("ctc_rules") or "").strip()
+            if not m_rules_a:
+                continue
+            m_spec_a = parse_ctc_rule_bit_specs(m_rules_a)
+            for bn_a, b_entries_a in (m_spec_a.get("bits") or {}).items():
+                lset_a = all_ctc_id_cfg_bits.setdefault(bn_a, set())
+                elem_lset = set()
+                for e_a in b_entries_a:
+                    lset_a.add(e_a["letter"])
+                    elem_lset.add(e_a["letter"])
+                all_bit_owner_elems.setdefault(bn_a, []).append((m_eid_a, m_el_a, elem_lset))
+
+        def _is_bit_configured_for_cid(bn_q: int, pkt_kc_q: str) -> bool:
+            letters_q = all_ctc_id_cfg_bits.get(bn_q)
+            if not letters_q:
+                return False
+            if "" in letters_q or pkt_kc_q not in ("K", "C"):
+                return True
+            if pkt_kc_q == "K":
+                return bool(letters_q & {"K", "Z"})
+            return "C" in letters_q
+
+        def _matching_elems_for_bit(bn_q: int, pkt_kc_q: str) -> List[Tuple[str, dict]]:
+            res_elems: List[Tuple[str, dict]] = []
+            seen_eids: set = set()
+            for o_eid, o_el, elem_lset in all_bit_owner_elems.get(bn_q, ()):
+                if o_eid in seen_eids:
+                    continue
+                matched_role = (
+                    "" in elem_lset
+                    or pkt_kc_q not in ("K", "C", "Z")
+                    or (pkt_kc_q in ("K", "Z") and bool(elem_lset & {"K", "Z"}))
+                    or (pkt_kc_q == "C" and ("C" in elem_lset))
+                )
+                if matched_role:
+                    seen_eids.add(o_eid)
+                    res_elems.append((o_eid, o_el))
+            return res_elems
+
         ctc_cache_key = f"{eid}|{el_cid.lower()}"
-        live_pkts = self._collect_ctc_packets_for_element(state, target, limit=6)
+        live_pkts = self._collect_ctc_packets_for_element(state, target, limit=35)
         cached_pkts = self._ctc_panel_last_pkts.get(ctc_cache_key) or []
         ctc_using_held = False
         if live_pkts:
@@ -10483,7 +13900,7 @@ class DispatcherPygameRenderer:
                     seen_keys.add(pk)
                     merged_pkts.append(copy.deepcopy(p))
                 merged_pkts.sort(key=lambda p: float(p.get("ts", 0.0) or 0.0), reverse=True)
-                pkts_desc = merged_pkts[:6]
+                pkts_desc = merged_pkts[:35]
                 self._ctc_panel_last_pkts[ctc_cache_key] = pkts_desc
                 if ctc_src_cache is not None:
                     ctc_src_cache[ctc_cache_key] = live_sig
@@ -10499,18 +13916,28 @@ class DispatcherPygameRenderer:
         elif pkts_desc and ctc_cache_key in self._ctc_panel_last_status and (not status_src or last_status.upper() == "IDLE"):
             status_src, last_status = self._ctc_panel_last_status[ctc_cache_key]
 
-        # Decode bit maps for each packet & track bit changes vs prior packet of the same K/C type
+        # Decode K & C bit maps chronologically, discarding duplicate identical bit patterns,
+        # and keeping both running held K/C states + per-direction deltas on every row.
         pkts_chrono = list(reversed(pkts_desc))
         chrono_decoded: List[Dict[str, Any]] = []
         run_k: Optional[int] = None
         run_c: Optional[int] = None
-        prev_bits_by_kc: Dict[str, Dict[int, int]] = {}
+        run_k_map: Dict[int, int] = {}
+        run_c_map: Dict[int, int] = {}
+        seen_sig_by_subkc: Dict[Tuple[str, str], str] = {}
+        last_c_chg_ts: Optional[float] = None
         for pkt in pkts_chrono:
             kc = str(pkt.get("kc") or "?").upper()
+            sub_cid = str(pkt.get("ctc_id") or "").strip().lower()
             bhex = str(pkt.get("bits_hex") or "").strip()
             bw = int(pkt.get("bit_width") or 128)
+            raw_sig = bhex if bhex else ",".join(sorted(str(t) for t in (pkt.get("tokens") or [])))
+            if (sub_cid, kc) in seen_sig_by_subkc and seen_sig_by_subkc[(sub_cid, kc)] == raw_sig:
+                continue
+            seen_sig_by_subkc[(sub_cid, kc)] = raw_sig
             bmap = extract_ctc_packet_bit_map(bhex, bit_width=bw, lsb_left=view_lsb_left) if bhex else {}
             pkt_int = int(bhex, 16) if bhex else None
+            ts_pkt = float(pkt.get("ts") or 0.0)
             if pkt_int is not None:
                 if kc == "K":
                     run_k = pkt_int
@@ -10519,10 +13946,43 @@ class DispatcherPygameRenderer:
                 else:
                     run_k = pkt_int
                     run_c = pkt_int
-            prev_same = prev_bits_by_kc.get(kc, {})
-            changed = {bn for bn, bv in bmap.items() if bn in prev_same and prev_same[bn] != bv}
-            if bmap:
-                prev_bits_by_kc[kc] = bmap
+
+            k_changed: set = set()
+            c_changed: set = set()
+            delta_str = ""
+            if kc == "K":
+                k_changed = {bn for bn, bv in bmap.items() if bn in run_k_map and run_k_map[bn] != bv}
+                if run_k_map:
+                    dtoks = [f"{'+' if bmap[bn] == 1 else '-'}K{bn}" for bn in sorted(k_changed)]
+                    delta_str = " ".join(dtoks) if dtoks else "(no K diff)"
+                elif bmap:
+                    atoks = [f"K{bn}" for bn in sorted(bmap.keys()) if bmap[bn] == 1]
+                    delta_str = ",".join(atoks) if atoks else "(all 0)"
+                if bmap:
+                    run_k_map = dict(bmap)
+            elif kc == "C":
+                c_changed = {bn for bn, bv in bmap.items() if bn in run_c_map and run_c_map[bn] != bv}
+                if run_c_map:
+                    dtoks = [f"{'+' if bmap[bn] == 1 else '-'}C{bn}" for bn in sorted(c_changed)]
+                    delta_str = " ".join(dtoks) if dtoks else "(no C diff)"
+                elif bmap:
+                    atoks = [f"C{bn}" for bn in sorted(bmap.keys()) if bmap[bn] == 1]
+                    delta_str = ",".join(atoks) if atoks else "(all 0)"
+                if bmap:
+                    run_c_map = dict(bmap)
+                if ts_pkt > 0:
+                    last_c_chg_ts = ts_pkt
+            else:
+                k_changed = {bn for bn, bv in bmap.items() if bn in run_k_map and run_k_map[bn] != bv}
+                c_changed = {bn for bn, bv in bmap.items() if bn in run_c_map and run_c_map[bn] != bv}
+                if bmap:
+                    run_k_map = dict(bmap)
+                    run_c_map = dict(bmap)
+
+            c_to_k_dt: Optional[float] = None
+            if kc == "K" and last_c_chg_ts is not None and ts_pkt >= last_c_chg_ts and (ts_pkt - last_c_chg_ts) <= 30.0:
+                c_to_k_dt = ts_pkt - last_c_chg_ts
+
             eff_tag, eff_col = self._eval_ctc_packet_effect(
                 target, pkt, run_k, run_c, display_lsb_left=view_lsb_left
             )
@@ -10530,33 +13990,175 @@ class DispatcherPygameRenderer:
                 "pkt": pkt,
                 "kc": kc,
                 "bmap": bmap,
-                "changed": changed,
+                "k_map": dict(run_k_map),
+                "c_map": dict(run_c_map),
+                "k_changed": k_changed,
+                "c_changed": c_changed,
+                "changed": k_changed | c_changed,
+                "delta_str": delta_str,
+                "c_to_k_dt": c_to_k_dt,
                 "eff_tag": eff_tag,
                 "eff_col": eff_col,
             })
-        rows_newest = list(reversed(chrono_decoded))
+        rows_newest = list(reversed(chrono_decoded))[:35]
+
+        unconfigured_changed_k: set = set()
+        unconfigured_changed_c: set = set()
+        for r_uc in rows_newest:
+            for bn_u in r_uc["k_changed"]:
+                if not _is_bit_configured_for_cid(bn_u, "K"):
+                    unconfigured_changed_k.add(bn_u)
+            for bn_u in r_uc["c_changed"]:
+                if not _is_bit_configured_for_cid(bn_u, "C"):
+                    unconfigured_changed_c.add(bn_u)
+        uncfg_changed_list: List[Tuple[str, int]] = (
+            [("K", b) for b in sorted(unconfigured_changed_k)]
+            + [("C", b) for b in sorted(unconfigured_changed_c)]
+        )
+        self.ctc_panel_unconfigured_changed_bits = list(uncfg_changed_list)
+        if uncfg_changed_list:
+            uncfg_items_s = ", ".join(f"{kc_u}{bn_u}" for kc_u, bn_u in uncfg_changed_list)
+            self.ctc_panel_uncfg_banner_text = f"! Unconfigured Bits Changed: {uncfg_items_s}"
 
         eff_k_map = extract_ctc_packet_bit_map(f"{run_k:032X}", bit_width=128, lsb_left=view_lsb_left) if run_k is not None else {}
         eff_c_map = extract_ctc_packet_bit_map(f"{run_c:032X}", bit_width=128, lsb_left=view_lsb_left) if run_c is not None else {}
 
-        # Compact single-row 128-bit geometry: 16 groups * 8 bits @ 4px pitch + 3px group gap = 557px
-        left_col_w = 154
-        bit_pitch = 4
-        dot_sz = 2
-        group_gap = 3
-        grid_w = 16 * (8 * bit_pitch) + 15 * group_gap  # 557 px for all 128 bits in one row!
-        right_col_gap = 8
-        right_col_w = max(120, min(232, self.width - 16 - (left_col_w + grid_w + right_col_gap + 22)))
-        panel_w = min(self.width - 16, left_col_w + grid_w + right_col_gap + right_col_w + 22)
+        # Always evaluate all 128 bits, auto-folding dead-zero unconfigured bytes unless [All 16B] is active
+        fold_zeros = bool(getattr(self, "ctc_panel_fold_zero_bytes", True))
+        delta_mode = bool(getattr(self, "ctc_panel_delta_mode", True))
+        if not fold_zeros:
+            active_groups = list(range(1, 17))
+        else:
+            active_g_set: set = set()
+            for bn in cfg_bits:
+                g = bn // 10
+                if 1 <= g <= 16:
+                    active_g_set.add(g)
+            for bn, v in eff_k_map.items():
+                if v == 1:
+                    active_g_set.add(bn // 10)
+            for bn, v in eff_c_map.items():
+                if v == 1:
+                    active_g_set.add(bn // 10)
+            for r in rows_newest:
+                for bn, v in r["bmap"].items():
+                    if v == 1:
+                        active_g_set.add(bn // 10)
+                for bn in r["changed"]:
+                    active_g_set.add(bn // 10)
+            active_groups = sorted(g for g in active_g_set if 1 <= g <= 16)
+            if not active_groups:
+                active_groups = [1, 2, 3, 4]
+        self.ctc_panel_active_groups = list(active_groups)
+        n_groups = len(active_groups)
 
-        hdr_h = 56
-        grp_hdr_h = 14
-        cfg_row_h = 11
-        eff_row_h = 11
-        pkt_row_h = 13
-        n_pkt_rows = max(1, len(rows_newest))
-        footer_h = 22
-        panel_h = min(self.height - 80, hdr_h + grp_hdr_h + cfg_row_h + eff_row_h + n_pkt_rows * pkt_row_h + footer_h + 10)
+        # Split-rail bit cell geometry: Left half = K, Right half = C, Full cell = Both!
+        if n_groups <= 6 and self.width >= 900:
+            left_col_w = 186
+            bit_pitch = 10
+            dot_sz = 6
+            k_x_off, k_w = 2, 3
+            c_x_off, c_w = 5, 3
+            group_gap = 8
+        elif n_groups <= 10 and self.width >= 1000:
+            left_col_w = 180
+            bit_pitch = 7
+            dot_sz = 4
+            k_x_off, k_w = 1, 2
+            c_x_off, c_w = 3, 2
+            group_gap = 6
+        elif self.width >= 1120:
+            left_col_w = 180
+            bit_pitch = 5
+            dot_sz = 4
+            k_x_off, k_w = 0, 2
+            c_x_off, c_w = 2, 2
+            group_gap = 4
+        else:
+            left_col_w = 158
+            bit_pitch = 4
+            dot_sz = 2
+            k_x_off, k_w = 1, 1
+            c_x_off, c_w = 2, 1
+            group_gap = 3
+        grid_w = n_groups * (8 * bit_pitch) + max(0, n_groups - 1) * group_gap
+        right_col_gap = 10
+        min_panel_w = 780 if fold_zeros else 1040
+        max_avail_w = max(240, self.width - 16)
+        base_panel_w = left_col_w + grid_w + right_col_gap + 280 + 22
+        if self.ctc_panel_size:
+            panel_w = max(240, min(max_avail_w, int(self.ctc_panel_size[0])))
+        else:
+            panel_w = min(max_avail_w, max(min_panel_w, base_panel_w))
+        right_col_w = max(0, panel_w - (left_col_w + grid_w + right_col_gap + 22))
+
+        # Precompute colored bit number badges (without letters) & aligned grid cell sizing
+        def _bit_role_color(letters_set: set) -> Tuple[int, int, int]:
+            if "Z" in letters_set:
+                return COL_Z_BRIGHT
+            if "" in letters_set or ("K" in letters_set and "C" in letters_set):
+                return COL_ANY_BRIGHT
+            if "K" in letters_set:
+                return COL_K_BRIGHT
+            return COL_C_BRIGHT
+
+        elem_check_items: List[Tuple[str, dict, List[Tuple[int, str, Tuple[int, int, int]]], int]] = []
+        max_chip_need_w = 68
+        for m_eid, m_el in matching_elems:
+            m_rules_s = str(m_el.get("ctc_rules") or "").strip()
+            m_spec = parse_ctc_rule_bit_specs(m_rules_s) if m_rules_s else {"bits": {}}
+            badges: List[Tuple[int, str, Tuple[int, int, int]]] = []
+            bits_w = 0
+            for bn_k in sorted((m_spec.get("bits") or {}).keys()):
+                b_entries = m_spec["bits"][bn_k]
+                b_col = _bit_role_color({e["letter"] for e in b_entries})
+                b_txt = str(bn_k)
+                badges.append((bn_k, b_txt, b_col))
+                bits_w += f_xs_b.size(b_txt)[0] + 4
+            if badges:
+                bits_w += 3  # gap between element name and first bit number
+            need_w = 18 + f_xs_b.size(str(m_eid))[0] + bits_w + 6
+            if need_w > max_chip_need_w:
+                max_chip_need_w = need_w
+            elem_check_items.append((m_eid, m_el, badges, need_w))
+
+        self.ctc_panel_elem_checks = []
+        chk_avail_w = max(80, (panel_w - 8) - 64)
+        chk_col_gap = 6
+        chk_cell_w = max(72, min(190, max_chip_need_w))
+        chk_n_cols = max(1, (chk_avail_w + chk_col_gap) // (chk_cell_w + chk_col_gap))
+        # Uniform column width expanded slightly only if items wrap across multiple rows for crisp alignment
+        if len(elem_check_items) > chk_n_cols:
+            chk_cell_w = max(chk_cell_w, (chk_avail_w - (chk_n_cols - 1) * chk_col_gap) // chk_n_cols)
+        chk_rows: List[List[Tuple[str, dict, List[Tuple[int, str, Tuple[int, int, int]]]]]] = []
+        for idx in range(0, len(elem_check_items), chk_n_cols):
+            chk_rows.append([(x[0], x[1], x[2]) for x in elem_check_items[idx:idx + chk_n_cols]])
+        chk_row_h = 16
+        chk_row_pitch = 18
+        chk_block_h = (len(chk_rows) * chk_row_pitch + 4) if chk_rows else 0
+        uncfg_hdr_h = 16 if uncfg_changed_list else 0
+
+        hdr_h = 60 + uncfg_hdr_h + chk_block_h
+        grp_hdr_h = 16
+        cfg_row_h = 15
+        eff_row_h = 16
+        pkt_row_h = 15
+        footer_h = 24
+        max_avail_h = max(140, self.height - 80)
+        target_h_cap = min(max_avail_h, max(140, int(self.ctc_panel_size[1]))) if self.ctc_panel_size else max_avail_h
+        avail_for_rows = max(0, target_h_cap - 4 - (hdr_h + grp_hdr_h + cfg_row_h + eff_row_h + footer_h + 12))
+        max_vis_rows = max(0, min(35, avail_for_rows // pkt_row_h)) if self.ctc_panel_size else max(1, min(35, avail_for_rows // pkt_row_h))
+        n_total_rows = len(rows_newest)
+        if self.ctc_panel_size:
+            n_vis_rows = min(max_vis_rows, n_total_rows)
+        else:
+            n_vis_rows = max(1, min(max_vis_rows, n_total_rows)) if n_total_rows > 0 else 1
+        max_scroll = max(0, n_total_rows - max(1, max_vis_rows))
+        self.ctc_panel_scroll_offset = max(0, min(max_scroll, int(getattr(self, "ctc_panel_scroll_offset", 0) or 0)))
+        self.ctc_panel_total_rows = n_total_rows
+        self.ctc_panel_visible_rows = max_vis_rows
+        vis_rows = rows_newest[self.ctc_panel_scroll_offset:self.ctc_panel_scroll_offset + max_vis_rows] if max_vis_rows > 0 else []
+        panel_h = target_h_cap if self.ctc_panel_size else min(max_avail_h, hdr_h + grp_hdr_h + cfg_row_h + eff_row_h + n_vis_rows * pkt_row_h + footer_h + 12)
 
         if self.ctc_panel_pos is None:
             px = max(10, (self.width - panel_w) // 2)
@@ -10570,19 +14172,53 @@ class DispatcherPygameRenderer:
 
         # Panel frame (cached)
         bg_surf = self._get_panel_bg_surface(
-            panel_w, panel_h, (12, 16, 25, 245), (0, 200, 235), hdr_h=23, hdr_rgba=(20, 30, 46, 255), border_radius=6
+            panel_w, panel_h, (12, 16, 25, 245), (0, 200, 235), hdr_h=24, hdr_rgba=(20, 30, 46, 255), border_radius=6
         )
         self.screen.blit(bg_surf, (px, py))
 
-        # Compact Title Bar + [LSB-RT / LSB-LT] display-only button + [X] Close
-        ctc_held_tag = " [held]" if ctc_using_held else ""
-        title_txt = f"CTC 128b: {eid} ({etype})" + (f" - {el_lbl}" if el_lbl else "") + ctc_held_tag
-        self.screen.blit(f_sm_b.render(title_txt[:54], True, COL_K_BRIGHT), (px + 8, py + 5))
+        master_prev_clip = self.screen.get_clip()
+        panel_clip = pygame.Rect(px + 2, py + 2, max(1, panel_w - 4), max(1, panel_h - 4))
+        fy = py + panel_h - footer_h + 3
+        body_clip = pygame.Rect(px + 2, py + hdr_h - 1, max(1, panel_w - 4), max(0, (fy - 3) - (py + hdr_h - 1))).clip(panel_clip)
+        self.screen.set_clip(panel_clip)
 
-        close_w = 56
-        lsb_w = 104
+        # Title Bar + [Active/All 16B] + [Delta/All] + [LSB-LT/RT] + [Close]
+        ctc_held_tag = " [held]" if ctc_using_held else ""
+        range_tag = ""
+        if n_total_rows > max_vis_rows:
+            s_a = self.ctc_panel_scroll_offset + 1
+            s_b = self.ctc_panel_scroll_offset + len(vis_rows)
+            range_tag = f" [{s_a}-{s_b}/{n_total_rows}]"
+        elif n_total_rows > 0:
+            range_tag = f" [{n_total_rows}/35]"
+        title_txt = f"CTC Split K|C: {eid} ({etype})" + (f" - {el_lbl}" if el_lbl else "") + range_tag + ctc_held_tag
+
+        close_w = 52
+        lsb_w = 96
+        mode_w = 78
+        fold_w = 88
         self.ctc_panel_close_rect = pygame.Rect(px + panel_w - close_w - 6, py + 3, close_w, 18)
-        self.ctc_panel_lsb_rect = pygame.Rect(self.ctc_panel_close_rect.x - lsb_w - 6, py + 3, lsb_w, 18)
+        self.ctc_panel_lsb_rect = pygame.Rect(self.ctc_panel_close_rect.x - lsb_w - 5, py + 3, lsb_w, 18)
+        self.ctc_panel_mode_rect = pygame.Rect(self.ctc_panel_lsb_rect.x - mode_w - 5, py + 3, mode_w, 18)
+        self.ctc_panel_fold_rect = pygame.Rect(self.ctc_panel_mode_rect.x - fold_w - 5, py + 3, fold_w, 18)
+
+        max_title_w = max(40, self.ctc_panel_fold_rect.x - (px + 12))
+        prev_tclip = self.screen.get_clip()
+        self.screen.set_clip(pygame.Rect(px + 8, py + 3, max_title_w, 18).clip(panel_clip))
+        self.screen.blit(f_sm_b.render(title_txt, True, COL_K_BRIGHT), (px + 8, py + 5))
+        self.screen.set_clip(prev_tclip)
+
+        fold_lbl = f"Active {n_groups}B" if fold_zeros else "All 16B"
+        pygame.draw.rect(self.screen, (26, 48, 62) if fold_zeros else (48, 38, 66), self.ctc_panel_fold_rect, border_radius=3)
+        pygame.draw.rect(self.screen, (90, 185, 220) if fold_zeros else (165, 130, 235), self.ctc_panel_fold_rect, 1, border_radius=3)
+        fl_btn = f_xs_b.render(fold_lbl, True, (210, 240, 255))
+        self.screen.blit(fl_btn, (self.ctc_panel_fold_rect.x + (fold_w - fl_btn.get_width()) // 2, self.ctc_panel_fold_rect.y + 4))
+
+        mode_lbl = "Text: Δ" if delta_mode else "Text: All"
+        pygame.draw.rect(self.screen, (32, 52, 42) if delta_mode else (32, 42, 60), self.ctc_panel_mode_rect, border_radius=3)
+        pygame.draw.rect(self.screen, (95, 215, 155) if delta_mode else (105, 145, 200), self.ctc_panel_mode_rect, 1, border_radius=3)
+        md_btn = f_xs_b.render(mode_lbl, True, (215, 250, 230) if delta_mode else (210, 230, 255))
+        self.screen.blit(md_btn, (self.ctc_panel_mode_rect.x + (mode_w - md_btn.get_width()) // 2, self.ctc_panel_mode_rect.y + 4))
 
         lsb_txt = f"{'LSB-LT' if view_lsb_left else 'LSB-RT'}{'*' if lsb_flipped else ''} (Flip)"
         lsb_bg = (82, 58, 22) if lsb_flipped else (28, 44, 66)
@@ -10623,6 +14259,82 @@ class DispatcherPygameRenderer:
         rules_disp = el_rules if el_rules else "(None)"
         view_tag = f" [VIEW:{'LSB-LT' if view_lsb_left else 'LSB-RT'}*]" if lsb_flipped else ""
         self.screen.blit(f_xs.render(f"ID: {cid_disp[:34]} | Rules: {rules_disp[:56]}{view_tag}", True, (190, 212, 235)), (px + 8, cfg_y))
+
+        mx, my = pygame.mouse.get_pos()
+        can_hover_ctc = self._is_panel_hovered_active("ctc_panel", mx, my)
+        hover_detail: Optional[str] = None
+        hover_col_x: Optional[int] = None
+        hov_chk_rect: Optional[pygame.Rect] = None
+        hov_elem_bit_cols: Dict[int, Tuple[int, int, int]] = {}
+        hovered_text_bit: Optional[Tuple[int, str, Tuple[int, int, int], pygame.Rect]] = None
+
+        if uncfg_hdr_h > 0 and self.ctc_panel_uncfg_banner_text:
+            uncfg_rect = pygame.Rect(px + 8, py + 54, max(60, panel_w - 16), 14)
+            pygame.draw.rect(self.screen, (48, 18, 26), uncfg_rect, border_radius=3)
+            pygame.draw.rect(self.screen, (215, 75, 95), uncfg_rect, 1, border_radius=3)
+            prev_uclip = self.screen.get_clip()
+            self.screen.set_clip(pygame.Rect(uncfg_rect.x + 4, uncfg_rect.y, max(10, uncfg_rect.width - 8), uncfg_rect.height).clip(panel_clip))
+            self.screen.blit(f_xs_b.render(self.ctc_panel_uncfg_banner_text, True, COL_UNCFG_CHG_BRIGHT), (uncfg_rect.x + 5, uncfg_rect.y + 2))
+            self.screen.set_clip(prev_uclip)
+            if can_hover_ctc and uncfg_rect.collidepoint(mx, my):
+                hover_detail = self.ctc_panel_uncfg_banner_text
+
+        if chk_rows:
+            chk_y0 = py + 56 + uncfg_hdr_h
+            chk_grid_x0 = px + 64
+            txt_h_xs = f_xs_b.get_height()
+            txt_y_off = max(1, (chk_row_h - txt_h_xs) // 2)
+            box_y_off = max(1, (chk_row_h - 8) // 2)
+            for r_idx, c_row in enumerate(chk_rows):
+                cy = chk_y0 + r_idx * chk_row_pitch
+                if r_idx == 0:
+                    self.screen.blit(f_xs_b.render("Monitor:", True, (150, 178, 210)), (px + 8, cy + txt_y_off))
+                for c_idx, (m_eid, m_el, m_badges) in enumerate(c_row):
+                    cx_chk = chk_grid_x0 + c_idx * (chk_cell_w + chk_col_gap)
+                    is_chk = (m_eid in checked_eids)
+                    chk_rect = pygame.Rect(cx_chk, cy, chk_cell_w, chk_row_h)
+                    vis_chk_r = chk_rect.clip(panel_clip)
+                    if vis_chk_r.width > 0 and vis_chk_r.height > 0:
+                        self.ctc_panel_elem_checks.append((vis_chk_r, m_eid))
+                    is_hov = can_hover_ctc and vis_chk_r.width > 0 and vis_chk_r.collidepoint(mx, my)
+                    bg_c = (32, 74, 98) if (is_chk and is_hov) else ((24, 58, 78) if is_chk else ((28, 38, 54) if is_hov else (18, 24, 36)))
+                    bd_c = (155, 248, 255) if is_hov else ((0, 215, 250) if is_chk else (62, 78, 100))
+                    pygame.draw.rect(self.screen, bg_c, chk_rect, border_radius=3)
+                    pygame.draw.rect(self.screen, bd_c, chk_rect, 1, border_radius=3)
+                    box_r = pygame.Rect(chk_rect.x + 4, chk_rect.y + box_y_off, 8, 8)
+                    pygame.draw.rect(self.screen, (0, 200, 235) if is_chk else (28, 36, 50), box_r, border_radius=1)
+                    pygame.draw.rect(self.screen, (200, 248, 255) if is_chk else (92, 112, 140), box_r, 1, border_radius=1)
+                    if is_chk:
+                        pygame.draw.line(self.screen, (10, 24, 34), (box_r.x + 2, box_r.y + 4), (box_r.x + 3, box_r.y + 6), 2)
+                        pygame.draw.line(self.screen, (10, 24, 34), (box_r.x + 3, box_r.y + 6), (box_r.x + 6, box_r.y + 2), 2)
+                    txt_c = (232, 248, 255) if (is_chk or is_hov) else (145, 165, 190)
+                    inner_clip = pygame.Rect(chk_rect.x + 15, chk_rect.y + 1, max(10, chk_rect.width - 18), chk_rect.height - 2).clip(panel_clip)
+                    prev_cclip = self.screen.get_clip()
+                    self.screen.set_clip(inner_clip)
+                    tx_cur = chk_rect.x + 16
+                    name_surf = f_xs_b.render(str(m_eid), True, txt_c)
+                    self.screen.blit(name_surf, (tx_cur, chk_rect.y + txt_y_off))
+                    tx_cur += name_surf.get_width() + 5
+                    for _, b_num_str, b_col in m_badges:
+                        if tx_cur + 8 >= inner_clip.right:
+                            break
+                        render_col = b_col if (is_chk or is_hov) else (
+                            max(60, int(b_col[0] * 0.72)),
+                            max(60, int(b_col[1] * 0.72)),
+                            max(60, int(b_col[2] * 0.72)),
+                        )
+                        bsurf = f_xs_b.render(b_num_str, True, render_col)
+                        self.screen.blit(bsurf, (tx_cur, chk_rect.y + txt_y_off))
+                        tx_cur += bsurf.get_width() + 4
+                    self.screen.set_clip(prev_cclip)
+                    if is_hov:
+                        m_rules_s = str(m_el.get("ctc_rules") or "").strip() or "(no rules)"
+                        m_typ_s = str(m_el.get("elem_type") or "")
+                        hover_detail = f"{'Uncheck' if is_chk else 'Check'} '{m_eid}' ({m_typ_s}) to highlight on grid: {m_rules_s}"
+                        self.ctc_panel_hovered_elem = (m_eid, m_el, chk_rect)
+                        hov_chk_rect = chk_rect
+                        hov_elem_bit_cols = {b_num: b_col for b_num, _, b_col in m_badges}
+
         pygame.draw.line(self.screen, (40, 58, 82), (px + 6, py + hdr_h - 2), (px + panel_w - 6, py + hdr_h - 2), 1)
 
         def _role_palette(letter: str) -> Tuple[Tuple[int, int, int], Tuple[int, int, int], Tuple[int, int, int]]:
@@ -10640,10 +14352,18 @@ class DispatcherPygameRenderer:
             if not entries:
                 return None, (50, 60, 74), ""
             letters = [e["letter"] for e in entries]
-            desc = ", ".join(
-                f"{e['token']}({'OOS' if e['clause'] == 'oos' else ('K-Ind' if e['letter'] == 'K' else ('C-Cmd' if e['letter'] == 'C' else 'K|C'))})"
-                for e in entries
-            )
+            owners = bit_owners.get(bn) or []
+            owner_pfx = f"[{','.join(owners)}] " if (len(checked_eids) > 1 or (owners and owners != [eid])) else ""
+            seen_part: set = set()
+            tok_parts: List[str] = []
+            for e in entries:
+                lbl = f"{e['eid']}:{e['token']}" if (e.get("eid") and len(owners) > 1) else e["token"]
+                kind = 'OOS' if e['clause'] == 'oos' else ('K-Ind' if e['letter'] == 'K' else ('C-Cmd' if e['letter'] == 'C' else 'K|C'))
+                part = f"{lbl}({kind})"
+                if part not in seen_part:
+                    seen_part.add(part)
+                    tok_parts.append(part)
+            desc = owner_pfx + ", ".join(tok_parts)
             if "Z" in letters:
                 lt = "Z"
             elif "" in letters or ("K" in letters and "C" in letters):
@@ -10669,25 +14389,33 @@ class DispatcherPygameRenderer:
                     return True, lt
             return False, entries[0]["letter"]
 
-        # Grid coordinates
+        # Grid coordinates (clipped to body region above footer & inside panel border)
         grid_x0 = px + left_col_w + 8
         bits_str_x = grid_x0 + grid_w + right_col_gap
-        bits_str_w = max(60, (px + panel_w - 8) - bits_str_x)
+        bits_str_w = max(0, (px + panel_w - 8) - bits_str_x)
+        kc_col_gap = 8
+        k_col_w = max(0, (bits_str_w - kc_col_gap) // 2) if bits_str_w > kc_col_gap else 0
+        c_col_w = max(0, bits_str_w - kc_col_gap - k_col_w) if bits_str_w > kc_col_gap else 0
+        k_col_x = bits_str_x
+        c_col_x = k_col_x + k_col_w + kc_col_gap
         grp_y = py + hdr_h
         cfg_row_y = grp_y + grp_hdr_h
         eff_row_y = cfg_row_y + cfg_row_h
         pkt_y0 = eff_row_y + eff_row_h
-        grid_bot_y = pkt_y0 + n_pkt_rows * pkt_row_h
+        grid_bot_y = pkt_y0 + n_vis_rows * pkt_row_h
+        self.ctc_panel_k_col_rect = pygame.Rect(k_col_x, grp_y, k_col_w, max(0, grid_bot_y - grp_y)).clip(body_clip)
+        self.ctc_panel_c_col_rect = pygame.Rect(c_col_x, grp_y, c_col_w, max(0, grid_bot_y - grp_y)).clip(body_clip)
+        self.ctc_panel_vert_line_count = 0
+        self.screen.set_clip(body_clip)
 
-        # Precompute x position for each of the 128 CTC bit numbers (11..18 through 161..168)
+        # Precompute x position for each active CTC byte group (ordered 1..16 -> bits g*10+1..g*10+8)
         bit_x_map: List[Tuple[int, int]] = []
-        for g_idx in range(16):
-            g_num = g_idx + 1
-            gx = grid_x0 + g_idx * (8 * bit_pitch + group_gap)
+        for g_pos, g_num in enumerate(active_groups):
+            gx = grid_x0 + g_pos * (8 * bit_pitch + group_gap)
             # Subtle alternating byte-group background tint
-            if g_idx % 2 == 1:
+            if g_pos % 2 == 1:
                 pygame.draw.rect(self.screen, (16, 22, 34), (gx - 1, cfg_row_y, 8 * bit_pitch + 1, grid_bot_y - cfg_row_y))
-            # Byte group header number (1..16 -> bits 11..18 to 161..168)
+            # Byte group header number (e.g. 1..16)
             gl = f_xs_b.render(str(g_num), True, (125, 178, 220))
             self.screen.blit(gl, (gx + (8 * bit_pitch - gl.get_width()) // 2, grp_y + 2))
             for ones in range(1, 9):
@@ -10698,198 +14426,516 @@ class DispatcherPygameRenderer:
                 if bn in cfg_bits:
                     _, c_col, _ = _cfg_bit_info(bn)
                     guide_surf = pygame.Surface((bit_pitch, max(1, grid_bot_y - cfg_row_y)), pygame.SRCALPHA)
-                    guide_surf.fill((c_col[0], c_col[1], c_col[2], 26))
+                    guide_alpha = 40 if bn in non_primary_cfg_bits else 26
+                    guide_surf.fill((c_col[0], c_col[1], c_col[2], guide_alpha))
                     self.screen.blit(guide_surf, (cx, cfg_row_y))
 
-        mx, my = pygame.mouse.get_pos()
-        hover_detail: Optional[str] = None
-        hover_col_x: Optional[int] = None
-
-        # Row labels on left & right column header
-        self.screen.blit(f_xs_b.render("Byte Group (1x..16x):", True, (130, 152, 180)), (px + 8, grp_y + 2))
-        self.screen.blit(f_xs_b.render("Active Bits (K/C)", True, (130, 175, 215)), (bits_str_x, grp_y + 2))
-        self.screen.blit(f_xs_b.render("CFG (K/C/*/Z)", True, (215, 228, 245)), (px + 8, cfg_row_y + 1))
+        # Row labels on left & separate right K / C column headers + vertical dividers
+        grp_lbl = f"Bytes ({len(active_groups)}/16 | L=K R=C):" if fold_zeros and len(active_groups) < 16 else "Bytes (1..16 | L=K R=C):"
+        self.screen.blit(f_xs_b.render(grp_lbl, True, (130, 152, 180)), (px + 8, grp_y + 2))
+        self.screen.blit(f_xs_b.render("K Δ (Ind)" if delta_mode else "K Bits (Ind)", True, COL_K_BRIGHT), (k_col_x, grp_y + 2))
+        self.screen.blit(f_xs_b.render("C Δ (Cmd)" if delta_mode else "C Bits (Cmd)", True, COL_C_BRIGHT), (c_col_x, grp_y + 2))
+        div_x1 = bits_str_x - max(4, right_col_gap // 2)
+        div_x2 = c_col_x - max(3, kc_col_gap // 2)
+        pygame.draw.line(self.screen, (36, 52, 74), (div_x1, grp_y), (div_x1, grid_bot_y), 1)
+        pygame.draw.line(self.screen, (36, 52, 74), (div_x2, grp_y), (div_x2, grid_bot_y), 1)
+        self.screen.blit(f_xs_b.render("CFG (L=K|R=C)", True, (215, 228, 245)), (px + 8, cfg_row_y + 1))
         eff_k_s = "K" if run_k is not None else "-"
         eff_c_s = "C" if run_c is not None else "-"
         self.screen.blit(f_xs_b.render(f"EFF [{eff_k_s}|{eff_c_s}]", True, (165, 208, 232)), (px + 8, eff_row_y + 1))
 
-        def _blit_clipped_bits_str(text: str, y_pos: int, row_h: int, color: Tuple[int, int, int], hover_prefix: str):
-            nonlocal hover_detail
-            clip_r = pygame.Rect(bits_str_x, y_pos, bits_str_w, row_h)
+        def _blit_clipped_col_str(
+            col_x: int,
+            col_w: int,
+            text: str,
+            y_pos: int,
+            row_h: int,
+            color: Tuple[int, int, int],
+            hover_prefix: str,
+            pkt_kc: str = "",
+            row_changed: Optional[set] = None,
+            uncfg_hist: Optional[set] = None,
+        ):
+            nonlocal hover_detail, hovered_text_bit
+            if col_w <= 2:
+                return
+            clip_r = pygame.Rect(col_x, y_pos, col_w, row_h).clip(body_clip)
+            if clip_r.width <= 0 or clip_r.height <= 0:
+                return
             prev_clip = self.screen.get_clip()
             self.screen.set_clip(clip_r)
-            self.screen.blit(f_xs.render(text, True, color), (bits_str_x, y_pos + 1))
+            tok_hit_hover = False
+            if not text or text == "-" or text.startswith("("):
+                self.screen.blit(f_xs.render(text, True, color), (col_x, y_pos + 1))
+            else:
+                sep_ch = " " if " " in text and "," not in text else ","
+                toks = text.split(sep_ch)
+                cur_x = col_x
+                sep_surf = f_xs.render(sep_ch, True, color) if sep_ch == "," else None
+                sep_w = sep_surf.get_width() if sep_surf is not None else max(3, f_xs.size(" ")[0])
+                uy = min(y_pos + row_h - 2, y_pos + f_xs.get_height())
+                for t_idx, tok in enumerate(toks):
+                    if t_idx > 0:
+                        if sep_surf is not None:
+                            self.screen.blit(sep_surf, (cur_x, y_pos + 1))
+                        cur_x += sep_w
+                    tok_s = tok.strip()
+                    tok_core = tok_s.lstrip("+-")
+                    tok_letter = tok_core[:1].upper() if tok_core[:1].upper() in ("K", "C", "Z") else pkt_kc
+                    bn_str = tok_s.lstrip("+-KCZkc z")
+                    is_flagged_tok = False
+                    bn_v: Optional[int] = None
+                    if bn_str.isdigit():
+                        bn_v = int(bn_str)
+                        if uncfg_hist is not None and pkt_kc:
+                            in_chg = (row_changed is not None and bn_v in row_changed) or (bn_v in uncfg_hist)
+                            if in_chg and not _is_bit_configured_for_cid(bn_v, pkt_kc):
+                                is_flagged_tok = True
+                    t_col = COL_UNCFG_CHG_BRIGHT if is_flagged_tok else color
+                    tsurf = (f_xs_b if is_flagged_tok else f_xs).render(tok, True, t_col)
+                    self.screen.blit(tsurf, (cur_x, y_pos + 1))
+                    if is_flagged_tok and tsurf.get_width() > 0:
+                        pygame.draw.line(self.screen, COL_UNCFG_CHG_BRIGHT, (cur_x, uy), (cur_x + tsurf.get_width() - 1, uy), 1)
+                        self.ctc_panel_underscored_tokens.append(tok_s)
+                    if bn_v is not None and tsurf.get_width() > 0:
+                        tok_r = pygame.Rect(cur_x, y_pos, tsurf.get_width(), row_h).clip(clip_r)
+                        if tok_r.width > 0 and tok_r.height > 0:
+                            self.ctc_panel_text_token_hits.append((tok_r, bn_v, tok_letter or pkt_kc))
+                            if can_hover_ctc and tok_r.collidepoint(mx, my):
+                                if is_flagged_tok:
+                                    frame_col = COL_UNCFG_CHG_BRIGHT
+                                elif tok_letter == "Z":
+                                    frame_col = COL_Z_BRIGHT
+                                elif tok_letter == "K":
+                                    frame_col = COL_K_BRIGHT
+                                elif tok_letter == "C":
+                                    frame_col = COL_C_BRIGHT
+                                else:
+                                    frame_col = COL_ANY_BRIGHT
+                                pygame.draw.rect(self.screen, frame_col, tok_r, 1, border_radius=2)
+                                hovered_text_bit = (bn_v, tok_letter or pkt_kc or "?", frame_col, tok_r)
+                                tok_hit_hover = True
+                                hover_detail = f"{hover_prefix}: {tok_s} (Bit {bn_v}, raw b{ctc_n_to_bit_num(bn_v)})"
+                    cur_x += tsurf.get_width()
             self.screen.set_clip(prev_clip)
-            if clip_r.collidepoint(mx, my):
+            if can_hover_ctc and not tok_hit_hover and clip_r.collidepoint(mx, my) and text and text != "-":
                 hover_detail = f"{hover_prefix}: {text}"
 
-        cfg_tok_list = [e["token"] for bn in sorted(cfg_bits.keys()) for e in cfg_bits[bn]]
-        _blit_clipped_bits_str(
-            ",".join(cfg_tok_list) if cfg_tok_list else "(none)",
-            cfg_row_y,
-            cfg_row_h,
-            (205, 220, 240) if cfg_tok_list else (85, 95, 112),
-            "CFG bits",
+        seen_k_toks: set = set()
+        cfg_k_toks: List[str] = []
+        seen_c_toks: set = set()
+        cfg_c_toks: List[str] = []
+        for bn in sorted(cfg_bits.keys()):
+            for e in cfg_bits[bn]:
+                tok = e["token"]
+                if e["letter"] in ("K", "Z", "") and tok not in seen_k_toks:
+                    seen_k_toks.add(tok)
+                    cfg_k_toks.append(tok)
+                if e["letter"] in ("C", "") and tok not in seen_c_toks:
+                    seen_c_toks.add(tok)
+                    cfg_c_toks.append(tok)
+        _blit_clipped_col_str(
+            k_col_x, k_col_w,
+            ",".join(cfg_k_toks) if cfg_k_toks else "(none)",
+            cfg_row_y, cfg_row_h,
+            (180, 230, 245) if cfg_k_toks else (80, 90, 108),
+            "CFG K/Z bits",
+            pkt_kc="K",
         )
-        eff_tok_parts: List[str] = []
-        if eff_k_map:
-            eff_tok_parts.extend(f"K{bn}" for bn in sorted(eff_k_map.keys()) if eff_k_map[bn] == 1)
-        if eff_c_map:
-            eff_tok_parts.extend(f"C{bn}" for bn in sorted(eff_c_map.keys()) if eff_c_map[bn] == 1)
-        _blit_clipped_bits_str(
-            ",".join(eff_tok_parts) if eff_tok_parts else "(none)",
-            eff_row_y,
-            eff_row_h,
-            (155, 198, 225) if eff_tok_parts else (80, 90, 108),
-            "EFF active bits",
+        _blit_clipped_col_str(
+            c_col_x, c_col_w,
+            ",".join(cfg_c_toks) if cfg_c_toks else "(none)",
+            cfg_row_y, cfg_row_h,
+            (245, 205, 130) if cfg_c_toks else (80, 90, 108),
+            "CFG C bits",
+            pkt_kc="C",
+        )
+        eff_k_toks = [f"K{bn}" for bn in sorted(eff_k_map.keys()) if eff_k_map[bn] == 1]
+        eff_c_toks = [f"C{bn}" for bn in sorted(eff_c_map.keys()) if eff_c_map[bn] == 1]
+        _blit_clipped_col_str(
+            k_col_x, k_col_w,
+            ",".join(eff_k_toks) if eff_k_toks else "(none)",
+            eff_row_y, eff_row_h,
+            (140, 225, 245) if eff_k_toks else (80, 90, 108),
+            "EFF active K bits",
+            pkt_kc="K",
+        )
+        _blit_clipped_col_str(
+            c_col_x, c_col_w,
+            ",".join(eff_c_toks) if eff_c_toks else "(none)",
+            eff_row_y, eff_row_h,
+            (248, 198, 110) if eff_c_toks else (80, 90, 108),
+            "EFF active C bits",
+            pkt_kc="C",
         )
 
-        # Draw CFG row (2x2 pixel markers)
-        cfg_dot_y = cfg_row_y + (cfg_row_h - dot_sz) // 2
+        # Draw CFG row (Split cell: Left=K/Z/*, Right=C/*; both filled when * or K+C)
+        cfg_dot_y = cfg_row_y + max(1, (cfg_row_h - 2 - dot_sz) // 2)
         for bn, cx in bit_x_map:
-            lt, b_col, desc = _cfg_bit_info(bn)
-            if lt is not None:
-                # 4x4 soft halo + 2x2 bright pixel for configured bit
-                pygame.draw.rect(self.screen, (b_col[0] // 3, b_col[1] // 3, b_col[2] // 3), (cx, cfg_dot_y - 1, 4, 4))
-                pygame.draw.rect(self.screen, b_col, (cx + 1, cfg_dot_y, dot_sz, dot_sz))
+            entries = cfg_bits.get(bn) or []
+            letters = {e["letter"] for e in entries}
+            has_k_cfg = bool(letters & {"K", "Z", ""})
+            has_c_cfg = bool(letters & {"C", ""})
+            k_cfg_col = COL_Z_BRIGHT if "Z" in letters else (COL_ANY_BRIGHT if "" in letters else COL_K_BRIGHT)
+            c_cfg_col = COL_ANY_BRIGHT if "" in letters else COL_C_BRIGHT
+            if has_k_cfg:
+                pygame.draw.rect(self.screen, (k_cfg_col[0] // 3, k_cfg_col[1] // 3, k_cfg_col[2] // 3), (cx + k_x_off - 1, cfg_dot_y - 1, k_w + 1, dot_sz + 2))
+                pygame.draw.rect(self.screen, k_cfg_col, (cx + k_x_off, cfg_dot_y, k_w, dot_sz))
             else:
-                pygame.draw.rect(self.screen, (28, 34, 46), (cx + 1, cfg_dot_y, dot_sz, dot_sz))
-            if cx <= mx < cx + bit_pitch and cfg_row_y <= my < cfg_row_y + cfg_row_h:
+                pygame.draw.rect(self.screen, (26, 32, 44), (cx + k_x_off, cfg_dot_y, k_w, dot_sz))
+            if has_c_cfg:
+                pygame.draw.rect(self.screen, (c_cfg_col[0] // 3, c_cfg_col[1] // 3, c_cfg_col[2] // 3), (cx + c_x_off, cfg_dot_y - 1, c_w + 1, dot_sz + 2))
+                pygame.draw.rect(self.screen, c_cfg_col, (cx + c_x_off, cfg_dot_y, c_w, dot_sz))
+            else:
+                pygame.draw.rect(self.screen, (26, 32, 44), (cx + c_x_off, cfg_dot_y, c_w, dot_sz))
+            if can_hover_ctc and cx <= mx < cx + bit_pitch and cfg_row_y <= my < cfg_row_y + cfg_row_h:
                 hover_col_x = cx
                 bnum = ctc_n_to_bit_num(bn)
+                _, _, desc = _cfg_bit_info(bn)
                 hover_detail = f"Bit {bn} (raw b{bnum}) | {'CFG: ' + desc if desc else 'Unconfigured'}"
 
-        # Draw EFF (K|C) row (2x2 pixel markers)
-        eff_dot_y = eff_row_y + (eff_row_h - dot_sz) // 2
+        # Draw EFF row (Split cell: Left=latest K, Right=latest C)
+        eff_dot_y = eff_row_y + max(1, (eff_row_h - 3 - dot_sz) // 2)
         for bn, cx in bit_x_map:
             kv = eff_k_map.get(bn)
             cv = eff_c_map.get(bn)
-            lt, _, desc = _cfg_bit_info(bn)
-            if lt is not None:
-                entries = cfg_bits.get(bn, [])
-                lset = {e["letter"] for e in entries}
-                if "" in lset or ("K" in lset and "C" in lset):
-                    ev = 1 if (kv == 1 or cv == 1) else (0 if (kv is not None or cv is not None) else None)
-                elif "K" in lset or "Z" in lset:
-                    ev = kv
-                elif "C" in lset:
-                    ev = cv
-                else:
-                    ev = None
-                b_col, p_col, z_col = _role_palette(lt)
-                pix_col = (24, 28, 38) if ev is None else (b_col if ev == 1 else z_col)
+            entries = cfg_bits.get(bn) or []
+            letters = {e["letter"] for e in entries}
+            k_is_z = ("Z" in letters)
+            if kv is None:
+                ek_col = (24, 28, 38)
+            elif kv == 1:
+                ek_col = COL_Z_BRIGHT if k_is_z else (COL_K_BRIGHT if (letters & {"K", ""}) else (98, 152, 178))
             else:
-                ev = 1 if (kv == 1 or cv == 1) else (0 if (kv is not None or cv is not None) else None)
-                pix_col = (24, 28, 38) if ev is None else ((98, 128, 162) if ev == 1 else (32, 38, 48))
-            pygame.draw.rect(self.screen, pix_col, (cx + 1, eff_dot_y, dot_sz, dot_sz))
-            if cx <= mx < cx + bit_pitch and eff_row_y <= my < eff_row_y + eff_row_h:
+                ek_col = COL_Z_ZERO if k_is_z else (COL_K_ZERO if (letters & {"K", ""}) else (30, 36, 46))
+            if cv is None:
+                ec_col = (24, 28, 38)
+            elif cv == 1:
+                ec_col = COL_C_BRIGHT if (letters & {"C", ""}) else (188, 148, 86)
+            else:
+                ec_col = COL_C_ZERO if (letters & {"C", ""}) else (36, 32, 28)
+            pygame.draw.rect(self.screen, ek_col, (cx + k_x_off, eff_dot_y, k_w, dot_sz))
+            pygame.draw.rect(self.screen, ec_col, (cx + c_x_off, eff_dot_y, c_w, dot_sz))
+            if can_hover_ctc and cx <= mx < cx + bit_pitch and eff_row_y <= my < eff_row_y + eff_row_h:
                 hover_col_x = cx
                 bnum = ctc_n_to_bit_num(bn)
                 ks = "-" if kv is None else str(kv)
                 cs = "-" if cv is None else str(cv)
+                _, _, desc = _cfg_bit_info(bn)
                 hover_detail = f"Bit {bn} (raw b{bnum}) | Latest K={ks} C={cs}" + (f" | CFG: {desc}" if desc else "")
 
-        # Draw Last Received CTC Messages (all 128 bits as 2x2 pixels in one row each!)
+        # Horizontal separators: dotted line between CFG and EFF; thicker line between EFF and #1 data row
+        sep_x0 = px + 6
+        sep_x1 = px + panel_w - 6
+        cfg_eff_sep_y = eff_row_y - 1
+        for dx in range(sep_x0, sep_x1, 6):
+            pygame.draw.line(self.screen, (82, 112, 150), (dx, cfg_eff_sep_y), (min(dx + 2, sep_x1), cfg_eff_sep_y), 1)
+        eff_pkt_sep_y = pkt_y0 - 2
+        pygame.draw.line(self.screen, (88, 146, 195), (sep_x0, eff_pkt_sep_y), (sep_x1, eff_pkt_sep_y), 2)
+
+        # Draw Last Received CTC State Changes (Split pixel: Left=K, Right=C; Full cell when both set!)
         ry = pkt_y0
-        if not rows_newest:
+        if not vis_rows:
             msg = "No CTC packets received yet for this CTC ID." if el_cid else "No CTC ID configured (set in Inspector)."
             self.screen.blit(f_xs.render(msg, True, (140, 155, 175)), (px + 8, ry + 1))
         else:
-            for p_idx, row in enumerate(rows_newest):
+            prev_row_k: Optional[Dict[int, Tuple[Optional[int], Tuple[int, int, int]]]] = None
+            prev_row_c: Optional[Dict[int, Tuple[Optional[int], Tuple[int, int, int]]]] = None
+            prev_row_k_chg: set = set()
+            prev_row_c_chg: set = set()
+            prev_row_dot_y: int = 0
+            k_line_x = k_x_off + (k_w // 2)
+            c_line_x = c_x_off + (c_w // 2)
+            for p_vis_idx, row in enumerate(vis_rows):
+                p_idx = self.ctc_panel_scroll_offset + p_vis_idx
                 pkt = row["pkt"]
                 kc = row["kc"]
                 bmap = row["bmap"]
-                changed = row["changed"]
+                k_map = row["k_map"]
+                c_map = row["c_map"]
+                k_changed = row["k_changed"]
+                c_changed = row["c_changed"]
+                c_to_k_dt = row.get("c_to_k_dt")
                 eff_tag = row["eff_tag"]
                 eff_col = row["eff_col"]
 
                 ts_val = float(pkt.get("ts", 0.0) or 0.0)
                 t_str = time.strftime("%H:%M:%S", time.localtime(ts_val)) if ts_val > 0 else "--:--:--"
 
-                # Compact left metadata: #1 14:52:01 [K] OCC
+                # Left metadata: #1 14:52:01 [K] OCC (+2.1s)
                 kc_col = COL_K_BRIGHT if kc == "K" else (COL_C_BRIGHT if kc == "C" else (150, 165, 185))
-                self.screen.blit(f_xs.render(f"#{p_idx + 1} {t_str}", True, (168, 186, 208)), (px + 8, ry + 1))
-                kc_rect = pygame.Rect(px + 72, ry + 1, 14, pkt_row_h - 2)
+                self.screen.blit(f_xs.render(f"#{p_idx + 1} {t_str}", True, (168, 186, 208)), (px + 8, ry + 2))
+                kc_rect = pygame.Rect(px + 80, ry + 2, 16, pkt_row_h - 3)
                 pygame.draw.rect(self.screen, (kc_col[0] // 4, kc_col[1] // 4, kc_col[2] // 4), kc_rect, border_radius=2)
                 pygame.draw.rect(self.screen, kc_col, kc_rect, 1, border_radius=2)
                 ks_s = f_xs_b.render(kc[:1], True, kc_col)
                 self.screen.blit(ks_s, (kc_rect.x + (kc_rect.width - ks_s.get_width()) // 2, kc_rect.y + 1))
-                self.screen.blit(f_xs_b.render(eff_tag[:9], True, eff_col), (px + 90, ry + 1))
+                eff_lbl = eff_tag[:8] + (f" +{c_to_k_dt:.0f}s" if c_to_k_dt is not None else "")
+                self.screen.blit(f_xs_b.render(eff_lbl, True, eff_col), (px + 100, ry + 2))
 
-                # 128 bits rendered as 2x2 pixels (static = pale, changed = bright!)
                 dot_y = ry + (pkt_row_h - dot_sz) // 2
+                cur_row_k: Dict[int, Tuple[Optional[int], Tuple[int, int, int]]] = {}
+                cur_row_c: Dict[int, Tuple[Optional[int], Tuple[int, int, int]]] = {}
                 for bn, cx in bit_x_map:
-                    bv = bmap.get(bn)
-                    is_chg = bn in changed
-                    is_cfg = bn in cfg_bits
-                    applies, role_lt = _bit_applies_to_kc(bn, kc)
+                    kv = k_map.get(bn)
+                    cv = c_map.get(bn)
+                    is_k_chg = bn in k_changed
+                    is_c_chg = bn in c_changed
+                    entries = cfg_bits.get(bn) or []
+                    letters = {e["letter"] for e in entries}
+                    k_is_z = ("Z" in letters)
+                    k_cfg_hit = bool(letters & {"K", "Z", ""})
+                    c_cfg_hit = bool(letters & {"C", ""})
 
-                    if bv is None:
-                        pix_col = (22, 26, 36)
-                        halo_col = None
-                    elif bv == 1:
-                        if is_cfg and applies:
-                            b_col, p_col, _ = _role_palette(role_lt)
-                            pix_col = b_col if is_chg else p_col
-                            halo_col = (b_col[0] // 3, b_col[1] // 3, b_col[2] // 3) if is_chg else None
-                        elif is_cfg and not applies:
-                            pix_col = (170, 180, 198) if is_chg else (96, 104, 118)
-                            halo_col = None
+                    # Left half = K (or Z) state
+                    k_uncfg_chg = is_k_chg and (not _is_bit_configured_for_cid(bn, "K"))
+                    if k_uncfg_chg:
+                        k_pix = COL_UNCFG_CHG_BRIGHT if kv == 1 else COL_UNCFG_CHG_ZERO
+                        k_halo = COL_UNCFG_CHG_HALO
+                    elif kv is None:
+                        k_pix = (22, 26, 36)
+                        k_halo = None
+                    elif kv == 1:
+                        if k_cfg_hit:
+                            kb, kp, _ = _role_palette("Z" if k_is_z else ("" if "" in letters else "K"))
+                            k_pix = kb if is_k_chg else kp
+                            k_halo = (kb[0] // 3, kb[1] // 3, kb[2] // 3) if is_k_chg else None
                         else:
-                            # Unconfigured 1: pale slate-blue when static, bright cyan-white when changed!
-                            pix_col = (150, 245, 255) if is_chg else (90, 118, 148)
-                            halo_col = (42, 85, 108) if is_chg else None
+                            k_pix = COL_K_BRIGHT if is_k_chg else (90, 138, 162)
+                            k_halo = (36, 82, 102) if is_k_chg else None
                     else:
-                        # Bit == 0 (both 0 and 1 shown; changed 1->0 is brighter than static 0!)
-                        if is_cfg and applies:
-                            _, _, z_col = _role_palette(role_lt)
-                            pix_col = (165, 210, 228) if is_chg else z_col
-                            halo_col = (55, 78, 92) if is_chg else None
-                        elif is_cfg and not applies:
-                            pix_col = (95, 105, 120) if is_chg else (32, 38, 48)
-                            halo_col = None
+                        if is_k_chg:
+                            k_pix = (155, 210, 228) if k_cfg_hit else (130, 155, 175)
+                            k_halo = (45, 70, 88)
                         else:
-                            pix_col = (145, 105, 122) if is_chg else (32, 38, 48)
-                            halo_col = None
+                            k_pix = (COL_Z_ZERO if k_is_z else COL_K_ZERO) if k_cfg_hit else (28, 34, 44)
+                            k_halo = None
 
-                    if halo_col is not None:
-                        pygame.draw.rect(self.screen, halo_col, (cx, dot_y - 1, 4, 4))
-                    pygame.draw.rect(self.screen, pix_col, (cx + 1, dot_y, dot_sz, dot_sz))
+                    # Right half = C state
+                    c_uncfg_chg = is_c_chg and (not _is_bit_configured_for_cid(bn, "C"))
+                    if c_uncfg_chg:
+                        c_pix = COL_UNCFG_CHG_BRIGHT if cv == 1 else COL_UNCFG_CHG_ZERO
+                        c_halo = COL_UNCFG_CHG_HALO
+                    elif cv is None:
+                        c_pix = (22, 26, 36)
+                        c_halo = None
+                    elif cv == 1:
+                        if c_cfg_hit:
+                            cb, cp, _ = _role_palette("" if "" in letters else "C")
+                            c_pix = cb if is_c_chg else cp
+                            c_halo = (cb[0] // 3, cb[1] // 3, cb[2] // 3) if is_c_chg else None
+                        else:
+                            c_pix = COL_C_BRIGHT if is_c_chg else (168, 130, 74)
+                            c_halo = (88, 66, 28) if is_c_chg else None
+                    else:
+                        if is_c_chg:
+                            c_pix = (220, 178, 118) if c_cfg_hit else (165, 135, 105)
+                            c_halo = (75, 58, 34)
+                        else:
+                            c_pix = COL_C_ZERO if c_cfg_hit else (36, 32, 26)
+                            c_halo = None
 
-                    if cx <= mx < cx + bit_pitch and ry <= my < ry + pkt_row_h:
+                    # Independent vertical continuity lines: Left rail = K, Right rail = C
+                    if prev_row_k is not None:
+                        pkv, pk_col = prev_row_k[bn]
+                        if kv is not None and pkv is not None and kv == pkv and (bn not in prev_row_k_chg):
+                            conn_y = prev_row_dot_y + dot_sz
+                            conn_h = max(1, dot_y - conn_y)
+                            lw_k = min(k_w, 2) if pkv == 1 else 1
+                            pygame.draw.rect(self.screen, pk_col, (cx + k_line_x, conn_y, lw_k, conn_h))
+                            self.ctc_panel_vert_line_count += 1
+                    if prev_row_c is not None:
+                        pcv, pc_col = prev_row_c[bn]
+                        if cv is not None and pcv is not None and cv == pcv and (bn not in prev_row_c_chg):
+                            conn_y = prev_row_dot_y + dot_sz
+                            conn_h = max(1, dot_y - conn_y)
+                            lw_c = min(c_w, 2) if pcv == 1 else 1
+                            pygame.draw.rect(self.screen, pc_col, (cx + c_line_x, conn_y, lw_c, conn_h))
+                            self.ctc_panel_vert_line_count += 1
+
+                    if k_halo is not None:
+                        pygame.draw.rect(self.screen, k_halo, (cx + k_x_off - 1, dot_y - 1, k_w + 1, dot_sz + 2))
+                    if c_halo is not None:
+                        pygame.draw.rect(self.screen, c_halo, (cx + c_x_off, dot_y - 1, c_w + 1, dot_sz + 2))
+                    pygame.draw.rect(self.screen, k_pix, (cx + k_x_off, dot_y, k_w, dot_sz))
+                    pygame.draw.rect(self.screen, c_pix, (cx + c_x_off, dot_y, c_w, dot_sz))
+                    cur_row_k[bn] = (kv, k_pix)
+                    cur_row_c[bn] = (cv, c_pix)
+
+                    if can_hover_ctc and cx <= mx < cx + bit_pitch and ry <= my < ry + pkt_row_h:
                         hover_col_x = cx
                         bnum = ctc_n_to_bit_num(bn)
                         _, _, desc = _cfg_bit_info(bn)
-                        chg_s = " [CHANGED]" if is_chg else " [static]"
-                        match_s = (
-                            "MATCHED" if (is_cfg and applies) else
-                            ("IGNORED(dir)" if is_cfg else "uncfg")
-                        )
+                        ks_s = "-" if kv is None else str(kv)
+                        cs_s = "-" if cv is None else str(cv)
+                        chg_tag = " [K-CHG]" if is_k_chg else (" [C-CHG]" if is_c_chg else "")
+                        if k_uncfg_chg or c_uncfg_chg:
+                            chg_tag += " [UNCFG!]"
                         cfg_s = f" | CFG:{desc}" if desc else ""
                         hover_detail = (
-                            f"Bit {bn} (b{bnum})={bv}{chg_s} | #{p_idx + 1} [{kc}] {t_str} -> {eff_tag} ({match_s}){cfg_s}"
+                            f"Bit {bn} (b{bnum}) K={ks_s} C={cs_s}{chg_tag} | #{p_idx + 1} [{kc}] {t_str} -> {eff_tag}{cfg_s}"
                         )
 
-                # Right of dots: actual active K/C bits string for this packet (respects display-only LSB flip)
-                if bmap:
+                prev_row_k = cur_row_k
+                prev_row_c = cur_row_c
+                prev_row_k_chg = k_changed
+                prev_row_c_chg = c_changed
+                prev_row_dot_y = dot_y
+
+                # Right of dots: separate K and C columns (Delta mode OR All-Active mode)
+                if delta_mode and kc in ("K", "C"):
+                    pkt_bits_str = row.get("delta_str") or "(all 0)"
+                elif bmap:
                     kc_pfx = kc if kc in ("K", "C") else ""
                     active_toks = [f"{kc_pfx}{bn}" for bn in sorted(bmap.keys()) if bmap[bn] == 1]
                     pkt_bits_str = ",".join(active_toks) if active_toks else "(all 0)"
                 else:
                     pkt_bits_str = str(pkt.get("str_rules") or ",".join(pkt.get("tokens") or []) or "(all 0)")
-                str_col = (140, 225, 245) if kc == "K" else ((248, 198, 110) if kc == "C" else (180, 195, 215))
-                if pkt_bits_str == "(all 0)":
-                    str_col = (85, 95, 112)
-                _blit_clipped_bits_str(pkt_bits_str, ry, pkt_row_h, str_col, f"#{p_idx + 1} [{kc}] {t_str}")
+
+                if kc == "K":
+                    k_col_txt = pkt_bits_str
+                    k_col_rgb = (85, 95, 112) if k_col_txt.startswith("(") else (140, 225, 245)
+                    c_col_txt = "-"
+                    c_col_rgb = (62, 72, 88)
+                elif kc == "C":
+                    k_col_txt = "-"
+                    k_col_rgb = (62, 72, 88)
+                    c_col_txt = pkt_bits_str
+                    c_col_rgb = (85, 95, 112) if c_col_txt.startswith("(") else (248, 198, 110)
+                else:
+                    k_col_txt = pkt_bits_str
+                    k_col_rgb = (85, 95, 112) if k_col_txt.startswith("(") else (180, 195, 215)
+                    c_col_txt = "-"
+                    c_col_rgb = (62, 72, 88)
+
+                _blit_clipped_col_str(
+                    k_col_x, k_col_w, k_col_txt, ry, pkt_row_h, k_col_rgb, f"#{p_idx + 1} [K] {t_str}",
+                    pkt_kc="K", row_changed=k_changed, uncfg_hist=unconfigured_changed_k,
+                )
+                _blit_clipped_col_str(
+                    c_col_x, c_col_w, c_col_txt, ry, pkt_row_h, c_col_rgb, f"#{p_idx + 1} [C] {t_str}",
+                    pkt_kc="C", row_changed=c_changed, uncfg_hist=unconfigured_changed_c,
+                )
                 ry += pkt_row_h
 
         # Vertical hairline on hovered bit column for instant alignment check
         if hover_col_x is not None:
             pygame.draw.rect(self.screen, (255, 255, 255), (hover_col_x, cfg_row_y - 1, bit_pitch, grid_bot_y - cfg_row_y + 1), 1)
 
-        # Compact Footer: hovered bit readout OR color legend
-        fy = py + panel_h - footer_h + 3
+        # Hovering a K/C bit in the text/delta columns: allow header checkmark pointer lines across panel_clip
+        self.screen.set_clip(panel_clip)
+        if hovered_text_bit is not None:
+            h_bn, h_kc, h_col, h_tok_rect = hovered_text_bit
+            self.ctc_panel_hovered_text_bit_col = (h_bn, h_kc, h_col)
+            self.ctc_panel_hovered_text_rect = h_tok_rect
+            tok_ptr_surf = pygame.Surface((panel_w, panel_h), pygame.SRCALPHA)
+            tx_tok = h_tok_rect.left - px
+            ty_tok = h_tok_rect.centery - py
+            cx_target: Optional[int] = None
+            col_top = cfg_row_y - 1
+            col_h = max(2, grid_bot_y - col_top)
+            for bn_m, cx_m in bit_x_map:
+                if bn_m == h_bn:
+                    tint_s = pygame.Surface((bit_pitch, col_h), pygame.SRCALPHA)
+                    tint_s.fill((h_col[0], h_col[1], h_col[2], 48))
+                    self.screen.blit(tint_s, (cx_m, col_top))
+                    pygame.draw.rect(self.screen, h_col, (cx_m - 1, col_top, bit_pitch + 2, col_h), 2)
+                    cx_target = cx_m
+                    break
+            if cx_target is not None:
+                col_right_rel = (cx_target + bit_pitch + 1) - px
+                y_clamped = max((col_top + 4) - py, min((col_top + col_h - 4) - py, ty_tok))
+                pygame.draw.lines(
+                    tok_ptr_surf,
+                    (h_col[0], h_col[1], h_col[2], 185),
+                    False,
+                    [(tx_tok, ty_tok), (col_right_rel + 4, y_clamped)],
+                    2,
+                )
+                pygame.draw.polygon(
+                    tok_ptr_surf,
+                    (h_col[0], h_col[1], h_col[2], 235),
+                    [(col_right_rel + 1, y_clamped), (col_right_rel + 6, y_clamped - 3), (col_right_rel + 6, y_clamped + 3)],
+                )
+            matched_tok_elems = _matching_elems_for_bit(h_bn, h_kc)
+            if matched_tok_elems:
+                self.ctc_panel_hovered_text_elems = list(matched_tok_elems)
+                matched_eid_set = {me for me, _ in matched_tok_elems}
+                chk_map = {ceid: crect for crect, ceid in (self.ctc_panel_elem_checks or [])}
+                sx_tok = h_tok_rect.centerx - px
+                sy_tok_top = h_tok_rect.top - py
+                for me, _ in matched_tok_elems:
+                    crect = chk_map.get(me)
+                    if crect is None:
+                        continue
+                    self.ctc_panel_hovered_text_check_rects.append((me, crect))
+                    crel = pygame.Rect(crect.x - px, crect.y - py, crect.width, crect.height)
+                    pygame.draw.rect(tok_ptr_surf, (h_col[0], h_col[1], h_col[2], 46), crel, border_radius=3)
+                    pygame.draw.rect(self.screen, h_col, crect, 2, border_radius=3)
+                    dst_x = crel.centerx
+                    dst_y = crel.bottom
+                    elbow_y = max(dst_y + 4, (grp_y - 2) - py)
+                    pygame.draw.lines(
+                        tok_ptr_surf,
+                        (h_col[0], h_col[1], h_col[2], 195),
+                        False,
+                        [(sx_tok, sy_tok_top), (sx_tok, elbow_y), (dst_x, elbow_y), (dst_x, dst_y + 4)],
+                        2,
+                    )
+                    pygame.draw.polygon(
+                        tok_ptr_surf,
+                        (h_col[0], h_col[1], h_col[2], 245),
+                        [(dst_x, dst_y + 1), (dst_x - 3, dst_y + 6), (dst_x + 3, dst_y + 6)],
+                    )
+                pygame.draw.circle(tok_ptr_surf, (h_col[0], h_col[1], h_col[2], 235), (sx_tok, sy_tok_top), 3)
+                if hover_detail:
+                    owners_str = ",".join(me for me, _ in matched_tok_elems if me in matched_eid_set)
+                    hover_detail += f" -> [{owners_str}]"
+            self.screen.blit(tok_ptr_surf, (px, py))
+
+        # Hovering a checkmark button: highlight & point directly to its respective pixel columns on the grid
+        if hov_chk_rect is not None and hov_elem_bit_cols:
+            pointed_cols: List[Tuple[int, int, Tuple[int, int, int]]] = []
+            for bn, cx in bit_x_map:
+                b_col = hov_elem_bit_cols.get(bn)
+                if b_col is not None:
+                    pointed_cols.append((bn, cx, b_col))
+                    self.ctc_panel_hovered_bit_cols.append(bn)
+            if pointed_cols:
+                ptr_surf = pygame.Surface((panel_w, panel_h), pygame.SRCALPHA)
+                sx_pt = hov_chk_rect.centerx - px
+                sy_pt = hov_chk_rect.bottom - py
+                rail_y = max(sy_pt + 2, (grp_y - 2) - py)
+                for bn, cx, b_col in pointed_cols:
+                    rel_cx = cx - px
+                    col_top_rel = cfg_row_y - py
+                    col_h_rel = max(1, grid_bot_y - cfg_row_y)
+                    # Strong translucent column wash + outline frame around pixel column
+                    pygame.draw.rect(ptr_surf, (b_col[0], b_col[1], b_col[2], 55), (rel_cx, col_top_rel, bit_pitch, col_h_rel))
+                    pygame.draw.rect(ptr_surf, (b_col[0], b_col[1], b_col[2], 225), (rel_cx - 1, col_top_rel - 1, bit_pitch + 2, col_h_rel + 2), 1)
+                    # Orthogonal pointer bus from hovered checkmark -> rail above byte headers -> arrow onto column
+                    tx_rel = rel_cx + bit_pitch // 2
+                    tip_y_rel = col_top_rel - 1
+                    pts_bus = [(sx_pt, sy_pt), (sx_pt, rail_y), (tx_rel, rail_y), (tx_rel, tip_y_rel - 3)]
+                    pygame.draw.lines(ptr_surf, (b_col[0], b_col[1], b_col[2], 210), False, pts_bus, 2)
+                    pygame.draw.polygon(
+                        ptr_surf,
+                        (b_col[0], b_col[1], b_col[2], 245),
+                        [(tx_rel, tip_y_rel), (tx_rel - 3, tip_y_rel - 5), (tx_rel + 3, tip_y_rel - 5)],
+                    )
+                pygame.draw.circle(ptr_surf, (155, 248, 255, 240), (sx_pt, sy_pt), 3)
+                self.screen.blit(ptr_surf, (px, py))
+            folded_bns = [bn for bn in sorted(hov_elem_bit_cols.keys()) if bn not in self.ctc_panel_hovered_bit_cols]
+            if folded_bns and hover_detail:
+                hover_detail += f" [folded: {','.join(str(b) for b in folded_bns)}]"
+
+        # Compact Footer: solid backing + clipped text + corner resize grip handle
+        foot_bar_r = pygame.Rect(px + 2, fy - 3, max(1, panel_w - 4), max(1, (py + panel_h - 2) - (fy - 3))).clip(panel_clip)
+        if foot_bar_r.width > 0 and foot_bar_r.height > 0:
+            pygame.draw.rect(self.screen, (12, 16, 25), foot_bar_r)
         pygame.draw.line(self.screen, (40, 58, 82), (px + 6, fy - 3), (px + panel_w - 6, fy - 3), 1)
+        foot_txt_clip = pygame.Rect(px + 6, fy - 1, max(1, panel_w - 24), max(1, footer_h - 2)).clip(panel_clip)
+        self.screen.set_clip(foot_txt_clip)
         if hover_detail:
             self.screen.blit(f_xs_b.render(hover_detail[:112], True, (235, 245, 255)), (px + 8, fy + 2))
         else:
@@ -10898,17 +14944,25 @@ class DispatcherPygameRenderer:
                 ("C:Cmd", COL_C_BRIGHT),
                 ("*:K|C", COL_ANY_BRIGHT),
                 ("Z:OOS", COL_Z_BRIGHT),
+                ("UncfgChg", COL_UNCFG_CHG_BRIGHT),
                 ("Pale=Static", (125, 145, 168)),
                 ("Bright=Changed", (150, 245, 255)),
-                ("| Hover bit / Flip LSB / Drag / C=Close", COLOR_TEXT_DIM),
+                ("| Hover bit / Flip LSB / Drag / Corner=Resize", COLOR_TEXT_DIM),
             ]
             lx_cur = px + 8
             for l_txt, l_col in legend:
                 ls = f_xs_b.render(l_txt, True, l_col) if l_col != COLOR_TEXT_DIM else f_xs.render(l_txt, True, l_col)
-                if lx_cur + ls.get_width() > px + panel_w - 6:
+                if lx_cur >= px + panel_w - 20:
                     break
                 self.screen.blit(ls, (lx_cur, fy + 2))
                 lx_cur += ls.get_width() + 9
+        self.screen.set_clip(panel_clip)
+        rz_r = pygame.Rect(px + panel_w - 16, py + panel_h - 16, 16, 16)
+        self.ctc_panel_resize_rect = rz_r
+        rz_col = (255, 255, 255) if (self.ctc_panel_resizing or rz_r.collidepoint(mx, my)) else (0, 200, 235)
+        for d in (4, 8, 12):
+            pygame.draw.line(self.screen, rz_col, (rz_r.right - d, rz_r.bottom - 2), (rz_r.right - 2, rz_r.bottom - d), 1)
+        self.screen.set_clip(master_prev_clip)
 
     def _open_wiu_research_for(self, wiu_id_str: str, elem_id: Optional[str] = None):
         """Opens the PTC WIU Bit Research Panel for `wiu_id_str` (mapped or unmapped)."""
@@ -10927,6 +14981,7 @@ class DispatcherPygameRenderer:
         self.wiu_panel_wiu_id = wid_clean
         self.wiu_panel_elem_id = elem_id
         self.wiu_panel_probe_bit = None
+        self._bring_panel_to_front("wiu_panel")
         if wid_clean.lstrip("-").isdigit():
             self._pin_research_target_async(f"PIN_RESEARCH_WIU {wid_clean}")
         self.status_toast = f"WIU Research Panel opened for WIU {wid_clean} (click bit to pin probe, P/Esc to close)"
@@ -10951,7 +15006,8 @@ class DispatcherPygameRenderer:
                 return
 
         # 2. Otherwise target selected or hovered layout element with a wiu_id
-        target_id = self.selected_id or self.pick_element_at_screen(mx, my)
+        over_panel = self._get_topmost_panel_at(mx, my) is not None
+        target_id = self.selected_id or (None if over_panel else self.pick_element_at_screen(mx, my))
         elements = state.get("elements", {})
         if target_id and target_id in elements:
             el = elements[target_id]
@@ -11066,6 +15122,46 @@ class DispatcherPygameRenderer:
         self.wiu_panel_locked_fields[wid] = kept
         self.status_toast = f"WIU {wid}: locked {kind.upper()}@{off} — DP re-solved remaining bits ({len(kept)} locked)"
 
+    def draw_hovered_wiu_research_locator(self, state: Optional[dict]):
+        """Points from a hovered WIU Research bit column or Decoded column entry to its associated layout element(s)."""
+        if not isinstance(state, dict) or not self.wiu_panel_wiu_id:
+            return
+        if not self._is_panel_hovered_active("wiu_panel"):
+            return
+        matches = getattr(self, "wiu_panel_hovered_elems", None) or []
+        if not matches:
+            return
+        src_rect = getattr(self, "wiu_panel_hovered_src_rect", None)
+        desc_t = getattr(self, "wiu_panel_hovered_src_desc", ("", "", ""))
+        tag_lbl, sub_lbl, extra_lbl = desc_t if len(desc_t) >= 3 else ("WIU", "", "")
+        primary_id, primary_el = matches[0]
+        if not isinstance(primary_el, dict):
+            return
+        etype = str(primary_el.get("elem_type") or "element").upper()
+        el_lbl = str(primary_el.get("label") or primary_id).strip()
+        extra_s = f" (+{len(matches) - 1} more)" if len(matches) > 1 else ""
+        if "SW" in tag_lbl:
+            theme_rgb = (255, 200, 65)
+            badge_bg = (52, 38, 12, 232)
+        elif "OCC" in tag_lbl:
+            theme_rgb = (255, 105, 105)
+            badge_bg = (54, 16, 18, 232)
+        else:
+            theme_rgb = (80, 245, 145) if "SIG" in tag_lbl else (0, 235, 255)
+            badge_bg = (14, 42, 30, 232) if "SIG" in tag_lbl else (14, 38, 58, 232)
+        gps = primary_el.get("gps")
+        gps_s = f" | GPS: {float(gps[0]):.4f},{float(gps[1]):.4f}" if (isinstance(gps, (list, tuple)) and len(gps) >= 2) else ""
+        self._draw_canvas_element_locator(
+            matches,
+            src_rect,
+            theme_rgb,
+            badge_bg,
+            f"WIU {tag_lbl} -> {el_lbl}{extra_s} (OFF-SCREEN)",
+            f"{tag_lbl} -> {el_lbl} ({etype} / {primary_id}){extra_s}",
+            f"WIU {self.wiu_panel_wiu_id} | {sub_lbl}".strip(" |"),
+            f"{extra_lbl}{gps_s}".strip(" |"),
+        )
+
     @staticmethod
     def _wiu_lamp_rgb(color_name: Optional[str]) -> Tuple[int, int, int]:
         c = str(color_name or "").lower()
@@ -11081,21 +15177,239 @@ class DispatcherPygameRenderer:
             return (50, 55, 65)
         return (215, 75, 230)
 
+    def _load_wiu_rr_signal_table(self, rr_key: str) -> Optional[Dict[int, str]]:
+        """Loads and caches `signals_<RR>.json` or `signals_default.json` for element overrides in the WIU Research Panel."""
+        rr_clean = str(rr_key or "").strip().upper()
+        if not rr_clean:
+            return None
+        cache = getattr(self, "_wiu_sig_table_cache", None)
+        if cache is None:
+            cache = {}
+            self._wiu_sig_table_cache = cache
+        if rr_clean in cache:
+            return cache[rr_clean] or None
+
+        tbl: Dict[int, str] = dict(DEFAULT_SIGNAL_TABLE)
+        cand_names: List[str] = ["signals_default.json"] if rr_clean in ("DEF", "DEFAULT") else [f"signals_{rr_clean}.json"]
+        if rr_clean not in ("DEF", "DEFAULT"):
+            for k, v in (getattr(self, "rrdata", None) or {}).items():
+                if str(v).strip().upper() == rr_clean:
+                    cand_names.append(f"signals_{k}.json")
+        search_dirs = [os.getcwd(), os.path.join(os.getcwd(), "config"), os.path.dirname(os.path.abspath(__file__))]
+        found = False
+        for d in search_dirs:
+            for fname in cand_names:
+                fpath = os.path.join(d, fname)
+                if os.path.exists(fpath):
+                    try:
+                        with open(fpath, "r", encoding="utf-8") as f:
+                            raw_tbl = json.load(f)
+                        tbl.update({int(k): str(v) for k, v in raw_tbl.items() if str(k).isdigit()})
+                        found = True
+                        break
+                    except Exception:
+                        pass
+            if found:
+                break
+        if found or rr_clean in ("DEF", "DEFAULT"):
+            cache[rr_clean] = tbl
+            return tbl
+        cache[rr_clean] = {}
+        return None
+
+    def _resolve_wiu_element_signal_aspect(self, base_rr_tbl: Dict[int, str], sig_val: int, rule_str: str = "") -> str:
+        """Resolves aspect string for `sig_val` honoring element `signal_rules`/`signal_override` without inferring omitted lower lamps."""
+        rr_override, val_overrides = parse_signal_rules(rule_str) if rule_str else (None, {})
+        tbl = base_rr_tbl
+        if rr_override:
+            ov_tbl = self._load_wiu_rr_signal_table(rr_override)
+            if ov_tbl:
+                tbl = ov_tbl
+        base_aspect = tbl.get(sig_val, base_rr_tbl.get(sig_val, DEFAULT_SIGNAL_TABLE.get(sig_val, "")))
+        if val_overrides and sig_val in val_overrides:
+            head_map: Dict[str, str] = {}
+            pos_aliases = {"t": "top", "top": "top", "u": "top", "upper": "top", "m": "middle", "mid": "middle", "middle": "middle", "b": "bottom", "bot": "bottom", "bottom": "bottom", "l": "bottom", "lower": "bottom", "all": "all"}
+            for part in str(base_aspect).split(","):
+                part = part.strip()
+                if ":" in part:
+                    k, v = part.split(":", 1)
+                    head_map[pos_aliases.get(k.strip().lower(), k.strip().lower())] = v.strip().lower()
+            for pk, cv in val_overrides[sig_val].items():
+                head_map[pk] = cv
+            parts = [f"{h}:{head_map[h]}" for h in ("top", "middle", "bottom") if h in head_map]
+            for h, cv in head_map.items():
+                if h not in ("top", "middle", "bottom"):
+                    parts.append(f"{h}:{cv}")
+            return ",".join(parts)
+        return base_aspect if base_aspect else "top:mg,mid:mg,bot:mg"
+
+    @staticmethod
+    def _collect_wiu_decoded_specs(
+        wid_str: str,
+        elements: dict,
+        base_bits: int,
+        sug_sigs: list,
+        sug_sws: list,
+        sug_occs: list,
+        bound_elems: list,
+    ) -> List[dict]:
+        """Builds sorted per-element Decoded column definitions for configured WIU elements (with DP fallback if unmapped)."""
+        specs: List[dict] = []
+        for eid, el in elements.items():
+            ewid = el.get("wiu_id")
+            if ewid is None or str(ewid).strip() != wid_str:
+                continue
+            et = str(el.get("elem_type") or "").lower()
+            lbl = str(el.get("label") or eid).strip() or eid
+            if et == "signal" and el.get("sig_bit_offset") is not None:
+                o = int(el["sig_bit_offset"])
+                if 0 <= o <= base_bits - 5:
+                    specs.append({
+                        "kind": "SIG",
+                        "offset": o,
+                        "span": 5,
+                        "elem_ids": [eid],
+                        "label": lbl,
+                        "rules": str(el.get("signal_rules") or el.get("signal_override") or ""),
+                        "col_w": 46,
+                        "configured": True,
+                    })
+            elif et == "turnout" and el.get("cmd_bit_offset") is not None:
+                o = int(el["cmd_bit_offset"])
+                if 0 <= o <= base_bits - 2:
+                    specs.append({
+                        "kind": "SW",
+                        "offset": o,
+                        "span": 2,
+                        "elem_ids": [eid],
+                        "label": lbl,
+                        "rules": "",
+                        "col_w": 36,
+                        "configured": True,
+                    })
+            if el.get("has_occ_bit") and el.get("occ_bit_offset") is not None:
+                o = int(el["occ_bit_offset"])
+                if 0 <= o < base_bits:
+                    specs.append({
+                        "kind": "OCC",
+                        "offset": o,
+                        "span": 1,
+                        "elem_ids": [eid],
+                        "label": lbl,
+                        "rules": "",
+                        "col_w": 28,
+                        "configured": True,
+                    })
+        if not specs:
+            for item in sug_sigs[:4]:
+                o = int(item["offset"])
+                if 0 <= o <= base_bits - 5:
+                    specs.append({"kind": "SIG", "offset": o, "span": 5, "elem_ids": list(bound_elems), "label": f"S@{o}", "rules": "", "col_w": 46, "configured": False})
+            for item in sug_sws[:4]:
+                o = int(item["offset"])
+                if 0 <= o <= base_bits - 2:
+                    specs.append({"kind": "SW", "offset": o, "span": 2, "elem_ids": list(bound_elems), "label": f"W@{o}", "rules": "", "col_w": 36, "configured": False})
+            for item in sug_occs[:4]:
+                o = int(item["offset"])
+                if 0 <= o < base_bits:
+                    specs.append({"kind": "OCC", "offset": o, "span": 1, "elem_ids": list(bound_elems), "label": f"O@{o}", "rules": "", "col_w": 28, "configured": False})
+        kind_ord = {"SIG": 0, "SW": 1, "OCC": 2}
+        specs.sort(key=lambda sp: (int(sp["offset"]), kind_ord.get(sp["kind"], 9), sp["label"]))
+        return specs
+
+    def _draw_wiu_decoded_cell(
+        self,
+        spec: dict,
+        col_rect: pygame.Rect,
+        bstr: str,
+        rr_sig_tbl: Dict[int, str],
+        f_xs,
+        ref_now: float,
+    ) -> str:
+        """Draws one element's decoded symbol inside `col_rect` (multi-lamp circles or NRM/REV line) and returns summary text."""
+        o = int(spec["offset"])
+        kind = spec["kind"]
+        cy = col_rect.centery
+        if kind == "SIG":
+            sv = int(bstr[o : o + 5], 2)
+            asp_str = self._resolve_wiu_element_signal_aspect(rr_sig_tbl, sv, spec.get("rules") or "")
+            lamp_xs = (col_rect.x + 6, col_rect.x + 14, col_rect.x + 22)
+            lamp_desc: List[str] = []
+            for idx, pos in enumerate(("top", "middle", "bottom")):
+                c_name = resolve_signal_lamp_aspect(asp_str, pos, infer_lower=False)
+                if not c_name:
+                    continue
+                lx = lamp_xs[idx]
+                rgb = self._wiu_lamp_rgb(c_name)
+                is_flash = "flashing" in str(c_name).lower()
+                draw_rgb = rgb
+                if is_flash and int(ref_now * 2.5) % 2 == 1:
+                    draw_rgb = (max(35, rgb[0] * 2 // 3), max(35, rgb[1] * 2 // 3), max(35, rgb[2] * 2 // 3))
+                pygame.draw.circle(self.screen, draw_rgb, (lx, cy), 3)
+                c_low = str(c_name).lower()
+                if "black" in c_low or "dark" in c_low:
+                    pygame.draw.circle(self.screen, (105, 112, 128), (lx, cy), 3, 1)
+                elif is_flash:
+                    pygame.draw.circle(self.screen, (255, 255, 240), (lx, cy), 1)
+                lamp_desc.append(f"{pos[0].upper()}:{c_name}")
+            sv_surf = f_xs.render(str(sv), True, (190, 225, 245))
+            self.screen.blit(sv_surf, (col_rect.x + 28, col_rect.y + 2))
+            return f"Sig={sv} ({', '.join(lamp_desc) or asp_str})"
+        if kind == "SW":
+            wv = int(bstr[o : o + 2], 2)
+            gx = col_rect.x + 11
+            if wv == 1:
+                # Horizontal line for Normal (NRM)
+                pygame.draw.line(self.screen, (70, 235, 145), (gx - 7, cy), (gx + 7, cy), 2)
+                self.screen.blit(f_xs.render("1", True, (140, 240, 185)), (col_rect.x + 24, col_rect.y + 2))
+                return "Switch=NRM (1)"
+            if wv == 2:
+                # Diagonal line for Reverse (REV)
+                pygame.draw.line(self.screen, (245, 185, 55), (gx - 6, cy + 4), (gx + 6, cy - 4), 2)
+                self.screen.blit(f_xs.render("2", True, (250, 208, 105)), (col_rect.x + 24, col_rect.y + 2))
+                return "Switch=REV (2)"
+            if wv == 0:
+                qs = f_xs.render("?", True, (255, 115, 70))
+                self.screen.blit(qs, (gx - qs.get_width() // 2, col_rect.y + 1))
+                self.screen.blit(f_xs.render("0", True, (255, 140, 100)), (col_rect.x + 24, col_rect.y + 2))
+                return "Switch=OOC (0)"
+            pygame.draw.line(self.screen, (235, 85, 225), (gx - 4, cy - 3), (gx + 4, cy + 3), 2)
+            pygame.draw.line(self.screen, (235, 85, 225), (gx - 4, cy + 3), (gx + 4, cy - 3), 2)
+            self.screen.blit(f_xs.render("3", True, (235, 125, 225)), (col_rect.x + 24, col_rect.y + 2))
+            return "Switch=INV (3)"
+        # Occupancy (1-bit)
+        ov = bstr[o]
+        gx = col_rect.x + 8
+        if ov == "1":
+            pygame.draw.rect(self.screen, (245, 75, 75), (gx - 5, cy - 3, 10, 6), border_radius=1)
+            self.screen.blit(f_xs.render("1", True, (255, 130, 130)), (col_rect.x + 17, col_rect.y + 2))
+            return "Occ=OCCUPIED (1)"
+        pygame.draw.line(self.screen, (65, 125, 92), (gx - 5, cy), (gx + 5, cy), 1)
+        self.screen.blit(f_xs.render("0", True, (115, 165, 140)), (col_rect.x + 17, col_rect.y + 2))
+        return "Occ=CLEAR (0)"
+
     def draw_wiu_research_panel(self, state: Optional[dict], ref_now: float):
         """
         PTC WIU Bit Research Panel (invoked with 'p' on a WIU element or by clicking any WIU Table row):
-          - Shows change-deduplicated `_packet_rules_` transition history (static=pale, flipped=bright).
+          - Shows change-deduplicated `_packet_rules_` transition history up to 35 rows (static=pale, flipped=bright).
           - Overlays layout-mapped bit ranges (SIG/SW/OCC/OVERLAP) vs 1D DP auto-classified 5b/2b/1b fields.
-          - Supports railroad-specific `signals_NNN.json` decoding and interactive user Field Locking
-            ([+Sig] / [+Sw] / [+Occ] / [Clr]) that constrains the DP solver live on remaining bits.
-          - Interactive bit-offset probe (hover or click to pin) with 1-click [Try @i] live Temp Override
-            and [Export] discovery JSON for ApexBOSCreator.
+          - Supports railroad-specific `signals_NNN.json` + element override decoding with all signal lamps and NRM/REV switch glyphs.
+          - Interactive bit-offset & Decoded column hover pointers linking bits <-> Decoded entries <-> layout elements.
         """
         self.wiu_panel_bit_rects = []
+        self.wiu_panel_decoded_hits = []
+        self.wiu_panel_hovered_bit = None
+        self.wiu_panel_hovered_dec = None
+        self.wiu_panel_hovered_elems = []
+        self.wiu_panel_hovered_src_rect = None
+        self.wiu_panel_hovered_src_desc = ("", "", "")
         self.wiu_panel_try_rect = pygame.Rect(0, 0, 0, 0)
         self.wiu_panel_lock_btn_rects = {}
+        self.wiu_panel_resize_rect = pygame.Rect(0, 0, 0, 0)
         if not state or not self.wiu_panel_wiu_id:
             self.wiu_panel_rect = pygame.Rect(0, 0, 0, 0)
+            self.wiu_panel_visible_rows = 0
+            self.wiu_panel_total_rows = 0
             return
 
         wid_str = str(self.wiu_panel_wiu_id)
@@ -11198,25 +15512,43 @@ class DispatcherPygameRenderer:
         wiu_name = str(winfo.get("wiu_name") or self.lookup_wiu_name(wid_str) or "")
         chg_total = int(wdata.get("change_count") or winfo.get("change_count") or max(0, len(transitions) - 1))
 
-        # Panel geometry: dynamically sizes cell pitch so 16..64 bits fit comfortably in one row
+        dec_specs = self._collect_wiu_decoded_specs(wid_str, elements, base_bits, sug_sigs, sug_sws, sug_occs, bound_elems)
+        dec_gap = 6
+        dec_needed_w = (sum(sp["col_w"] for sp in dec_specs) + max(0, len(dec_specs) - 1) * dec_gap + 14) if dec_specs else 195
+
+        # Panel geometry: dynamically sizes cell pitch so 16..64 bits and configured Decoded elements fit cleanly
         left_col_w = 136
         cell_w = 14 if base_bits <= 32 else (11 if base_bits <= 48 else 9)
         nibble_gap = 3
         grid_w = base_bits * cell_w + ((base_bits - 1) // 4) * nibble_gap
-        right_col_w = 195
-        panel_w = min(self.width - 16, max(640, left_col_w + grid_w + right_col_w + 26))
-        if left_col_w + grid_w + right_col_w + 26 > panel_w:
-            right_col_w = max(110, panel_w - left_col_w - grid_w - 26)
+        right_col_w = max(195, min(460, dec_needed_w))
+        if self.wiu_panel_size:
+            panel_w = max(240, min(max(240, self.width - 16), int(self.wiu_panel_size[0])))
+        else:
+            panel_w = min(self.width - 16, max(640, left_col_w + grid_w + right_col_w + 26))
+        right_col_w = max(0, panel_w - left_col_w - grid_w - 26)
+
+        if self._wiu_panel_last_wid != wid_str:
+            self._wiu_panel_last_wid = wid_str
+            self.wiu_panel_scroll_offset = 0
 
         hdr_h = 56
         idx_row_h = 14
         map_row_h = 14
         sug_row_h = 13
         row_h = 15
-        rows_desc = list(reversed(transitions[-8:]))
-        n_rows = max(1, len(rows_desc))
+        rows_all = list(reversed(transitions[-35:]))
+        self.wiu_panel_total_rows = len(rows_all)
         probe_h = 48
-        panel_h = min(self.height - 70, hdr_h + idx_row_h + map_row_h + sug_row_h + n_rows * row_h + probe_h + 12)
+        chrome_h = hdr_h + idx_row_h + map_row_h + sug_row_h + probe_h + 12
+        max_avail_h = max(140, min(self.height - 70, int(self.wiu_panel_size[1]))) if self.wiu_panel_size else max(210, self.height - 70)
+        max_vis_rows = max(0, (max_avail_h - chrome_h) // row_h) if self.wiu_panel_size else max(1, (max_avail_h - chrome_h) // row_h)
+        n_rows = min(len(rows_all), max_vis_rows) if self.wiu_panel_size else min(max(1, len(rows_all)), max_vis_rows)
+        self.wiu_panel_visible_rows = n_rows
+        max_scroll = max(0, len(rows_all) - max(1, max_vis_rows))
+        self.wiu_panel_scroll_offset = max(0, min(max_scroll, int(getattr(self, "wiu_panel_scroll_offset", 0) or 0)))
+        rows_desc = rows_all[self.wiu_panel_scroll_offset : self.wiu_panel_scroll_offset + n_rows] if n_rows > 0 else []
+        panel_h = max_avail_h if self.wiu_panel_size else min(max_avail_h, chrome_h + max(1, n_rows) * row_h)
 
         if self.wiu_panel_pos is None:
             px = max(10, (self.width - panel_w) // 2)
@@ -11234,16 +15566,25 @@ class DispatcherPygameRenderer:
         )
         self.screen.blit(bg_surf, (px, py))
 
-        # Title bar + [Timeline] [Export] [Close]
-        title_name = f" ({wiu_name[:22]})" if wiu_name else ""
-        held_tag = " [held]" if wiu_using_held else ""
-        title_txt = f"WIU Research: {wid_str}{title_name} [{rr_name}, {base_bits}b, {chg_total} chg]{held_tag}"
-        self.screen.blit(f_sm_b.render(title_txt[:66], True, (90, 235, 255)), (px + 8, py + 5))
+        master_prev_clip = self.screen.get_clip()
+        panel_clip = pygame.Rect(px + 2, py + 2, max(1, panel_w - 4), max(1, panel_h - 4))
+        py_probe = py + panel_h - probe_h
+        body_clip = pygame.Rect(px + 2, py + hdr_h - 1, max(1, panel_w - 4), max(0, py_probe - (py + hdr_h - 1))).clip(panel_clip)
+        self.screen.set_clip(panel_clip)
 
+        # Title bar + [Timeline] [Export] [Close]
         close_w, exp_w, tl_w = 50, 62, 66
         self.wiu_panel_close_rect = pygame.Rect(px + panel_w - close_w - 6, py + 3, close_w, 18)
         self.wiu_panel_export_rect = pygame.Rect(self.wiu_panel_close_rect.x - exp_w - 5, py + 3, exp_w, 18)
         self.wiu_panel_timeline_rect = pygame.Rect(self.wiu_panel_export_rect.x - tl_w - 5, py + 3, tl_w, 18)
+
+        title_name = f" ({wiu_name[:22]})" if wiu_name else ""
+        held_tag = " [held]" if wiu_using_held else ""
+        title_txt = f"WIU Research: {wid_str}{title_name} [{rr_name}, {base_bits}b, {chg_total} chg]{held_tag}"
+        title_clip = pygame.Rect(px + 8, py + 3, max(20, self.wiu_panel_timeline_rect.x - (px + 12)), 18).clip(panel_clip)
+        self.screen.set_clip(title_clip)
+        self.screen.blit(f_sm_b.render(title_txt[:66], True, (90, 235, 255)), (px + 8, py + 5))
+        self.screen.set_clip(panel_clip)
 
         for r_btn, lbl, bg_c, bd_c, fg_c in (
             (self.wiu_panel_timeline_rect, "Timeline", (24, 60, 88) if self.wiu_timeline_open else (26, 40, 60), (70, 195, 245), (210, 240, 255)),
@@ -11290,7 +15631,8 @@ class DispatcherPygameRenderer:
         self.screen.blit(f_xs.render(sug_line[:118], True, (255, 215, 110) if ctc_matches else (160, 210, 235)), (px + 8, py + 41))
         pygame.draw.line(self.screen, (40, 58, 82), (px + 6, py + hdr_h - 2), (px + panel_w - 6, py + hdr_h - 2), 1)
 
-        # Bit column x positions
+        # Bit column x positions (clipped cleanly above bottom probe footer & within panel border)
+        self.screen.set_clip(body_clip)
         grid_x0 = px + left_col_w + 8
         right_x0 = grid_x0 + grid_w + 10
         idx_y = py + hdr_h
@@ -11299,26 +15641,43 @@ class DispatcherPygameRenderer:
         rows_y0 = sug_y + sug_row_h
         grid_bot_y = rows_y0 + n_rows * row_h
 
+        mx, my = pygame.mouse.get_pos()
+        can_hover_wiu = self._is_panel_hovered_active("wiu_panel", mx, my)
         bit_xs: List[int] = []
+        hovered_bit: Optional[int] = None
         for i in range(base_bits):
             bx = grid_x0 + i * cell_w + (i // 4) * nibble_gap
             bit_xs.append(bx)
-            col_r = pygame.Rect(bx, idx_y, cell_w, grid_bot_y - idx_y)
-            self.wiu_panel_bit_rects.append((i, col_r))
-
-        mx, my = pygame.mouse.get_pos()
-        hovered_bit: Optional[int] = None
-        for i, bx in enumerate(bit_xs):
-            if bx <= mx < bx + cell_w and idx_y <= my < grid_bot_y:
-                hovered_bit = i
-                break
+            col_r = pygame.Rect(bx, idx_y, cell_w, max(0, grid_bot_y - idx_y)).clip(body_clip)
+            if col_r.width > 0 and col_r.height > 0:
+                self.wiu_panel_bit_rects.append((i, col_r))
+                if can_hover_wiu and hovered_bit is None and col_r.collidepoint(mx, my):
+                    hovered_bit = i
 
         # Row labels
         self.screen.blit(f_xs_b.render("Bit Offset (MSB->LSB):", True, (130, 165, 200)), (px + 8, idx_y + 2))
         self.screen.blit(f_xs_b.render("Mapped (Layout):", True, (185, 220, 200)), (px + 8, map_y + 2))
         self.screen.blit(f_xs_b.render("Auto-DP (*=Locked):", True, (230, 210, 145)), (px + 8, sug_y + 1))
-        if right_x0 + 50 < px + panel_w:
-            self.screen.blit(f_xs_b.render(f"Decoded ({rr_name})", True, (130, 175, 215)), (right_x0, idx_y + 2))
+        dec_col_xs: List[int] = []
+        dec_max_x = px + panel_w - 10
+        if right_x0 + 20 < px + panel_w:
+            row_rng_s = f" [{self.wiu_panel_scroll_offset + 1}-{self.wiu_panel_scroll_offset + len(rows_desc)}/{len(rows_all)}]" if max_scroll > 0 else ""
+            self.screen.blit(f_xs_b.render(f"Decoded ({rr_name}){row_rng_s}", True, (130, 175, 215)), (right_x0, idx_y + 2))
+            cx_cur = right_x0
+            dec_hdr_clip = pygame.Rect(right_x0, map_y, max(1, dec_max_x - right_x0), map_row_h + sug_row_h).clip(body_clip)
+            if dec_hdr_clip.width > 0 and dec_hdr_clip.height > 0:
+                prev_clip_h = self.screen.get_clip()
+                self.screen.set_clip(dec_hdr_clip)
+                for sp in dec_specs:
+                    dec_col_xs.append(cx_cur)
+                    sp_w = int(sp["col_w"])
+                    lbl_col = (80, 235, 145) if sp["kind"] == "SIG" else ((245, 195, 70) if sp["kind"] == "SW" else (245, 110, 110))
+                    lbl_s = f_xs_b.render(sp["label"][:6], True, lbl_col)
+                    self.screen.blit(lbl_s, (cx_cur + max(0, (sp_w - lbl_s.get_width()) // 2), sug_y + 1))
+                    off_s = f_xs.render(f"b{sp['offset']}", True, (125, 150, 178))
+                    self.screen.blit(off_s, (cx_cur + max(0, (sp_w - off_s.get_width()) // 2), map_y + 2))
+                    cx_cur += sp_w + dec_gap
+                self.screen.set_clip(prev_clip_h)
 
         # Draw bit index numbers, Mapped overlay row, and Auto-Detect row
         for i, bx in enumerate(bit_xs):
@@ -11407,32 +15766,94 @@ class DispatcherPygameRenderer:
                         bs = f_xs_b.render(bit_v, True, fg_c) if is_chg else f_xs.render(bit_v, True, fg_c)
                         self.screen.blit(bs, (bx + (cell_w - bs.get_width()) // 2, ry + 2))
 
-                # Right-side compact decoded summary for this transition (using railroad-specific signal table)
-                if right_x0 + 40 < px + panel_w - 6:
-                    dec_parts = []
-                    for s_it in sug_sigs[:2]:
-                        so = s_it["offset"]
-                        if so + 5 <= len(bstr):
-                            sv = int(bstr[so : so + 5], 2)
-                            asp = rr_sig_tbl.get(sv, "?")
-                            top_c = resolve_signal_lamp_aspect(asp, "top") or "?"
-                            dec_parts.append(f"S@{so}:{sv}({top_c[:3]})")
-                    for w_it in sug_sws[:2]:
-                        wo = w_it["offset"]
-                        if wo + 2 <= len(bstr):
-                            wv = int(bstr[wo : wo + 2], 2)
-                            w_lbl = {0: "OOC", 1: "NRM", 2: "REV", 3: "INV"}.get(wv, "?")
-                            dec_parts.append(f"W@{wo}:{w_lbl}")
-                    for o_it in sug_occs[:2]:
-                        oo = o_it["offset"]
-                        if oo < len(bstr):
-                            dec_parts.append(f"O@{oo}:{bstr[oo]}")
-                    sum_txt = " ".join(dec_parts) if dec_parts else f"0x{tr.get('rules_hex', '')}"
-                    clip_r = pygame.Rect(right_x0, ry, max(40, px + panel_w - 8 - right_x0), row_h)
-                    prev_clip = self.screen.get_clip()
-                    self.screen.set_clip(clip_r)
-                    self.screen.blit(f_xs.render(sum_txt, True, (190, 225, 245)), (right_x0, ry + 2))
-                    self.screen.set_clip(prev_clip)
+                # Right-side visual Decoded sub-columns: multi-lamp signal circles, NRM/REV glyphs, and numerical bit values
+                if right_x0 + 16 < px + panel_w - 6:
+                    clip_r = pygame.Rect(right_x0, ry, max(1, px + panel_w - 10 - right_x0), row_h).clip(body_clip)
+                    if clip_r.width > 0 and clip_r.height > 0:
+                        prev_clip = self.screen.get_clip()
+                        self.screen.set_clip(clip_r)
+                        if dec_specs and dec_col_xs:
+                            for sp_idx, sp in enumerate(dec_specs):
+                                sx_col = dec_col_xs[sp_idx]
+                                sp_w = int(sp["col_w"])
+                                if sx_col >= clip_r.right:
+                                    break
+                                item_r = pygame.Rect(sx_col, ry + 1, sp_w, row_h - 2)
+                                state_desc = self._draw_wiu_decoded_cell(sp, item_r, bstr, rr_sig_tbl, f_xs, ref_now)
+                                vis_item_r = item_r.clip(clip_r)
+                                if vis_item_r.width > 0 and vis_item_r.height > 0:
+                                    hit_rec = (item_r, list(sp["elem_ids"]), int(sp["offset"]), int(sp["span"]), sp["kind"], sp["label"], state_desc)
+                                    self.wiu_panel_decoded_hits.append(hit_rec)
+                                    if can_hover_wiu and vis_item_r.collidepoint(mx, my):
+                                        self.wiu_panel_hovered_dec = hit_rec
+                        else:
+                            sum_txt = f"0x{tr.get('rules_hex', '')}"
+                            self.screen.blit(f_xs.render(sum_txt, True, (190, 225, 245)), (right_x0, ry + 2))
+                        self.screen.set_clip(prev_clip)
+
+            # Vertical scrollbar track when history exceeds visible viewport rows
+            if max_scroll > 0:
+                sb_x = px + panel_w - 7
+                sb_y = rows_y0 + 2
+                sb_h = max(12, n_rows * row_h - 4)
+                pygame.draw.rect(self.screen, (24, 34, 52), (sb_x, sb_y, 4, sb_h), border_radius=2)
+                thumb_h = max(10, int(sb_h * (n_rows / max(1, len(rows_all)))))
+                thumb_y = sb_y + int((sb_h - thumb_h) * (self.wiu_panel_scroll_offset / max(1, max_scroll)))
+                pygame.draw.rect(self.screen, (85, 200, 245), (sb_x, thumb_y, 4, thumb_h), border_radius=2)
+
+        # Hover handling: Decoded entry -> points to bit span AND layout elements; bit hover -> points to layout elements
+        self.wiu_panel_hovered_bit = hovered_bit
+        hov_dec = self.wiu_panel_hovered_dec
+        if hov_dec is not None:
+            dec_r, dec_eids, d_off, d_span, d_kind, d_lbl, d_desc = hov_dec
+            d_col = (80, 245, 145) if d_kind == "SIG" else ((255, 200, 65) if d_kind == "SW" else (255, 105, 105))
+            pygame.draw.rect(self.screen, (255, 245, 150), dec_r, 1, border_radius=2)
+            d_end = min(base_bits - 1, d_off + d_span - 1)
+            if 0 <= d_off < len(bit_xs) and 0 <= d_end < len(bit_xs):
+                bx0 = bit_xs[d_off]
+                bx1 = bit_xs[d_end] + cell_w
+                pygame.draw.rect(self.screen, d_col, (bx0, idx_y, max(cell_w, bx1 - bx0), grid_bot_y - idx_y), 2, border_radius=2)
+                # Subtle translucent pointer line + arrowhead from Decoded item to its bit columns
+                ptr_x0, ptr_y0 = dec_r.left, dec_r.bottom - 1
+                ptr_x1, ptr_y1 = bx1 + 2, dec_r.bottom - 1
+                if ptr_x0 > ptr_x1:
+                    ov_w = max(1, panel_w)
+                    ov_s = pygame.Surface((ov_w, panel_h), pygame.SRCALPHA)
+                    pygame.draw.line(ov_s, (*d_col, 165), (ptr_x0 - px, ptr_y0 - py), (ptr_x1 - px, ptr_y1 - py), 2)
+                    pygame.draw.circle(ov_s, (255, 255, 180, 220), (ptr_x0 - px, ptr_y0 - py), 3)
+                    pygame.draw.polygon(
+                        ov_s,
+                        (*d_col, 235),
+                        [(ptr_x1 - px - 2, ptr_y1 - py), (ptr_x1 - px + 4, ptr_y1 - py - 3), (ptr_x1 - px + 4, ptr_y1 - py + 3)],
+                    )
+                    self.screen.blit(ov_s, (px, py))
+            matched_els = [(eid, elements[eid]) for eid in dec_eids if eid in elements]
+            if matched_els:
+                self.wiu_panel_hovered_elems = matched_els
+                self.wiu_panel_hovered_src_rect = dec_r
+                self.wiu_panel_hovered_src_desc = (
+                    f"{d_kind} {d_lbl}",
+                    d_desc,
+                    f"Bits b{d_off}..b{d_off + d_span - 1}",
+                )
+        elif hovered_bit is not None and mapped_bits.get(hovered_bit):
+            seen_eids: Set[str] = set()
+            matched_els: List[Tuple[str, dict]] = []
+            kinds_at_b: List[str] = []
+            for mk, meid in mapped_bits[hovered_bit]:
+                if mk not in kinds_at_b:
+                    kinds_at_b.append(mk)
+                if meid not in seen_eids and meid in elements:
+                    seen_eids.add(meid)
+                    matched_els.append((meid, elements[meid]))
+            if matched_els:
+                self.wiu_panel_hovered_elems = matched_els
+                self.wiu_panel_hovered_src_rect = pygame.Rect(bit_xs[hovered_bit], idx_y, cell_w, grid_bot_y - idx_y)
+                self.wiu_panel_hovered_src_desc = (
+                    f"{'/'.join(kinds_at_b)} Bit {hovered_bit}",
+                    f"Mapped offset b{hovered_bit}",
+                    f"Owner: {', '.join(eid for eid, _ in matched_els[:3])}",
+                )
 
         # Highlight active probe window (hovered bit or pinned bit)
         probe_bit = hovered_bit if hovered_bit is not None else self.wiu_panel_probe_bit
@@ -11444,8 +15865,11 @@ class DispatcherPygameRenderer:
                 bx_end = bit_xs[probe_bit + 4] + cell_w
                 pygame.draw.line(self.screen, (75, 235, 130), (bx, idx_y - 1), (bx_end, idx_y - 1), 2)
 
-        # Bottom Interactive 1b / 2b / 5b Probe Bar + [+Sig]/[+Sw]/[+Occ]/[Clr] + [Try @i]
-        py_probe = py + panel_h - probe_h
+        # Bottom Interactive 1b / 2b / 5b Probe Bar + [+Sig]/[+Sw]/[+Occ]/[Clr] + [Try @i] + Corner Resize Grip
+        self.screen.set_clip(panel_clip)
+        probe_bar_r = pygame.Rect(px + 2, py_probe, max(1, panel_w - 4), max(1, (py + panel_h - 2) - py_probe)).clip(panel_clip)
+        if probe_bar_r.width > 0 and probe_bar_r.height > 0:
+            pygame.draw.rect(self.screen, (12, 17, 26), probe_bar_r)
         pygame.draw.line(self.screen, (40, 58, 82), (px + 6, py_probe), (px + panel_w - 6, py_probe), 1)
 
         if probe_bit is not None and rows_desc:
@@ -11469,8 +15893,8 @@ class DispatcherPygameRenderer:
             if sig_lamp_col is not None:
                 pygame.draw.circle(self.screen, sig_lamp_col, (px + panel_w - 14, py_probe + 10), 5)
 
-            # Right-aligned action buttons on probe row 2: [+Sig] [+Sw] [+Occ] [Clr] [Try @i]
-            cur_rx = px + panel_w - 8
+            # Right-aligned action buttons on probe row 2 (inset clear of bottom-right resize grip)
+            cur_rx = px + panel_w - 20
             btn_y = py_probe + 22
             btn_h = 19
             if linked_el and self.wiu_panel_probe_bit is not None:
@@ -11520,7 +15944,7 @@ class DispatcherPygameRenderer:
             own_list = mapped_bits.get(probe_bit) or []
             own_s = ", ".join(f"{k}:{e}" for k, e in own_list) if own_list else "Unmapped"
             l2 = f"Owner: {own_s} | 5b vals: {hist_5[:6]} | Click bit to pin & lock"
-            clip_l2 = pygame.Rect(px + 8, py_probe + 23, max(80, cur_rx - (px + 12)), 18)
+            clip_l2 = pygame.Rect(px + 8, py_probe + 23, max(10, cur_rx - (px + 12)), 18).clip(panel_clip)
             prev_clip = self.screen.get_clip()
             self.screen.set_clip(clip_l2)
             self.screen.blit(f_xs.render(l2, True, (165, 195, 222)), (px + 8, py_probe + 25))
@@ -11528,16 +15952,28 @@ class DispatcherPygameRenderer:
         else:
             help1 = "Hover/click any bit offset to probe 1b Occ / 2b Switch / 5b Signal | Click bit then [+Sig]/[+Sw]/[+Occ] to lock DP"
             help2 = "Static=Pale | Flipped=Bright Cyan/Coral | Click [Export] to save <layout>_wiu_discovery.json for Creator"
+            help_clip = pygame.Rect(px + 6, py_probe + 2, max(10, panel_w - 24), probe_h - 4).clip(panel_clip)
+            prev_hclip = self.screen.get_clip()
+            self.screen.set_clip(help_clip)
             self.screen.blit(f_xs.render(help1[:116], True, (165, 190, 215)), (px + 8, py_probe + 6))
             self.screen.blit(f_xs.render(help2[:116], True, COLOR_TEXT_DIM), (px + 8, py_probe + 25))
+            self.screen.set_clip(prev_hclip)
             if user_locks:
                 clr_w = 40
-                r_clr = pygame.Rect(px + panel_w - clr_w - 8, py_probe + 22, clr_w, 19)
+                r_clr = pygame.Rect(px + panel_w - clr_w - 20, py_probe + 22, clr_w, 19)
                 self.wiu_panel_lock_btn_rects["clear"] = r_clr
                 pygame.draw.rect(self.screen, (95, 42, 46), r_clr, border_radius=3)
                 pygame.draw.rect(self.screen, (220, 110, 110), r_clr, 1, border_radius=3)
                 bs = f_xs_b.render("Clr", True, (255, 230, 230))
                 self.screen.blit(bs, (r_clr.x + (clr_w - bs.get_width()) // 2, r_clr.y + 4))
+
+        # Bottom-right resize grip handle (drag to resize width & height)
+        rz_r = pygame.Rect(px + panel_w - 16, py + panel_h - 16, 16, 16)
+        self.wiu_panel_resize_rect = rz_r
+        rz_col = (255, 255, 255) if (self.wiu_panel_resizing or rz_r.collidepoint(mx, my)) else (70, 215, 255)
+        for d in (4, 8, 12):
+            pygame.draw.line(self.screen, rz_col, (rz_r.right - d, rz_r.bottom - 2), (rz_r.right - 2, rz_r.bottom - d), 1)
+        self.screen.set_clip(master_prev_clip)
 
     def _apply_inferred_rr_subdiv_to_track(self, info: dict):
         """Applies inferred RR:ID and Subdiv:ID from an unfiltered observed train to its start track as a live Temp Override."""
@@ -11570,7 +16006,7 @@ class DispatcherPygameRenderer:
         tgt = getattr(self, "hovered_discovery_target", None)
         if not tgt or not isinstance(state, dict) or not self.wiu_timeline_open:
             return
-        if self.train_assign_active or self.show_coverage_map or self.obs_sig_modal_active or self.obs_train_modal_active:
+        if not self._is_panel_hovered_active("wiu_timeline"):
             return
         elements = state.get("elements") or {}
         if not elements:
@@ -12026,11 +16462,12 @@ class DispatcherPygameRenderer:
             self.screen.blit(bs, (r_btn.x + (r_btn.width - bs.get_width()) // 2, r_btn.y + 4))
 
         mx, my = pygame.mouse.get_pos()
+        can_hover_tl = self._is_panel_hovered_active("wiu_timeline", mx, my)
         y0 = py + hdr_h
         sb_gutter = 14
         right_edge = px + panel_w - sb_gutter
         body_rect = pygame.Rect(px + 4, y0, max(60, panel_w - sb_gutter - 4), max(24, panel_h - hdr_h - footer_h - 4))
-        in_body = body_rect.collidepoint(mx, my)
+        in_body = can_hover_tl and body_rect.collidepoint(mx, my)
         scroll_y = max(0, int(self.wiu_timeline_scroll_y))
         dyn_chars = max(56, (body_rect.width - 130) // 6)
         dyn_wide_chars = max(68, (body_rect.width - 42) // 6)
@@ -12055,7 +16492,7 @@ class DispatcherPygameRenderer:
             sa_btn_w = 56
             sa_btn_r = pygame.Rect(px + panel_w - sa_btn_w - 10, py + 24, sa_btn_w, 15)
             self.wiu_timeline_action_rects.append((sa_btn_r, {"action": "add_sig", "ot": None}))
-            is_sa_h = sa_btn_r.collidepoint(mx, my)
+            is_sa_h = can_hover_tl and sa_btn_r.collidepoint(mx, my)
             pygame.draw.rect(self.screen, (32, 112, 86) if is_sa_h else (22, 70, 56), sa_btn_r, border_radius=3)
             pygame.draw.rect(self.screen, (95, 250, 185), sa_btn_r, 1, border_radius=3)
             sasurf = f_xs_b.render("+Signal", True, (225, 255, 240))
@@ -12825,43 +17262,595 @@ class DispatcherPygameRenderer:
         max_scroll = max(0, getattr(self, "emp_total_items", 0) - page_step)
         self.emp_scroll_offset = max(0, min(max_scroll, self.emp_scroll_offset + delta))
 
+    def _clear_map_selection(self):
+        self.map_selected_id = None
+        self.map_selected_gps = None
+        self.map_selected_label = ""
+        self.map_selected_conv_key = None
+        self.map_selected_special_loco_key = None
+        self.map_selected_train_key = None
+        self.map_selected_trail = []
+        self.map_selected_heading_deg = None
+        self.map_selected_radius_mi = None
+        self.map_selected_marker_rgb = None
+        self.map_selected_extra_pins = []
+
+    @staticmethod
+    def _valid_gps_pair(raw: Any) -> Optional[Tuple[float, float]]:
+        if isinstance(raw, (list, tuple)) and len(raw) >= 2:
+            try:
+                la = float(raw[0])
+                lo = float(raw[1])
+                if (
+                    math.isfinite(la)
+                    and math.isfinite(lo)
+                    and -90.0 <= la <= 90.0
+                    and -180.0 <= lo <= 180.0
+                    and not (la == 0.0 and lo == 0.0)
+                ):
+                    return (la, lo)
+            except (ValueError, TypeError):
+                pass
+        return None
+
+    def _resolve_train_board_loco_gps(
+        self, trn: dict, state: Optional[dict] = None
+    ) -> Optional[Tuple[float, float, str, Optional[float]]]:
+        """Resolves known (lat, lon, source_label, radius_mi) for a PTC Loco Train Board row, if any."""
+        if not isinstance(trn, dict):
+            return None
+        src = str(trn.get("train_source") or "").strip()
+        loco_id = str(trn.get("loco_id") or "").strip()
+        if src != "PTC Loco" and not loco_id and not trn.get("loco_gps"):
+            return None
+
+        direct = self._valid_gps_pair(trn.get("loco_gps"))
+        if direct is not None:
+            return (direct[0], direct[1], "Loco GPS", None)
+
+        st = state if isinstance(state, dict) else self.current_state()
+        sl_k = str(trn.get("special_loco_key") or "").strip()
+        if sl_k and isinstance(st, dict):
+            sl_ent = self._resolve_special_loco_entry(sl_k, st)
+            if isinstance(sl_ent, dict):
+                sl_pair = self._valid_gps_pair((sl_ent.get("best_lat"), sl_ent.get("best_lon")))
+                if sl_pair is not None:
+                    r_v = sl_ent.get("best_radius_mi")
+                    rad_mi = float(r_v) if r_v is not None else None
+                    return (sl_pair[0], sl_pair[1], str(sl_ent.get("best_source") or "Special"), rad_mi)
+
+        est_pair = self._valid_gps_pair(trn.get("est_gps"))
+        if est_pair is not None:
+            rk = trn.get("est_radius_km")
+            rad_mi = (float(rk) * 0.621371192) if rk is not None else None
+            return (est_pair[0], est_pair[1], "Banc RF", rad_mi)
+
+        elements = st.get("elements", {}) if isinstance(st, dict) else {}
+        if isinstance(elements, dict) and elements:
+            for efld in ("current_element_id", "last_element_id"):
+                eid = str(trn.get(efld) or "").strip()
+                if eid and eid in elements and isinstance(elements[eid], dict):
+                    eg = self._valid_gps_pair(elements[eid].get("gps"))
+                    if eg is not None:
+                        return (eg[0], eg[1], f"Track:{eid}", None)
+
+        emp_st = st.get("emp_panel") if isinstance(st, dict) else None
+        if isinstance(emp_st, dict) and loco_id:
+            loco_u = loco_id.upper()
+            loco_raw_l = str(trn.get("loco_raw") or "").strip().lower()
+            loco_emp_src_l = str(trn.get("loco_emp_src") or "").strip().lower()
+            loco_emp_dst_l = str(trn.get("loco_emp_dst") or "").strip().lower()
+            for erow in (emp_st.get("entries") or []):
+                if not isinstance(erow, dict):
+                    continue
+                row_lid = str(erow.get("loco_id") or "").strip().upper()
+                addr_cands = {
+                    str(erow.get(f) or "").strip().lower()
+                    for f in ("from_addr", "to_addr", "src", "dst")
+                    if str(erow.get(f) or "").strip()
+                }
+                matched_emp = bool(row_lid and row_lid == loco_u) or bool(
+                    loco_raw_l and loco_raw_l in addr_cands
+                ) or bool(
+                    loco_emp_src_l and loco_emp_src_l in addr_cands and loco_emp_src_l.startswith("l.")
+                ) or bool(
+                    loco_emp_dst_l and loco_emp_dst_l in addr_cands and loco_emp_dst_l.startswith("l.")
+                )
+                if not matched_emp:
+                    continue
+                own_pair = self._valid_gps_pair((erow.get("lat"), erow.get("lon")))
+                if own_pair is not None:
+                    return (own_pair[0], own_pair[1], "EMP GPS", None)
+                corr_matches = self._find_correlated_elements_for_emp_cached(erow, elements, state=st)
+                la_e, lo_e, corr_eid, _ = resolve_emp_row_gps(erow, corr_matches)
+                corr_pair = self._valid_gps_pair((la_e, lo_e))
+                if corr_pair is not None:
+                    return (corr_pair[0], corr_pair[1], str(corr_eid or "EMP"), None)
+        return None
+
+    def _select_train_loco_map(self, trn: dict, state: Optional[dict] = None) -> bool:
+        """Displays a PTC Loco's known location on the floating GPS map inset."""
+        st = state if isinstance(state, dict) else self.current_state()
+        gps_info = self._resolve_train_board_loco_gps(trn, st)
+        disp_name = str(trn.get("assigned_name") or trn.get("loco_id") or trn.get("train_name") or "PTC Loco").strip()
+        if trn.get("assigned_id"):
+            disp_name = f"{disp_name} (#{trn['assigned_id']})"
+        if gps_info is None:
+            self.status_toast = f"No known GPS location for {disp_name}"
+            return False
+        la, lo, src_desc, rad_mi = gps_info
+        tkey = str(trn.get("train_key") or trn.get("train_name") or "").strip()
+        self._clear_map_selection()
+        self.map_selected_train_key = tkey or None
+        self.map_selected_gps = (la, lo)
+        self.map_selected_radius_mi = rad_mi
+        sl_k = str(trn.get("special_loco_key") or "").strip()
+        if sl_k and isinstance(st, dict):
+            sl_live = self._resolve_special_loco_entry(sl_k, st)
+            if isinstance(sl_live, dict):
+                self.map_selected_trail = [
+                    (float(pt[0]), float(pt[1]))
+                    for pt in (sl_live.get("trail") or [])
+                    if isinstance(pt, (list, tuple)) and len(pt) >= 2
+                ]
+                h_v = sl_live.get("heading_deg")
+                self.map_selected_heading_deg = float(h_v) if h_v is not None else None
+                self.map_selected_marker_rgb = parse_hex_color_rgb(sl_live.get("color"), default=(255, 195, 40))
+        self.map_selected_label = f"{disp_name} ({la:.4f}, {lo:.4f})"
+        self._bring_panel_to_front("map_inset")
+        self.status_toast = f"Showing GPS Map for {disp_name}: {src_desc} ({la:.5f}, {lo:.5f}) — Esc to close"
+        return True
+
+    def _pin_emp_row_gps_map(self, entry: dict) -> bool:
+        """Pins an EMP conversation row's GPS coordinate on the floating GPS map inset."""
+        if not isinstance(entry, dict):
+            return False
+        if entry.get("lat") is None or entry.get("lon") is None:
+            return False
+        try:
+            lat_v = float(entry["lat"])
+            lon_v = float(entry["lon"])
+        except (ValueError, TypeError):
+            return False
+        ck = str(entry.get("conv_key") or "")
+        self._clear_map_selection()
+        self.map_selected_gps = (lat_v, lon_v)
+        self.map_selected_conv_key = ck
+        if entry.get("gps_from_emp"):
+            who = str(entry.get("loco_id") or entry.get("src") or "?").strip()
+        else:
+            who = str(entry.get("correlated_elem_id") or entry.get("loco_id") or entry.get("src") or "?").strip()
+        self.map_selected_label = f"E{entry.get('emsg_id', '')} {who} ({lat_v:.5f}, {lon_v:.5f})"
+        self._bring_panel_to_front("map_inset")
+        self.status_toast = f"Showing GPS Map & Link History for {self.map_selected_label} (Esc to close)"
+        return True
+
     def _select_emp_row_map_at(self, mx: int, my: int) -> bool:
         """Selects an EMP conversation row to show its link history popup (and GPS map if present)."""
         for row_rect, entry in getattr(self, "emp_panel_row_rects", []):
             if row_rect.collidepoint(mx, my):
                 self.last_scrolled_panel = "emp_panel"
+                sl_k = str(entry.get("special_loco_key") or "").strip()
+                if sl_k:
+                    self.select_special_loco(sl_k, state=self.current_state(), fallback_emp_row=entry)
+                    return True
                 ck = str(entry.get("conv_key") or "")
                 if ck:
                     self.emp_history_conv_key = ck
                     self.emp_history_scroll = 0
+                    self._bring_panel_to_front("emp_history")
                     self._request_emp_history_async(ck, packet_count=int(entry.get("packet_count", 0) or 0))
                 if entry.get("lat") is not None and entry.get("lon") is not None:
-                    try:
-                        lat_v = float(entry["lat"])
-                        lon_v = float(entry["lon"])
-                    except (ValueError, TypeError):
-                        return True
-                    self.map_selected_id = None
-                    self.map_selected_gps = (lat_v, lon_v)
-                    self.map_selected_conv_key = ck
-                    if entry.get("gps_from_emp"):
-                        who = str(entry.get("loco_id") or entry.get("src") or "?").strip()
-                    else:
-                        who = str(entry.get("correlated_elem_id") or entry.get("loco_id") or entry.get("src") or "?").strip()
-                    self.map_selected_label = f"E{entry.get('emsg_id', '')} {who} ({lat_v:.5f}, {lon_v:.5f})"
-                    self.status_toast = f"Showing GPS Map & Link History for {self.map_selected_label} (Esc to close)"
+                    self._pin_emp_row_gps_map(entry)
                 else:
-                    self.map_selected_gps = None
-                    self.map_selected_conv_key = None
-                    self.map_selected_label = ""
+                    self._clear_map_selection()
                     self.status_toast = (
                         f"Showing Link History for E{entry.get('emsg_id', '')} ({entry.get('src', '?')} -> {entry.get('dst', '?')}) — no GPS coordinates"
                     )
                 return True
         return False
 
-    def _request_emp_history_async(self, conv_key: str, packet_count: int = 0):
-        """Fetches recent EMP link history over Engine TCP port 5008 without blocking UI rendering."""
+    @staticmethod
+    def _subdue_special_loco_rgb(base_rgb: Tuple[int, int, int]) -> Tuple[int, int, int]:
+        """Computes a hue-preserving subdued variant of a Special Loco's color against dark HUD."""
+        r, g, b = int(base_rgb[0]), int(base_rgb[1]), int(base_rgb[2])
+        bg = (22, 28, 38)
+        return (
+            max(0, min(255, int(round(bg[0] + (r - bg[0]) * 0.42)))),
+            max(0, min(255, int(round(bg[1] + (g - bg[1]) * 0.42)))),
+            max(0, min(255, int(round(bg[2] + (b - bg[2]) * 0.42)))),
+        )
+
+    @classmethod
+    def _fade_special_loco_rgb(
+        cls,
+        base_rgb: Tuple[int, int, int],
+        age_sec: float,
+        max_age_sec: float = 300.0,
+        start_rgb: Optional[Tuple[int, int, int]] = None,
+    ) -> Tuple[int, int, int]:
+        """Fades a Special Loco color (or row text) smoothly toward its subdued hue rather than gray."""
+        subdued = cls._subdue_special_loco_rgb(base_rgb)
+        src_rgb = start_rgb if start_rgb is not None else base_rgb
+        return fade_rgb_by_age(src_rgb, age_sec, max_age_sec, target_rgb=subdued)
+
+    def clear_special_loco_spotted(self, key: str):
+        """Clears sighted status for a watched special loco while keeping it on the watchlist for return."""
+        k = str(key or "").strip()
+        if not k:
+            return
+        with self.special_loco_history_lock:
+            self.special_loco_history_cache.pop(k, None)
+        if getattr(self, "map_selected_special_loco_key", None) == k:
+            self._clear_map_selection()
+        cur_st = self.current_state()
+        if isinstance(cur_st, dict):
+            for panel_k in ("special_locos_panel", "special_locos"):
+                sp = cur_st.get(panel_k)
+                if isinstance(sp, dict):
+                    spotted_cnt = 0
+                    for row in (sp.get("entries") or []):
+                        if isinstance(row, dict) and str(row.get("key") or row.get("name") or "").strip() == k:
+                            row["spotted"] = False
+                            row["last_seen"] = 0.0
+                            row["age_sec"] = None
+                            row["packet_count"] = 0
+                            row["matched_via"] = ""
+                            row["matched_id"] = ""
+                            row["best_lat"] = None
+                            row["best_lon"] = None
+                            row["best_radius_mi"] = None
+                            row["best_source"] = ""
+                            row["direction"] = "---"
+                            row["speed_mph"] = None
+                            row["last_rssi"] = None
+                            row["trail"] = []
+                            row["location_history"] = []
+                        if isinstance(row, dict) and row.get("spotted"):
+                            spotted_cnt += 1
+                    sp["spotted_count"] = spotted_cnt
+                    sp["total_spotted"] = spotted_cnt
+        self._send_engine_command(f"CLEAR_SPECIAL_LOCO_SPOTTED {k}")
+        self.status_toast = f"Cleared sighted status for '{k}' — watching for return"
+
+    def open_special_loco_modal(self):
+        """Opens the shared Special Locomotives Watchlist Editor modal for the global watchlist."""
+        if SpecialLocoEditorModal is None:
+            self.status_toast = "Special Loco Editor unavailable"
+            return
+        state = self.current_state() or {}
+        sl_panel = state.get("special_locos_panel") or state.get("special_locos") or {}
+        wl_path = str(sl_panel.get("watchlist_path") or "").strip()
+        if not wl_path:
+            wl_path = resolve_global_special_locos_filepath()
+
+        def _sync_engine_watchlist(target_path: str):
+            resp = self._send_engine_command(f"RELOAD_SPECIAL_LOCOS {target_path}")
+            cnt = int((resp or {}).get("count", 0) or 0)
+            self.status_toast = f"Updated Special Locos watchlist ({cnt} units) -> '{os.path.basename(target_path)}'"
+
+        self.special_loco_modal = SpecialLocoEditorModal(
+            filepath=wl_path,
+            on_saved_cb=lambda p, _e: _sync_engine_watchlist(p),
+            on_file_bound_cb=lambda p: _sync_engine_watchlist(p),
+            on_close_cb=self.close_special_loco_modal,
+        )
+
+    def close_special_loco_modal(self):
+        self.special_loco_modal = None
+
+    def _resolve_special_loco_entry(self, key: str, state: Optional[dict]) -> Optional[dict]:
+        target_k = str(key or "").strip()
+        if not target_k or not isinstance(state, dict):
+            return None
+        for panel_key in ("special_locos_panel", "special_locos"):
+            sub = state.get(panel_key)
+            if isinstance(sub, dict):
+                for row in (sub.get("entries") or []):
+                    if isinstance(row, dict) and str(row.get("key") or row.get("name") or "").strip() == target_k:
+                        return row
+        return None
+
+    def select_special_loco(
+        self,
+        key: str,
+        state: Optional[dict] = None,
+        entry: Optional[dict] = None,
+        fallback_emp_row: Optional[dict] = None,
+    ):
+        """Pins the GPS Mini-Map to a watched special locomotive and opens its history popup."""
+        k = str(key or "").strip()
+        if not k:
+            return
+        if state is None:
+            state = self.current_state()
+        live_entry = entry if isinstance(entry, dict) else self._resolve_special_loco_entry(k, state)
+        self.special_loco_history_key = k
+        self.special_loco_history_scroll = 0
+        self._bring_panel_to_front("special_loco_history")
+        pkt_cnt = int((live_entry or {}).get("packet_count", 0) or 0)
+        self._request_special_loco_history_async(k, packet_count=pkt_cnt)
+
+        lat_v = (live_entry or {}).get("best_lat")
+        lon_v = (live_entry or {}).get("best_lon")
+        src_desc = str((live_entry or {}).get("best_source") or "Best Est.")
+        if (lat_v is None or lon_v is None) and isinstance(fallback_emp_row, dict):
+            if fallback_emp_row.get("lat") is not None and fallback_emp_row.get("lon") is not None:
+                lat_v = fallback_emp_row.get("lat")
+                lon_v = fallback_emp_row.get("lon")
+                src_desc = "EMP Link"
+
+        sl_rgb = parse_hex_color_rgb((live_entry or {}).get("color") or (fallback_emp_row or {}).get("special_loco_color"), default=(255, 195, 40))
+        sl_name = str((live_entry or {}).get("name") or k).strip()
+
+        if lat_v is not None and lon_v is not None:
+            try:
+                la = float(lat_v)
+                lo = float(lon_v)
+                self._clear_map_selection()
+                self.map_selected_special_loco_key = k
+                self.map_selected_gps = (la, lo)
+                trail_raw = (live_entry or {}).get("trail") or []
+                self.map_selected_trail = [
+                    (float(pt[0]), float(pt[1]))
+                    for pt in trail_raw
+                    if isinstance(pt, (list, tuple)) and len(pt) >= 2
+                ]
+                h_deg = (live_entry or {}).get("heading_deg")
+                self.map_selected_heading_deg = float(h_deg) if h_deg is not None else None
+                r_mi = (live_entry or {}).get("best_radius_mi")
+                self.map_selected_radius_mi = float(r_mi) if r_mi is not None else None
+                self.map_selected_marker_rgb = sl_rgb
+                cmp_s = str((live_entry or {}).get("heading_compass") or "")
+                cmp_part = f" {cmp_s}" if cmp_s else ""
+                self.map_selected_label = f"*{sl_name}{cmp_part} ({la:.4f}, {lo:.4f})"
+                self._bring_panel_to_front("map_inset")
+                self.status_toast = f"Tracking {sl_name}: {src_desc} ({la:.5f}, {lo:.5f}) — Esc to close"
+                return
+            except (ValueError, TypeError):
+                pass
+        self._clear_map_selection()
+        self.map_selected_marker_rgb = sl_rgb
+        self.status_toast = f"Showing history for Special Loco {sl_name} (no GPS estimate yet)"
+
+    def _request_special_loco_history_async(self, key: str, packet_count: int = 0):
+        """Fetches recent Special Loco fixes and packets over Engine TCP port 5008 without blocking UI."""
+        k = str(key or "").strip()
+        if not k:
+            return
+        now = time.time()
+        with self.special_loco_history_lock:
+            cached = self.special_loco_history_cache.get(k)
+            if k in self.special_loco_history_inflight:
+                return
+            if cached is not None:
+                age = now - float(cached.get("fetched_at", 0.0) or 0.0)
+                if age < 0.45:
+                    return
+                if cached.get("packet_count") == packet_count and age < 4.0:
+                    return
+            self.special_loco_history_inflight.add(k)
+
+        def _worker():
+            payload_res: Optional[dict] = None
+            try:
+                with socket.create_connection((self.engine_host, self.engine_port), timeout=1.2) as sock:
+                    sock.sendall(f"GET_SPECIAL_LOCO_HISTORY {k}\n".encode("utf-8"))
+                    chunks = []
+                    while True:
+                        chunk = sock.recv(65536)
+                        if not chunk:
+                            break
+                        chunks.append(chunk)
+                raw = b"".join(chunks).decode("utf-8", errors="ignore").strip()
+                if raw:
+                    parsed = json.loads(raw)
+                    if isinstance(parsed, dict) and parsed.get("ok"):
+                        payload_res = parsed
+            except Exception:
+                payload_res = None
+            with self.special_loco_history_lock:
+                self.special_loco_history_inflight.discard(k)
+                if len(self.special_loco_history_cache) >= 64 and k not in self.special_loco_history_cache:
+                    oldest_k = min(
+                        self.special_loco_history_cache.keys(),
+                        key=lambda x: float(self.special_loco_history_cache[x].get("fetched_at", 0.0) or 0.0),
+                    )
+                    self.special_loco_history_cache.pop(oldest_k, None)
+                prev = self.special_loco_history_cache.get(k)
+                self.special_loco_history_cache[k] = {
+                    "payload": payload_res if payload_res is not None else (prev.get("payload") if prev else None),
+                    "packet_count": packet_count,
+                    "fetched_at": time.time(),
+                    "offline": payload_res is None,
+                }
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _get_special_loco_history_payload(self, key: str) -> Optional[dict]:
+        k = str(key or "").strip()
+        if not k:
+            return None
+        with self.special_loco_history_lock:
+            cached = self.special_loco_history_cache.get(k)
+            if cached and isinstance(cached.get("payload"), dict):
+                return dict(cached["payload"])
+        return None
+
+    def draw_special_loco_history_popup(self, state: Optional[dict]):
+        """Draws the draggable, resizable Special Loco Location & Packet History popup."""
+        self.special_loco_history_rect = pygame.Rect(0, 0, 0, 0)
+        self.special_loco_history_close_rect = pygame.Rect(0, 0, 0, 0)
+        self.special_loco_history_clear_rect = pygame.Rect(0, 0, 0, 0)
+        self.special_loco_history_resize_rect = pygame.Rect(0, 0, 0, 0)
+        self.special_loco_history_row_rects = []
+        k = getattr(self, "special_loco_history_key", None)
+        if not k:
+            return
+
+        live_row = self._resolve_special_loco_entry(k, state)
+        if live_row is not None:
+            self._request_special_loco_history_async(k, packet_count=int(live_row.get("packet_count", 0) or 0))
+        payload = self._get_special_loco_history_payload(k) or {}
+        loco_meta = payload.get("loco") if isinstance(payload.get("loco"), dict) else (live_row or {})
+
+        if getattr(self, "special_loco_history_size", None) is None:
+            sw_s, sh_s = self.prefs.get_size("SYS_SPECIAL_LOCO_HISTORY", 760, 320)
+            self.special_loco_history_size = (int(sw_s), int(sh_s))
+        w = max(440, min(self.width - 16, int(self.special_loco_history_size[0])))
+        h = max(180, min(self.height - 80, int(self.special_loco_history_size[1])))
+
+        if self.special_loco_history_pos is None:
+            px = max(12, min(self.width - w - 12, 84))
+            py = max(56, min(self.height - h - 36, 92))
+            self.special_loco_history_pos = (px, py)
+        else:
+            px = max(8, min(self.width - w - 8, int(self.special_loco_history_pos[0])))
+            py = max(50, min(self.height - h - 28, int(self.special_loco_history_pos[1])))
+
+        self.special_loco_history_rect = pygame.Rect(px, py, w, h)
+        surf = pygame.Surface((w, h), pygame.SRCALPHA)
+        surf.fill((12, 18, 28, 242))
+        sl_rgb = parse_hex_color_rgb(loco_meta.get("color"), default=(255, 195, 40))
+        pygame.draw.rect(surf, sl_rgb, (0, 0, w, h), 2, border_radius=6)
+
+        pygame.draw.rect(surf, sl_rgb, (8, 8, 8, 18), border_radius=2)
+        sl_name = str(loco_meta.get("name") or k)
+        title_s = self.font_md.render(f"SPECIAL LOCO: {sl_name}", True, sl_rgb)
+        surf.blit(title_s, (22, 8))
+
+        close_local = pygame.Rect(w - 28, 6, 20, 20)
+        self.special_loco_history_close_rect = pygame.Rect(px + close_local.x, py + close_local.y, 20, 20)
+        m_pos = pygame.mouse.get_pos()
+        can_hover_slh = self._is_panel_hovered_active("special_loco_history", m_pos[0], m_pos[1])
+        if loco_meta.get("spotted"):
+            clr_h_local = pygame.Rect(w - 122, 6, 88, 20)
+            self.special_loco_history_clear_rect = pygame.Rect(px + clr_h_local.x, py + clr_h_local.y, 88, 20)
+            hov_ch = can_hover_slh and self.special_loco_history_clear_rect.collidepoint(m_pos)
+            pygame.draw.rect(surf, (128, 62, 38) if hov_ch else (52, 34, 30), clr_h_local, border_radius=4)
+            pygame.draw.rect(surf, (255, 175, 85) if hov_ch else (165, 110, 75), clr_h_local, 1, border_radius=4)
+            cs_h = self.font_sm_bold.render("Clear Sighted", True, (255, 240, 220))
+            surf.blit(cs_h, (clr_h_local.x + (clr_h_local.width - cs_h.get_width()) // 2, clr_h_local.y + 3))
+        hov_cls = can_hover_slh and self.special_loco_history_close_rect.collidepoint(m_pos)
+        pygame.draw.rect(surf, (150, 42, 42) if hov_cls else (65, 32, 38), close_local, border_radius=4)
+        pygame.draw.rect(surf, (255, 110, 110) if hov_cls else (160, 80, 90), close_local, 1, border_radius=4)
+        x_s = self.font_sm_bold.render("X", True, (245, 245, 245))
+        surf.blit(x_s, (close_local.x + (20 - x_s.get_width()) // 2, close_local.y + 3))
+
+        # Summary header: configured IDs + current best estimate
+        id_parts = []
+        for lbl_k, fld_k in (("CTC", "ctc_ids"), ("Radio", "radio_ids"), ("DPU", "dpu_ids"), ("EOT", "hot_eot_ids")):
+            vals = loco_meta.get(fld_k) or []
+            if vals:
+                id_parts.append(f"{lbl_k}: {','.join(str(x) for x in vals[:3])}")
+        ids_line = " | ".join(id_parts) if id_parts else "No explicit IDs"
+        surf.blit(self.font_sm.render(ids_line[:110], True, (185, 205, 228)), (12, 30))
+
+        blat = loco_meta.get("best_lat")
+        blon = loco_meta.get("best_lon")
+        cmp_d = loco_meta.get("heading_compass") or "--"
+        h_deg = loco_meta.get("heading_deg")
+        spd_v = loco_meta.get("speed_mph")
+        dir_str = f"{cmp_d}" + (f" ({int(round(float(h_deg)))}deg)" if h_deg is not None else "") + (f" @ {float(spd_v):.0f} mph" if spd_v is not None else "")
+        if blat is not None and blon is not None:
+            rad_v = loco_meta.get("best_radius_mi")
+            rad_s = f" ±{float(rad_v):.2f} mi" if rad_v is not None else ""
+            bs_s = str(loco_meta.get("best_source") or "")
+            stale_s = " [STALE]" if loco_meta.get("best_stale") else ""
+            best_line = f"Best Pos: {float(blat):.5f}, {float(blon):.5f}{rad_s} ({bs_s}){stale_s} | Travel: {dir_str}"
+            best_col = (145, 245, 195)
+        else:
+            best_line = f"Best Pos: Awaiting GPS/RF/CTC location fix | Travel: {dir_str}"
+            best_col = (210, 190, 145)
+        surf.blit(self.font_sm_bold.render(best_line[:110], True, best_col), (12, 46))
+        pygame.draw.line(surf, (55, 75, 105), (10, 65), (w - 10, 65), 1)
+
+        loc_hist = list(payload.get("location_history") or (live_row or {}).get("location_history") or [])
+        pkt_hist = list(payload.get("packet_history") or [])
+
+        # Build scrollable virtual rows across Location Fixes + Packet Sightings
+        virt_rows: List[Tuple[str, Optional[dict], str, Tuple[int, int, int]]] = []
+        virt_rows.append(("hdr", None, f"LOCATION FIXES ({len(loc_hist)}) - click a fix to pin map:", (110, 225, 255)))
+        if not loc_hist:
+            virt_rows.append(("info", None, "  No location fixes recorded yet.", (135, 148, 165)))
+        else:
+            for fx in loc_hist:
+                ts_v = float(fx.get("ts") or 0.0)
+                t_s = time.strftime("%H:%M:%S", time.localtime(ts_v)) if ts_v > 0 else "--:--:--"
+                la, lo = fx.get("lat"), fx.get("lon")
+                rad_fx = fx.get("radius_mi")
+                rad_fx_s = f" ±{float(rad_fx):.2f}mi" if rad_fx is not None else ""
+                spd_fx = fx.get("speed_mph")
+                spd_fx_s = f" {float(spd_fx):.0f}mph" if spd_fx is not None else ""
+                cmp_fx = f" {fx.get('heading_compass')}" if fx.get("heading_compass") else ""
+                txt_fx = f"  {t_s}  [{fx.get('source', 'Fix')}]  ({float(la):.5f}, {float(lo):.5f}){rad_fx_s}{cmp_fx}{spd_fx_s}"
+                virt_rows.append(("fix", fx, txt_fx, (220, 240, 255)))
+
+        virt_rows.append(("hdr", None, f"RECENT PACKETS & SIGHTINGS ({len(pkt_hist)}):", (255, 210, 95)))
+        if not pkt_hist:
+            virt_rows.append(("info", None, "  Waiting for matching RF / CTC / EMP / DPU / EOT packets...", (135, 148, 165)))
+        else:
+            for pk in pkt_hist:
+                ts_v = float(pk.get("ts") or 0.0)
+                t_s = time.strftime("%H:%M:%S", time.localtime(ts_v)) if ts_v > 0 else "--:--:--"
+                rs_v = pk.get("rssi")
+                rs_s = f" {int(round(float(rs_v)))}dB" if rs_v is not None else ""
+                mid_s = f"({pk.get('matched_id')})" if pk.get("matched_id") else ""
+                txt_pk = f"  {t_s}  [{pk.get('matched_via', '?')}{mid_s}]  {pk.get('source', '')}{rs_s}  {pk.get('summary', '')}"
+                virt_rows.append(("pkt", pk, txt_pk, (212, 222, 236)))
+
+        list_top = 70
+        list_h = max(60, h - list_top - 22)
+        row_step = 19
+        total_content_h = len(virt_rows) * row_step
+        self.special_loco_history_max_scroll = max(0, total_content_h - list_h)
+        self.special_loco_history_scroll = max(0, min(self.special_loco_history_max_scroll, self.special_loco_history_scroll))
+
+        prev_clip = surf.get_clip()
+        surf.set_clip(pygame.Rect(8, list_top, w - 22, list_h))
+        y_cur = list_top - self.special_loco_history_scroll
+        for r_kind, r_item, r_txt, r_col in virt_rows:
+            if y_cur + row_step >= list_top and y_cur <= list_top + list_h:
+                if r_kind == "fix" and isinstance(r_item, dict):
+                    r_local = pygame.Rect(10, y_cur - 1, w - 26, row_step - 1)
+                    r_screen = pygame.Rect(px + 10, py + y_cur - 1, w - 26, row_step - 1)
+                    if list_top <= y_cur and (y_cur + row_step - 1) <= (list_top + list_h):
+                        self.special_loco_history_row_rects.append((r_screen, r_item))
+                    if r_screen.collidepoint(m_pos):
+                        pygame.draw.rect(surf, (35, 72, 108, 180), r_local, border_radius=3)
+                        pygame.draw.rect(surf, sl_rgb, r_local, 1, border_radius=3)
+                    surf.blit(self.font_sm.render(r_txt, True, r_col), (12, y_cur))
+                elif r_kind == "hdr":
+                    surf.blit(self.font_sm_bold.render(r_txt, True, r_col), (10, y_cur))
+                else:
+                    surf.blit(self.font_sm.render(r_txt, True, r_col), (12, y_cur))
+            y_cur += row_step
+        surf.set_clip(prev_clip)
+
+        if self.special_loco_history_max_scroll > 0:
+            sb_x = w - 10
+            sb_y = list_top
+            sb_h = list_h
+            pygame.draw.rect(surf, (30, 38, 52), (sb_x, sb_y, 5, sb_h), border_radius=2)
+            thumb_h = max(14, int(sb_h * (list_h / float(max(1, total_content_h)))))
+            travel = max(1, sb_h - thumb_h)
+            thumb_y = sb_y + int(travel * (self.special_loco_history_scroll / float(max(1, self.special_loco_history_max_scroll))))
+            pygame.draw.rect(surf, sl_rgb, (sb_x, thumb_y, 5, thumb_h), border_radius=2)
+
+        foot_s = self.font_sm.render("Drag title to move | Scroll wheel | Drag corner to resize | Esc to close", True, (130, 148, 172))
+        surf.blit(foot_s, (10, h - 18))
+
+        rz_local = pygame.Rect(w - 16, h - 16, 14, 14)
+        self.special_loco_history_resize_rect = pygame.Rect(px + rz_local.x, py + rz_local.y, 16, 16)
+        hov_rz = self.special_loco_history_resize_rect.collidepoint(m_pos)
+        grip_col = sl_rgb if (hov_rz or self.special_loco_history_resizing) else (105, 130, 160)
+        for off_g in (3, 7, 11):
+            pygame.draw.line(surf, grip_col, (w - 4, h - off_g - 2), (w - off_g - 2, h - 4), 2)
+
+        self.screen.blit(surf, (px, py))
+
+    def _request_emp_history_async(self, conv_key: str, packet_count: int = 0, loco_req: Optional[dict] = None):
+        """Fetches recent EMP link or PTC Loco history over Engine TCP port 5008 without blocking UI rendering."""
         ck = str(conv_key or "").strip()
         if not ck:
             return
@@ -12872,17 +17861,25 @@ class DispatcherPygameRenderer:
                 return
             if cached is not None:
                 age = now - float(cached.get("fetched_at", 0.0) or 0.0)
-                if age < 0.45:
-                    return
-                if cached.get("packet_count") == packet_count and age < 5.0:
+                if cached.get("packet_count") == packet_count:
+                    if age < 5.0:
+                        return
+                elif age < 0.10:
                     return
             self.emp_history_inflight.add(ck)
+
+        is_loco_req = ck.upper().startswith("LOCO:")
+        loco_payload = dict(loco_req or getattr(self, "emp_history_loco_meta", None) or {"loco_id": ck[5:].strip()})
 
         def _worker():
             payload_res: Optional[dict] = None
             try:
                 with socket.create_connection((self.engine_host, self.engine_port), timeout=1.2) as sock:
-                    sock.sendall(f"GET_EMP_HISTORY {ck}\n".encode("utf-8"))
+                    if is_loco_req:
+                        cmd_line = f"GET_LOCO_EMP_HISTORY {json.dumps(loco_payload)}\n"
+                    else:
+                        cmd_line = f"GET_EMP_HISTORY {ck}\n"
+                    sock.sendall(cmd_line.encode("utf-8"))
                     chunks = []
                     while True:
                         chunk = sock.recv(65536)
@@ -12914,14 +17911,52 @@ class DispatcherPygameRenderer:
 
         threading.Thread(target=_worker, daemon=True).start()
 
-    def _get_emp_history_entries(self, conv_key: str, live_row: Optional[dict] = None) -> List[dict]:
-        """Returns cached Engine history entries, falling back cleanly to live row metadata."""
+    def _get_emp_history_entries(self, conv_key: str, live_row: Optional[dict] = None, state: Optional[dict] = None) -> List[dict]:
+        """Returns cached Engine history entries, falling back cleanly to live row or loco snapshot metadata."""
         ck = str(conv_key or "").strip()
         with self.emp_history_lock:
             cached = self.emp_history_cache.get(ck)
             payload = dict(cached["payload"]) if (cached and isinstance(cached.get("payload"), dict)) else None
         if payload and isinstance(payload.get("entries"), list) and payload["entries"]:
             return list(payload["entries"])
+        if ck.upper().startswith("LOCO:") and isinstance(state, dict):
+            target_toks = self._emp_loco_match_tokens(ck[5:])
+            emp_entries = (state.get("emp_panel") or {}).get("entries") or []
+            matched: List[dict] = []
+            for row in emp_entries:
+                if not isinstance(row, dict):
+                    continue
+                fa = str(row.get("from_addr") or row.get("src") or "")
+                ta = str(row.get("to_addr") or row.get("dst") or "")
+                from_toks = self._emp_loco_match_tokens(fa)
+                to_toks = self._emp_loco_match_tokens(ta)
+                id_toks = self._emp_loco_match_tokens(row.get("loco_id"))
+                is_tx = bool(target_toks & from_toks)
+                is_rx = bool(target_toks & to_toks)
+                if not (is_tx or is_rx or (not from_toks and not to_toks and (target_toks & id_toks))):
+                    continue
+                fb = {
+                    "ts": row.get("last_seen", 0.0),
+                    "emsg_id": row.get("emsg_id", ""),
+                    "emsg_name": row.get("emsg_name", ""),
+                    "tier": row.get("tier", "normal"),
+                    "summary": row.get("summary", ""),
+                    "details": row.get("details", ""),
+                    "rssi": row.get("last_rssi"),
+                    "from_addr": fa,
+                    "to_addr": ta,
+                    "src": str(row.get("src") or ""),
+                    "dst": str(row.get("dst") or ""),
+                    "direction": "TX" if is_tx else "RX",
+                    "peer": str(row.get("dst") or ta) if is_tx else str(row.get("src") or fa),
+                }
+                if row.get("lat") is not None and row.get("lon") is not None:
+                    fb["lat"] = row["lat"]
+                    fb["lon"] = row["lon"]
+                matched.append(fb)
+            if matched:
+                matched.sort(key=lambda e: float(e.get("ts") or 0.0), reverse=True)
+                return matched
         if live_row:
             fb = {
                 "ts": live_row.get("last_seen", 0.0),
@@ -12929,6 +17964,7 @@ class DispatcherPygameRenderer:
                 "emsg_name": live_row.get("emsg_name", ""),
                 "tier": live_row.get("tier", "normal"),
                 "summary": live_row.get("summary", ""),
+                "details": live_row.get("details", ""),
                 "rssi": live_row.get("last_rssi"),
             }
             if live_row.get("lat") is not None and live_row.get("lon") is not None:
@@ -12970,9 +18006,22 @@ class DispatcherPygameRenderer:
                 out_lines.append(cur)
         return out_lines
 
+    @staticmethod
+    def _emp_hist_item_key(item: dict) -> tuple:
+        """Stable fingerprint for preserving scroll position across live EMP history updates."""
+        return (
+            round(float(item.get("ts") or 0.0), 3),
+            str(item.get("emsg_id") or ""),
+            int(item.get("ser_no") or 0),
+            str(item.get("conv_key") or ""),
+            str(item.get("direction") or ""),
+        )
+
     def draw_emp_history_popup(self, state: Optional[dict]):
         """Draws the resizable, line-wrapped EMP Link History card (on click) or brief preview tooltip (on hover)."""
         self.emp_history_rect = pygame.Rect(0, 0, 0, 0)
+        self.emp_history_top_rect = pygame.Rect(0, 0, 0, 0)
+        self.emp_history_map_all_rect = pygame.Rect(0, 0, 0, 0)
         self.emp_history_close_rect = pygame.Rect(0, 0, 0, 0)
         self.emp_history_resize_rect = pygame.Rect(0, 0, 0, 0)
         self.emp_history_row_rects = []
@@ -12983,13 +18032,31 @@ class DispatcherPygameRenderer:
         emp_st = state.get("emp_panel") if isinstance(state, dict) else None
         entries_map = {str(r.get("conv_key") or ""): r for r in ((emp_st or {}).get("entries") or [])}
 
-        # Case A: Pinned interactive EMP Link History Card after clicking a row
+        # Case A: Pinned interactive EMP Link / PTC Loco History Card
         if self.emp_history_conv_key:
             ck = self.emp_history_conv_key
-            live_row = entries_map.get(ck)
-            if live_row is not None:
+            if self._emp_hist_anchor_conv_key != ck:
+                self._emp_hist_anchor_conv_key = ck
+                self._emp_hist_anchor_key = None
+                self._emp_hist_anchor_offset = 0
+                self._emp_hist_last_scroll = int(self.emp_history_scroll or 0)
+            is_loco_mode = ck.upper().startswith("LOCO:")
+            live_row = None if is_loco_mode else entries_map.get(ck)
+            live_trn = None
+            if is_loco_mode:
+                loco_disp = ck[5:].strip()
+                tkey_target = f"LOCO-{loco_disp}"
+                for tr_it in ((state.get("train_scroller") or {}).get("trains") or []):
+                    if not isinstance(tr_it, dict):
+                        continue
+                    if str(tr_it.get("train_key") or "").strip() == tkey_target or str(tr_it.get("loco_id") or "").strip().upper() == loco_disp.upper():
+                        live_trn = tr_it
+                        break
+                trn_pkts = int((live_trn or {}).get("packets_received", 0) or 0)
+                self._request_emp_history_async(ck, packet_count=trn_pkts, loco_req=self.emp_history_loco_meta)
+            elif live_row is not None:
                 self._request_emp_history_async(ck, packet_count=int(live_row.get("packet_count", 0) or 0))
-            hist_entries = self._get_emp_history_entries(ck, live_row)
+            hist_entries = self._get_emp_history_entries(ck, live_row, state=state)
             tier_colors = {
                 "red": (255, 82, 82),
                 "cyan": (65, 230, 245),
@@ -13024,17 +18091,58 @@ class DispatcherPygameRenderer:
             surf = pygame.Surface((pop_w, pop_h), pygame.SRCALPHA)
             surf.fill((12, 18, 28, 240))
             pygame.draw.rect(surf, (0, 210, 255), (0, 0, pop_w, pop_h), 1, border_radius=6)
-            link_disp = ck.replace("->", " -> ")
-            pkt_c = int((live_row or {}).get("packet_count", len(hist_entries)) or len(hist_entries))
-            hdr_s = f"EMP LINK HISTORY: {link_disp} ({pkt_c} pkts)"
+            if is_loco_mode:
+                pkt_c = int((live_trn or {}).get("packets_received", len(hist_entries)) or len(hist_entries))
+                hdr_s = f"LOCO EMP MESSAGES: {ck[5:].strip()} ({len(hist_entries)} msgs, {pkt_c} pkts)"
+            else:
+                link_disp = ck.replace("->", " -> ")
+                pkt_c = int((live_row or {}).get("packet_count", len(hist_entries)) or len(hist_entries))
+                hdr_s = f"EMP LINK HISTORY: {link_disp} ({pkt_c} pkts)"
             prev_clip = surf.get_clip()
-            surf.set_clip(pygame.Rect(10, 4, max(80, pop_w - 42), 20))
+            hdr_clip_w = max(80, pop_w - (142 if is_loco_mode else 86))
+            surf.set_clip(pygame.Rect(10, 4, hdr_clip_w, 20))
             surf.blit(self.font_sm_bold.render(hdr_s, True, (115, 235, 255)), (10, 7))
             surf.set_clip(prev_clip)
 
+            m_pos = pygame.mouse.get_pos()
+            can_hover_eh = self._is_panel_hovered_active("emp_history", m_pos[0], m_pos[1])
+            if is_loco_mode:
+                ma_r_local = pygame.Rect(pop_w - 130, 5, 60, 18)
+                self.emp_history_map_all_rect = pygame.Rect(px + ma_r_local.x, py + ma_r_local.y, 60, 18)
+                ma_hov = can_hover_eh and self.emp_history_map_all_rect.collidepoint(m_pos)
+                pygame.draw.rect(surf, (32, 92, 74) if ma_hov else (22, 66, 54), ma_r_local, border_radius=3)
+                pygame.draw.rect(surf, (80, 230, 165), ma_r_local, 1, border_radius=3)
+                ma_lbl = self.font_sm_bold.render("Map All", True, (220, 255, 238))
+                surf.blit(
+                    ma_lbl,
+                    (
+                        ma_r_local.x + max(1, (ma_r_local.width - ma_lbl.get_width()) // 2),
+                        ma_r_local.y + max(0, (ma_r_local.height - ma_lbl.get_height()) // 2),
+                    ),
+                )
+            else:
+                self.emp_history_map_all_rect = pygame.Rect(0, 0, 0, 0)
+
+            top_r_local = pygame.Rect(pop_w - 64, 5, 36, 18)
+            self.emp_history_top_rect = pygame.Rect(px + top_r_local.x, py + top_r_local.y, 36, 18)
+            t_hov = can_hover_eh and self.emp_history_top_rect.collidepoint(m_pos)
+            can_top = int(self.emp_history_scroll or 0) > 0
+            top_bg = (30, 96, 128) if (can_top and t_hov) else ((22, 66, 92) if can_top else (26, 36, 52))
+            top_bd = (0, 225, 255) if can_top else (65, 85, 115)
+            top_fg = (230, 250, 255) if can_top else (120, 140, 168)
+            pygame.draw.rect(surf, top_bg, top_r_local, border_radius=3)
+            pygame.draw.rect(surf, top_bd, top_r_local, 1, border_radius=3)
+            top_lbl = self.font_sm_bold.render("Top", True, top_fg)
+            surf.blit(
+                top_lbl,
+                (
+                    top_r_local.x + max(1, (top_r_local.width - top_lbl.get_width()) // 2),
+                    top_r_local.y + max(0, (top_r_local.height - top_lbl.get_height()) // 2),
+                ),
+            )
+
             close_r_local = pygame.Rect(pop_w - 24, 5, 18, 18)
             self.emp_history_close_rect = pygame.Rect(px + close_r_local.x, py + close_r_local.y, 18, 18)
-            m_pos = pygame.mouse.get_pos()
             c_hov = self.emp_history_close_rect.collidepoint(m_pos)
             pygame.draw.rect(surf, (130, 42, 52) if c_hov else (55, 32, 42), close_r_local, border_radius=3)
             pygame.draw.rect(surf, (230, 95, 105), close_r_local, 1, border_radius=3)
@@ -13052,7 +18160,7 @@ class DispatcherPygameRenderer:
             content_h = 0
             for item in hist_entries:
                 ename = str(item.get("emsg_name") or "").strip()
-                raw_sum = str(item.get("summary") or "").strip()
+                raw_sum = str(item.get("details") or item.get("summary") or "").strip()
                 if not raw_sum and ename:
                     raw_sum = ename
                 w_lines = self._wrap_text_to_px_width(self.font_sm, raw_sum, body_wrap_w) if raw_sum else []
@@ -13062,7 +18170,32 @@ class DispatcherPygameRenderer:
                 content_h += blk_h + 3
 
             self.emp_history_max_scroll = max(0, content_h - body_h)
+            if (
+                self.emp_history_scroll > 0
+                and self.emp_history_scroll == self._emp_hist_last_scroll
+                and self._emp_hist_anchor_key is not None
+                and blocks
+            ):
+                y_scan = 0
+                for item, _, blk_h in blocks:
+                    if self._emp_hist_item_key(item) == self._emp_hist_anchor_key:
+                        self.emp_history_scroll = max(1, y_scan + int(self._emp_hist_anchor_offset or 0))
+                        break
+                    y_scan += blk_h + 3
             self.emp_history_scroll = max(0, min(self.emp_history_max_scroll, self.emp_history_scroll))
+            self._emp_hist_last_scroll = int(self.emp_history_scroll)
+            if self.emp_history_scroll <= 0 or not blocks:
+                self._emp_hist_anchor_key = None
+                self._emp_hist_anchor_offset = 0
+            else:
+                y_scan = 0
+                for item, _, blk_h in blocks:
+                    blk_span = blk_h + 3
+                    if (y_scan + blk_span) > self.emp_history_scroll:
+                        self._emp_hist_anchor_key = self._emp_hist_item_key(item)
+                        self._emp_hist_anchor_offset = max(0, self.emp_history_scroll - y_scan)
+                        break
+                    y_scan += blk_span
             body_rect_local = pygame.Rect(6, body_top, body_w, body_h)
             body_rect_scr = pygame.Rect(px + 6, py + body_top, body_w, body_h)
 
@@ -13075,9 +18208,14 @@ class DispatcherPygameRenderer:
                     row_l = pygame.Rect(6, cur_y, body_w, blk_h)
                     if cur_y + blk_h >= body_top and cur_y <= body_bot:
                         row_s = pygame.Rect(px + 6, py + cur_y, body_w, blk_h).clip(body_rect_scr)
+                        resolved_gps = self._resolve_emp_history_row_gps_info(item, state)
+                        has_it_gps = resolved_gps is not None
+                        row_item_out = item
+                        if resolved_gps is not None:
+                            row_item_out = dict(item)
+                            row_item_out["_resolved_gps"] = resolved_gps
                         if row_s.height > 0:
-                            self.emp_history_row_rects.append((row_s, item))
-                        has_it_gps = item.get("lat") is not None and item.get("lon") is not None
+                            self.emp_history_row_rects.append((row_s, row_item_out))
                         if row_s.width > 0 and row_s.collidepoint(m_pos):
                             pygame.draw.rect(surf, (28, 62, 92) if has_it_gps else (24, 38, 56), row_l, border_radius=3)
                         elif idx % 2 == 1:
@@ -13091,6 +18229,12 @@ class DispatcherPygameRenderer:
                         surf.blit(self.font_sm.render(t_s, True, (150, 170, 195)), (10, cur_y + 2))
 
                         msg_lbl = f"E{eid_s} {ename}" if (ename and ename != f"EMP {eid_s}") else f"E{eid_s}"
+                        dir_s = str(item.get("direction") or "").strip()
+                        peer_s = str(item.get("peer") or "").strip()
+                        if is_loco_mode and dir_s and peer_s:
+                            arrow_s = "->" if dir_s == "TX" else "<-"
+                            ctc_tag = f" ({resolved_gps['elem_id']})" if (resolved_gps and resolved_gps.get("elem_id")) else ""
+                            msg_lbl = f"[{dir_s} {arrow_s} {peer_s}{ctc_tag}] {msg_lbl}"
                         hdr_max_w = max(80, pop_w - (180 if has_it_gps else 140))
                         surf.set_clip(body_rect_local.clip(pygame.Rect(74, cur_y, hdr_max_w, 18)))
                         surf.blit(self.font_sm_bold.render(msg_lbl, True, t_col), (74, cur_y + 2))
@@ -13144,6 +18288,11 @@ class DispatcherPygameRenderer:
         hov_row = getattr(self, "hovered_emp_any_row", None)
         hov_rect = getattr(self, "hovered_emp_any_rect", None)
         if hov_row and hov_rect and getattr(self, "hovered_emp_row", None) is None:
+            m_pos_b = pygame.mouse.get_pos()
+            emp_r_b = getattr(self, "emp_panel_rect", None)
+            probe_pt = m_pos_b if (emp_r_b and emp_r_b.width > 0 and emp_r_b.collidepoint(m_pos_b)) else hov_rect.center
+            if self._has_blocking_modal_at(*probe_pt) or self._get_topmost_panel_at(*probe_pt, ignore_hud=True) not in ("emp_panel", None):
+                return
             hc = int(hov_row.get("history_count", 0) or 0)
             if hc > 1:
                 ck_h = str(hov_row.get("conv_key") or "")
@@ -13151,10 +18300,12 @@ class DispatcherPygameRenderer:
                 if h_list:
                     tip_w = min(560, max(320, self.width - 40))
                     tip_h = 26 + len(h_list) * 18 + 10
-                    tx = max(8, min(self.width - tip_w - 8, hov_rect.x + 12))
-                    ty = hov_rect.bottom + 4
-                    if ty + tip_h > self.height - 28:
-                        ty = max(52, hov_rect.top - tip_h - 4)
+                    tx, ty = self._place_hover_card_away_from_panels(
+                        tip_w,
+                        tip_h,
+                        avoid_rects=[getattr(self, "emp_panel_rect", None)],
+                        prefer_rect=hov_rect,
+                    )
                     tsurf = pygame.Surface((tip_w, tip_h), pygame.SRCALPHA)
                     tsurf.fill((12, 18, 28, 232))
                     pygame.draw.rect(tsurf, (65, 165, 215), (0, 0, tip_w, tip_h), 1, border_radius=5)
@@ -13169,6 +18320,488 @@ class DispatcherPygameRenderer:
                         tsurf.blit(self.font_sm.render(line_t, True, (220, 232, 245)), (8, ry))
                     tsurf.set_clip(prev_tc)
                     self.screen.blit(tsurf, (tx, ty))
+
+    def _fit_gps_map_points(
+        self, pts: List[Tuple[float, float]], width: int = 280, height: int = 210
+    ) -> Tuple[Tuple[float, float], int]:
+        """Centers the floating GPS map and picks the tightest zoom (4..15) containing all points."""
+        if not pts:
+            return (0.0, 0.0), int(getattr(self.map_manager, "zoom", 12) or 12)
+        if len(pts) == 1:
+            return (pts[0][0], pts[0][1]), int(getattr(self.map_manager, "zoom", 13) or 13)
+        lats = [p[0] for p in pts]
+        lons = [p[1] for p in pts]
+        mid_lat = 0.5 * (min(lats) + max(lats))
+        mid_lon = 0.5 * (min(lons) + max(lons))
+        chosen_z = 5
+        for z in range(15, 3, -1):
+            xs = []
+            ys = []
+            for la, lo in pts:
+                tx, ty = self.map_manager.latlon_to_tile_xy(la, lo, z)
+                xs.append(tx * 256.0)
+                ys.append(ty * 256.0)
+            if (max(xs) - min(xs)) <= width * 0.72 and (max(ys) - min(ys)) <= height * 0.72:
+                chosen_z = z
+                break
+        self.map_manager.zoom = chosen_z
+        return (mid_lat, mid_lon), chosen_z
+
+    def _resolve_emp_history_row_gps_info(self, item: dict, state: Optional[dict] = None) -> Optional[dict]:
+        """
+        Resolves GPS for a row in EMP Link / LOCO EMP Messages:
+          - If the entry talks to a w.* CTC address whose layout element has GPS, resolves that CTC element;
+          - Otherwise returns embedded EMP GPS (if present) or any correlated layout element GPS.
+        """
+        if not isinstance(item, dict):
+            return None
+        elements = state.get("elements", {}) if isinstance(state, dict) else {}
+        lookup_entry = dict(item)
+        peer_s = str(item.get("peer") or "").strip()
+        if peer_s and not (lookup_entry.get("from_addr") and lookup_entry.get("to_addr")):
+            if str(item.get("direction") or "").upper() == "TX":
+                lookup_entry.setdefault("to_addr", peer_s)
+                lookup_entry.setdefault("dst", peer_s)
+            else:
+                lookup_entry.setdefault("from_addr", peer_s)
+                lookup_entry.setdefault("src", peer_s)
+        corr_matches = self._find_correlated_elements_for_emp_cached(lookup_entry, elements, state=state) if elements else []
+        corr_with_gps = next(
+            (
+                (eid, el)
+                for eid, el in corr_matches
+                if isinstance(el.get("gps"), (list, tuple)) and self._valid_gps_pair(el["gps"]) is not None
+            ),
+            None,
+        )
+        addrs_text = " ".join(
+            str(lookup_entry.get(k) or "").strip()
+            for k in ("from_addr", "to_addr", "src", "dst", "peer")
+        ).lower()
+        is_wayside_ctc = ("w." in addrs_text)
+
+        own_pair = None
+        if item.get("lat") is not None and item.get("lon") is not None:
+            own_pair = self._valid_gps_pair((item.get("lat"), item.get("lon")))
+
+        if is_wayside_ctc and corr_with_gps is not None:
+            ceid, cel = corr_with_gps
+            cpair = self._valid_gps_pair(cel.get("gps"))
+            if cpair is not None:
+                return {
+                    "lat": cpair[0],
+                    "lon": cpair[1],
+                    "elem_id": ceid,
+                    "label": f"{ceid} ({cpair[0]:.5f}, {cpair[1]:.5f})",
+                }
+        if own_pair is not None:
+            return {
+                "lat": own_pair[0],
+                "lon": own_pair[1],
+                "elem_id": None,
+                "label": f"E{item.get('emsg_id', '')} ({own_pair[0]:.5f}, {own_pair[1]:.5f})",
+            }
+        if corr_with_gps is not None:
+            ceid, cel = corr_with_gps
+            cpair = self._valid_gps_pair(cel.get("gps"))
+            if cpair is not None:
+                return {
+                    "lat": cpair[0],
+                    "lon": cpair[1],
+                    "elem_id": ceid,
+                    "label": f"{ceid} ({cpair[0]:.5f}, {cpair[1]:.5f})",
+                }
+        return None
+
+    def _collect_emp_loco_all_gps_points(
+        self,
+        hist_entries: List[dict],
+        ck: str,
+        live_trn: Optional[dict],
+        state: Optional[dict],
+    ) -> List[Tuple[float, float, str]]:
+        """Collects all known GPS points for a PTC Loco across EMP messages, w.* CTC elements, and loco fixes."""
+        pts: List[Tuple[float, float, str]] = []
+        seen: Set[Tuple[float, float]] = set()
+        elements = state.get("elements", {}) if isinstance(state, dict) else {}
+
+        def _add_pt(la: Any, lo: Any, lbl: str):
+            pair = self._valid_gps_pair((la, lo))
+            if pair is None:
+                return
+            rk = (round(pair[0], 5), round(pair[1], 5))
+            if rk in seen:
+                return
+            seen.add(rk)
+            pts.append((pair[0], pair[1], lbl))
+
+        for item in reversed(hist_entries):
+            if not isinstance(item, dict):
+                continue
+            if item.get("lat") is not None and item.get("lon") is not None:
+                _add_pt(item.get("lat"), item.get("lon"), f"E{item.get('emsg_id', '')}")
+            if elements:
+                lookup_entry = dict(item)
+                peer_s = str(item.get("peer") or "").strip()
+                if peer_s and not (lookup_entry.get("from_addr") and lookup_entry.get("to_addr")):
+                    if str(item.get("direction") or "").upper() == "TX":
+                        lookup_entry.setdefault("to_addr", peer_s)
+                        lookup_entry.setdefault("dst", peer_s)
+                    else:
+                        lookup_entry.setdefault("from_addr", peer_s)
+                        lookup_entry.setdefault("src", peer_s)
+                for eid, el in self._find_correlated_elements_for_emp_cached(lookup_entry, elements, state=state):
+                    g = el.get("gps")
+                    if isinstance(g, (list, tuple)) and len(g) >= 2:
+                        _add_pt(g[0], g[1], str(eid))
+
+        if isinstance(live_trn, dict):
+            ginfo = self._resolve_train_board_loco_gps(live_trn, state)
+            if ginfo is not None:
+                _add_pt(ginfo[0], ginfo[1], str(ginfo[2] or live_trn.get("train_key") or "Loco"))
+            sl_k = str(live_trn.get("special_loco_key") or "").strip()
+            if sl_k:
+                sl_entry = self._resolve_special_loco_entry(sl_k, state)
+                if isinstance(sl_entry, dict):
+                    for tp in (sl_entry.get("trail") or ()):
+                        if isinstance(tp, (list, tuple)) and len(tp) >= 2:
+                            _add_pt(tp[0], tp[1], sl_k)
+                    if sl_entry.get("best_lat") is not None and sl_entry.get("best_lon") is not None:
+                        _add_pt(sl_entry["best_lat"], sl_entry["best_lon"], sl_k)
+        return pts
+
+    def _map_all_emp_loco_gps(self) -> bool:
+        """Maps all known GPS coordinates (EMP fixes + w.* CTC elements) for the active LOCO EMP popup."""
+        state = self.current_state()
+        ck = str(getattr(self, "emp_history_conv_key", "") or "").strip()
+        if not state or not ck.upper().startswith("LOCO:"):
+            return False
+        loco_disp = ck[5:].strip()
+        tkey_target = f"LOCO-{loco_disp}"
+        live_trn = None
+        for tr_it in ((state.get("train_scroller") or {}).get("trains") or []):
+            if not isinstance(tr_it, dict):
+                continue
+            if str(tr_it.get("train_key") or "").strip() == tkey_target or str(tr_it.get("loco_id") or "").strip().upper() == loco_disp.upper():
+                live_trn = tr_it
+                break
+        hist_entries = self._get_emp_history_entries(ck, None, state=state)
+        pts = self._collect_emp_loco_all_gps_points(hist_entries, ck, live_trn, state)
+        if not pts:
+            self.status_toast = f"No GPS points available yet for {loco_disp}"
+            return False
+        center, z = self._fit_gps_map_points([(p[0], p[1]) for p in pts])
+        self._clear_map_selection()
+        last_pt = pts[-1]
+        self.map_selected_gps = center if len(pts) > 1 else (last_pt[0], last_pt[1])
+        self.map_selected_extra_pins = [(p[0], p[1], p[2]) for p in pts[:-1]] if len(pts) > 1 else []
+        self.map_selected_label = f"{loco_disp}: {len(pts)} GPS pt(s) (Z{z})"
+        self.status_toast = f"Mapped {len(pts)} known GPS point(s) for {loco_disp}"
+        return True
+
+    def _request_train_path_history_async(self, train_key: str, sig_count: int = 0):
+        """Fetches bounded signal path history for a Confirmed train over Engine TCP port 5008."""
+        tk = str(train_key or "").strip()
+        if not tk:
+            return
+        now = time.time()
+        with self.train_path_history_lock:
+            cached = self.train_path_history_cache.get(tk)
+            if tk in self.train_path_history_inflight:
+                return
+            if cached is not None:
+                age = now - float(cached.get("fetched_at", 0.0) or 0.0)
+                if cached.get("sig_count") == sig_count and age < 5.0:
+                    return
+                if age < 0.10:
+                    return
+            self.train_path_history_inflight.add(tk)
+
+        def _worker():
+            payload_res: Optional[dict] = None
+            try:
+                with socket.create_connection((self.engine_host, self.engine_port), timeout=1.2) as sock:
+                    cmd_line = f"GET_TRAIN_PATH_HISTORY {json.dumps({'train_key': tk})}\n"
+                    sock.sendall(cmd_line.encode("utf-8"))
+                    chunks = []
+                    while True:
+                        chunk = sock.recv(65536)
+                        if not chunk:
+                            break
+                        chunks.append(chunk)
+                        if b"\n" in chunk:
+                            break
+                    raw_resp = b"".join(chunks).decode("utf-8", errors="replace").strip()
+                    if raw_resp:
+                        payload_res = json.loads(raw_resp.splitlines()[0])
+            except Exception:
+                payload_res = None
+            finally:
+                with self.train_path_history_lock:
+                    self.train_path_history_inflight.discard(tk)
+                    if isinstance(payload_res, dict) and payload_res.get("ok"):
+                        self.train_path_history_cache[tk] = {
+                            "sig_count": sig_count,
+                            "fetched_at": time.time(),
+                            "payload": payload_res,
+                        }
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _get_train_path_history_entries(self, train_key: str, live_trn: Optional[dict] = None, state: Optional[dict] = None) -> List[dict]:
+        """Returns cached Engine path history signals or local fallback enriched with element GPS."""
+        tk = str(train_key or "").strip()
+        elements = state.get("elements", {}) if isinstance(state, dict) else {}
+        with self.train_path_history_lock:
+            cached = self.train_path_history_cache.get(tk)
+            payload = dict(cached["payload"]) if (cached and isinstance(cached.get("payload"), dict)) else None
+        entries: List[dict] = []
+        if payload and isinstance(payload.get("entries"), list):
+            entries = [dict(e) for e in payload["entries"] if isinstance(e, dict)]
+        elif isinstance(live_trn, dict):
+            seen_sids: Set[str] = set()
+            raw_seq = list(live_trn.get("passed_signals") or ())
+            cur_sid = str(live_trn.get("current_signal_id") or "").strip()
+            if cur_sid and cur_sid not in raw_seq:
+                raw_seq.append(cur_sid)
+            for idx_s, sid in enumerate(reversed(raw_seq)):
+                sid_s = str(sid or "").strip()
+                if not sid_s or sid_s in seen_sids:
+                    continue
+                seen_sids.add(sid_s)
+                entries.append({
+                    "signal_id": sid_s,
+                    "event": "Latest" if idx_s == 0 else "Passed",
+                    "ts": float(live_trn.get("updated_ts") or 0.0) if idx_s == 0 else 0.0,
+                    "speed_mph": live_trn.get("speed_mph") if idx_s == 0 else None,
+                })
+        for ent in entries:
+            sid_s = str(ent.get("signal_id") or "").strip()
+            sig_el = elements.get(sid_s) if (sid_s and isinstance(elements, dict)) else None
+            if isinstance(sig_el, dict):
+                if not ent.get("label"):
+                    ent["label"] = str(sig_el.get("label") or "").strip()
+                if not ent.get("direction"):
+                    ent["direction"] = str(sig_el.get("direction") or "")
+                if not ent.get("aspect"):
+                    ent["aspect"] = str(sig_el.get("lamp_aspect") or "").lower()
+                if ent.get("mile_marker") is None:
+                    ent["mile_marker"] = sig_el.get("mile_marker")
+                if ent.get("lat") is None or ent.get("lon") is None:
+                    gp = self._valid_gps_pair(sig_el.get("gps"))
+                    if gp is not None:
+                        ent["lat"], ent["lon"] = gp[0], gp[1]
+        return entries
+
+    def _map_all_train_path_history_signals(self) -> bool:
+        """Plots every signal in the active Confirmed train's path history that has GPS on the little map."""
+        state = self.current_state()
+        tk = str(getattr(self, "train_path_history_key", "") or "").strip()
+        if not state or not tk:
+            return False
+        live_trn = None
+        for tr_it in ((state.get("train_scroller") or {}).get("trains") or []):
+            if isinstance(tr_it, dict) and str(tr_it.get("train_key") or "").strip() == tk:
+                live_trn = tr_it
+                break
+        if live_trn is None:
+            live_trn = self.train_path_history_trn
+        entries = self._get_train_path_history_entries(tk, live_trn=live_trn, state=state)
+        pts: List[Tuple[float, float, str]] = []
+        seen: Set[Tuple[float, float]] = set()
+        for ent in reversed(entries):  # chronological order along route
+            gp = self._valid_gps_pair((ent.get("lat"), ent.get("lon")))
+            if gp is None:
+                continue
+            rk = (round(gp[0], 5), round(gp[1], 5))
+            if rk not in seen:
+                seen.add(rk)
+                pts.append((gp[0], gp[1], str(ent.get("signal_id") or "")))
+        if not pts:
+            self.status_toast = f"No signal GPS coordinates available for {tk}"
+            return False
+        center, z = self._fit_gps_map_points([(p[0], p[1]) for p in pts])
+        self._clear_map_selection()
+        last_pt = pts[-1]
+        disp = str((live_trn or {}).get("assigned_name") or (live_trn or {}).get("train_name") or tk).strip()
+        self.map_selected_gps = center if len(pts) > 1 else (last_pt[0], last_pt[1])
+        self.map_selected_trail = [(p[0], p[1]) for p in pts] if len(pts) >= 2 else []
+        self.map_selected_extra_pins = [(p[0], p[1], p[2]) for p in pts]
+        self.map_selected_marker_rgb = (85, 225, 145)
+        self.map_selected_label = f"{disp} Path: {len(pts)} sigs (Z{z})"
+        self.status_toast = f"Mapped {len(pts)} signal(s) on {disp} path history"
+        return True
+
+    def draw_train_path_history_popup(self, state: Optional[dict]):
+        """Draws the resizable, scrollable Signal Path History card for a Confirmed train."""
+        self.train_path_history_rect = pygame.Rect(0, 0, 0, 0)
+        self.train_path_history_top_rect = pygame.Rect(0, 0, 0, 0)
+        self.train_path_history_map_all_rect = pygame.Rect(0, 0, 0, 0)
+        self.train_path_history_close_rect = pygame.Rect(0, 0, 0, 0)
+        self.train_path_history_resize_rect = pygame.Rect(0, 0, 0, 0)
+        self.train_path_history_row_rects = []
+        self.train_path_history_max_scroll = 0
+        tk = getattr(self, "train_path_history_key", None)
+        if not tk or not state or self.train_assign_active or self.show_coverage_map or self.obs_sig_modal_active or self.obs_train_modal_active:
+            return
+
+        trains_list = ((state.get("train_scroller") or {}).get("trains") or [])
+        live_trn = None
+        for tr_it in trains_list:
+            if isinstance(tr_it, dict) and str(tr_it.get("train_key") or "").strip() == tk:
+                live_trn = tr_it
+                break
+        if live_trn is None and isinstance(state.get("train_scroller"), dict):
+            # Train deleted from board/engine -> clean up its local path history immediately
+            with self.train_path_history_lock:
+                self.train_path_history_cache.pop(tk, None)
+            self.train_path_history_key = None
+            self.train_path_history_trn = None
+            return
+        if live_trn is None:
+            live_trn = self.train_path_history_trn
+
+        sig_cnt = int((live_trn or {}).get("signal_history_count", len((live_trn or {}).get("passed_signals") or ())) or 0)
+        self._request_train_path_history_async(tk, sig_count=sig_cnt)
+        entries = self._get_train_path_history_entries(tk, live_trn=live_trn, state=state)
+
+        if self.train_path_history_size is None:
+            sw, sh = self.prefs.get_size("SYS_TRAIN_PATH_HISTORY", 680, 280)
+            self.train_path_history_size = (int(sw), int(sh))
+        raw_w, raw_h = self.train_path_history_size
+        pop_w = max(400, min(max(400, self.width - 16), int(raw_w)))
+        pop_h = max(160, min(max(160, self.height - 80), int(raw_h)))
+
+        if self.train_path_history_pos is None:
+            tp_r = getattr(self, "train_panel_rect", pygame.Rect(0, 0, 0, 0))
+            px = tp_r.x if tp_r.width > 0 else 28
+            py = (tp_r.bottom + 8) if tp_r.width > 0 else 90
+            if py + pop_h > self.height - 46 and tp_r.y - pop_h - 8 >= 52:
+                py = tp_r.y - pop_h - 8
+        else:
+            px, py = self.train_path_history_pos
+        px = max(8, min(self.width - pop_w - 8, int(px)))
+        py = max(52, min(self.height - pop_h - 28, int(py)))
+        card_r = pygame.Rect(px, py, pop_w, pop_h)
+        if self.map_inset_rect.width > 0 and card_r.colliderect(self.map_inset_rect) and self.train_path_history_pos is None:
+            alt_x = max(8, self.map_inset_rect.x - pop_w - 12)
+            if alt_x + pop_w < self.map_inset_rect.x:
+                card_r.x = alt_x
+                px = alt_x
+
+        self.train_path_history_rect = card_r
+        surf = pygame.Surface((pop_w, pop_h), pygame.SRCALPHA)
+        surf.fill((12, 18, 28, 240))
+        pygame.draw.rect(surf, (85, 225, 145), (0, 0, pop_w, pop_h), 1, border_radius=6)
+
+        disp_nm = str((live_trn or {}).get("assigned_name") or (live_trn or {}).get("train_name") or tk).strip()
+        hdr_s = f"PATH HISTORY: {disp_nm} ({len(entries)} sigs)"
+        prev_clip = surf.get_clip()
+        surf.set_clip(pygame.Rect(10, 4, max(80, pop_w - 142), 20))
+        surf.blit(self.font_sm_bold.render(hdr_s, True, (130, 245, 180)), (10, 7))
+        surf.set_clip(prev_clip)
+
+        m_pos = pygame.mouse.get_pos()
+        can_hover_tph = self._is_panel_hovered_active("train_path_history", m_pos[0], m_pos[1])
+        ma_r_local = pygame.Rect(pop_w - 130, 5, 60, 18)
+        self.train_path_history_map_all_rect = pygame.Rect(px + ma_r_local.x, py + ma_r_local.y, 60, 18)
+        ma_hov = can_hover_tph and self.train_path_history_map_all_rect.collidepoint(m_pos)
+        pygame.draw.rect(surf, (32, 92, 74) if ma_hov else (22, 66, 54), ma_r_local, border_radius=3)
+        pygame.draw.rect(surf, (85, 225, 145), ma_r_local, 1, border_radius=3)
+        ma_lbl = self.font_sm_bold.render("Map All", True, (220, 255, 238))
+        surf.blit(ma_lbl, (ma_r_local.x + max(1, (ma_r_local.width - ma_lbl.get_width()) // 2), ma_r_local.y + max(0, (ma_r_local.height - ma_lbl.get_height()) // 2)))
+
+        top_r_local = pygame.Rect(pop_w - 64, 5, 36, 18)
+        self.train_path_history_top_rect = pygame.Rect(px + top_r_local.x, py + top_r_local.y, 36, 18)
+        t_hov = can_hover_tph and self.train_path_history_top_rect.collidepoint(m_pos)
+        can_top = int(self.train_path_history_scroll or 0) > 0
+        pygame.draw.rect(surf, (30, 96, 128) if (can_top and t_hov) else ((22, 66, 92) if can_top else (26, 36, 52)), top_r_local, border_radius=3)
+        pygame.draw.rect(surf, (0, 225, 255) if can_top else (65, 85, 115), top_r_local, 1, border_radius=3)
+        top_lbl = self.font_sm_bold.render("Top", True, (230, 250, 255) if can_top else (120, 140, 168))
+        surf.blit(top_lbl, (top_r_local.x + max(1, (top_r_local.width - top_lbl.get_width()) // 2), top_r_local.y + max(0, (top_r_local.height - top_lbl.get_height()) // 2)))
+
+        close_r_local = pygame.Rect(pop_w - 24, 5, 18, 18)
+        self.train_path_history_close_rect = pygame.Rect(px + close_r_local.x, py + close_r_local.y, 18, 18)
+        c_hov = can_hover_tph and self.train_path_history_close_rect.collidepoint(m_pos)
+        pygame.draw.rect(surf, (130, 42, 52) if c_hov else (55, 32, 42), close_r_local, border_radius=3)
+        pygame.draw.rect(surf, (230, 95, 105), close_r_local, 1, border_radius=3)
+        surf.blit(self.font_sm_bold.render("X", True, (245, 230, 235)), (close_r_local.x + 5, close_r_local.y + 2))
+        pygame.draw.line(surf, (45, 68, 95), (8, 27), (pop_w - 8, 27), 1)
+
+        body_top = 31
+        body_bot = pop_h - 24
+        body_h = max(36, body_bot - body_top)
+        body_w = max(120, pop_w - 22)
+        row_h = 22
+        content_h = len(entries) * (row_h + 2)
+        self.train_path_history_max_scroll = max(0, content_h - body_h)
+        self.train_path_history_scroll = max(0, min(self.train_path_history_max_scroll, self.train_path_history_scroll))
+        body_rect_local = pygame.Rect(6, body_top, body_w, body_h)
+        body_rect_scr = pygame.Rect(px + 6, py + body_top, body_w, body_h)
+
+        if not entries:
+            surf.blit(self.font_sm.render("No signal history recorded yet for this train.", True, COLOR_TEXT_DIM), (12, 36))
+        else:
+            surf.set_clip(body_rect_local)
+            cur_y = body_top - self.train_path_history_scroll
+            for idx, ent in enumerate(entries):
+                row_l = pygame.Rect(6, cur_y, body_w, row_h)
+                if cur_y + row_h >= body_top and cur_y <= body_bot:
+                    row_s = pygame.Rect(px + 6, py + cur_y, body_w, row_h).clip(body_rect_scr)
+                    has_gps = self._valid_gps_pair((ent.get("lat"), ent.get("lon"))) is not None
+                    if row_s.height > 0:
+                        self.train_path_history_row_rects.append((row_s, ent))
+                    if row_s.width > 0 and row_s.collidepoint(m_pos):
+                        pygame.draw.rect(surf, (28, 62, 92) if has_gps else (24, 38, 56), row_l, border_radius=3)
+                    elif idx % 2 == 1:
+                        pygame.draw.rect(surf, (16, 23, 34), row_l, border_radius=2)
+
+                    ts_v = float(ent.get("ts") or 0.0)
+                    t_s = time.strftime("%H:%M:%S", time.localtime(ts_v)) if ts_v > 0 else "--:--:--"
+                    sid_s = str(ent.get("signal_id") or "")
+                    dir_s = str(ent.get("direction") or "")
+                    ev_s = str(ent.get("event") or "")
+                    lbl_s = str(ent.get("label") or "").strip()
+                    mm = ent.get("mile_marker")
+                    spd = ent.get("speed_mph")
+                    meta_parts = [p for p in (f"[{dir_s}]" if dir_s else "", ev_s, f"MP {mm}" if mm is not None else "", lbl_s) if p]
+                    row_txt = f"{sid_s}  {' '.join(meta_parts)}".strip()
+                    surf.blit(self.font_sm.render(t_s, True, (150, 170, 195)), (10, cur_y + 3))
+                    txt_max_w = max(80, pop_w - (170 if has_gps else 125))
+                    surf.set_clip(body_rect_local.clip(pygame.Rect(74, cur_y, txt_max_w, row_h)))
+                    surf.blit(self.font_sm_bold.render(row_txt, True, (220, 240, 252)), (74, cur_y + 3))
+                    surf.set_clip(body_rect_local)
+                    if has_gps:
+                        gps_r = pygame.Rect(pop_w - 130, cur_y + 3, 34, 15)
+                        pygame.draw.rect(surf, (24, 82, 96), gps_r, border_radius=3)
+                        pygame.draw.rect(surf, (0, 210, 240), gps_r, 1, border_radius=3)
+                        surf.blit(self.font_sm.render("GPS", True, (225, 250, 255)), (gps_r.x + 5, gps_r.y + 1))
+                    if spd is not None:
+                        surf.blit(self.font_sm.render(f"{float(spd):.1f} MPH", True, (155, 225, 175)), (pop_w - 75, cur_y + 3))
+                cur_y += row_h + 2
+            surf.set_clip(prev_clip)
+
+            if self.train_path_history_max_scroll > 0 and body_h >= 24:
+                sb_x = pop_w - 11
+                pygame.draw.rect(surf, (22, 30, 44), (sb_x, body_top, 5, body_h), border_radius=2)
+                thumb_h = min(body_h, max(18, int(round(body_h * (body_h / float(max(1, content_h)))))))
+                usable = max(1, body_h - thumb_h)
+                frac = self.train_path_history_scroll / float(max(1, self.train_path_history_max_scroll))
+                pygame.draw.rect(surf, (85, 225, 145), (sb_x, body_top + int(round(frac * usable)), 5, thumb_h), border_radius=2)
+
+        foot_y = pop_h - 19
+        pygame.draw.line(surf, (40, 58, 82), (8, foot_y - 3), (pop_w - 8, foot_y - 3), 1)
+        foot_s = "Newest first | Click [GPS] row=Map | Map All=Show Route | Wheel=Scroll | Esc=Close"
+        surf.set_clip(pygame.Rect(8, foot_y - 1, max(60, pop_w - 28), 18))
+        surf.blit(self.font_sm.render(foot_s, True, COLOR_TEXT_DIM), (10, foot_y))
+        surf.set_clip(prev_clip)
+
+        rz_local = pygame.Rect(pop_w - 16, pop_h - 16, 16, 16)
+        self.train_path_history_resize_rect = pygame.Rect(px + rz_local.x, py + rz_local.y, 16, 16)
+        rz_col = (255, 255, 255) if (self.train_path_history_resizing or self.train_path_history_resize_rect.collidepoint(m_pos)) else (85, 225, 145)
+        for d in (4, 8, 12):
+            pygame.draw.line(surf, rz_col, (rz_local.right - d, rz_local.bottom - 2), (rz_local.right - 2, rz_local.bottom - d), 1)
+        self.screen.blit(surf, (px, py))
 
     def _adjust_map_inset_zoom(self, delta: int) -> int:
         """Adjusts zoom level (4..18) for the floating GPS map inset."""
@@ -13190,12 +18823,50 @@ class DispatcherPygameRenderer:
         caption = ""
 
         if self.map_selected_gps is not None:
-            # Refresh coordinates if live EMP conversation updates while inset is open
-            if self.map_selected_conv_key:
+            # Refresh coordinates dynamically if Special Loco or EMP conversation updates while inset is open
+            if getattr(self, "map_selected_special_loco_key", None):
+                sl_live = self._resolve_special_loco_entry(self.map_selected_special_loco_key, state)
+                if isinstance(sl_live, dict) and sl_live.get("best_lat") is not None and sl_live.get("best_lon") is not None:
+                    try:
+                        la = float(sl_live["best_lat"])
+                        lo = float(sl_live["best_lon"])
+                        self.map_selected_gps = (la, lo)
+                        self.map_selected_trail = [
+                            (float(pt[0]), float(pt[1]))
+                            for pt in (sl_live.get("trail") or [])
+                            if isinstance(pt, (list, tuple)) and len(pt) >= 2
+                        ]
+                        h_v = sl_live.get("heading_deg")
+                        self.map_selected_heading_deg = float(h_v) if h_v is not None else None
+                        r_v = sl_live.get("best_radius_mi")
+                        self.map_selected_radius_mi = float(r_v) if r_v is not None else None
+                        self.map_selected_marker_rgb = parse_hex_color_rgb(sl_live.get("color"), default=(255, 195, 40))
+                        sl_nm = str(sl_live.get("name") or self.map_selected_special_loco_key).strip()
+                        cmp_s = str(sl_live.get("heading_compass") or "")
+                        cmp_part = f" {cmp_s}" if cmp_s else ""
+                        self.map_selected_label = f"*{sl_nm}{cmp_part} ({la:.4f}, {lo:.4f})"
+                    except (ValueError, TypeError):
+                        pass
+            elif getattr(self, "map_selected_train_key", None):
+                ts_st = state.get("train_scroller") or {}
+                for trn in (ts_st.get("trains") or []):
+                    tk = str(trn.get("train_key") or trn.get("train_name") or "").strip()
+                    if tk == self.map_selected_train_key:
+                        gps_info = self._resolve_train_board_loco_gps(trn, state)
+                        if gps_info is not None:
+                            la, lo, _, rad_mi = gps_info
+                            self.map_selected_gps = (la, lo)
+                            self.map_selected_radius_mi = rad_mi
+                            disp_name = str(trn.get("assigned_name") or trn.get("loco_id") or trn.get("train_name") or tk).strip()
+                            if trn.get("assigned_id"):
+                                disp_name = f"{disp_name} (#{trn['assigned_id']})"
+                            self.map_selected_label = f"{disp_name} ({la:.4f}, {lo:.4f})"
+                        break
+            elif self.map_selected_conv_key:
                 emp_st = state.get("emp_panel") or {}
                 for row in (emp_st.get("entries") or []):
                     if row.get("conv_key") == self.map_selected_conv_key:
-                        corr_matches = find_correlated_elements_for_emp(row, elements)
+                        corr_matches = self._find_correlated_elements_for_emp_cached(row, elements, state=state)
                         la, lo, corr_eid, _ = resolve_emp_row_gps(row, corr_matches)
                         if la is not None and lo is not None:
                             self.map_selected_gps = (la, lo)
@@ -13204,11 +18875,8 @@ class DispatcherPygameRenderer:
                             self.map_selected_label = f"E{row.get('emsg_id', '')} {who} ({la:.5f}, {lo:.5f})"
                         break
             target_gps = (float(self.map_selected_gps[0]), float(self.map_selected_gps[1]))
-            all_gps_pts = [
-                (float(el["gps"][0]), float(el["gps"][1]), False)
-                for el in elements.values()
-                if el.get("gps") and len(el["gps"]) >= 2
-            ]
+            gcache_gps = self._get_viewer_geom_cache(elements, state)["gps_base_pts"] if elements else ()
+            all_gps_pts = [(la, lo, False) for la, lo, _ in gcache_gps]
             all_gps_pts.append((target_gps[0], target_gps[1], True))
             caption = self.map_selected_label
         elif self.map_selected_id:
@@ -13216,16 +18884,31 @@ class DispatcherPygameRenderer:
             if not sel_el or not sel_el.get("gps"):
                 return
             target_gps = (float(sel_el["gps"][0]), float(sel_el["gps"][1]))
-            all_gps_pts = [
-                (float(el["gps"][0]), float(el["gps"][1]), eid == self.map_selected_id)
-                for eid, el in elements.items()
-                if el.get("gps") and len(el["gps"]) >= 2
-            ]
+            gcache_gps = self._get_viewer_geom_cache(elements, state)["gps_base_pts"] if elements else ()
+            all_gps_pts = [(la, lo, eid == self.map_selected_id) for la, lo, eid in gcache_gps]
         else:
             return
 
         map_w, map_h = 280, 210
-        inset_surf = self.map_manager.render_gps_inset(target_gps, all_gps_pts, width=map_w, height=map_h)
+        sl_trail = getattr(self, "map_selected_trail", None) or None
+        sl_heading = getattr(self, "map_selected_heading_deg", None)
+        sl_radius = getattr(self, "map_selected_radius_mi", None)
+        sl_rgb = getattr(self, "map_selected_marker_rgb", None)
+        extra_pins = getattr(self, "map_selected_extra_pins", None) or None
+        if sl_trail is not None or sl_heading is not None or sl_radius is not None or sl_rgb is not None or extra_pins is not None:
+            inset_surf = self.map_manager.render_gps_inset(
+                target_gps,
+                all_gps_pts,
+                width=map_w,
+                height=map_h,
+                trail_points=sl_trail,
+                heading_deg=sl_heading,
+                radius_mi=sl_radius,
+                marker_rgb=sl_rgb,
+                extra_pins=extra_pins,
+            )
+        else:
+            inset_surf = self.map_manager.render_gps_inset(target_gps, all_gps_pts, width=map_w, height=map_h)
         if caption:
             cap_surf = self.font_sm.render(caption[:44], True, (220, 245, 255))
             cap_bg = pygame.Surface((cap_surf.get_width() + 10, cap_surf.get_height() + 6), pygame.SRCALPHA)
@@ -13239,6 +18922,7 @@ class DispatcherPygameRenderer:
 
         # Zoom controls (- / Z# / +) on bottom-right corner of the GPS inset
         m_pos = pygame.mouse.get_pos()
+        can_hover_map = self._is_panel_hovered_active("map_inset", m_pos[0], m_pos[1])
         cur_z = int(getattr(self.map_manager, "zoom", 12) or 12)
         btn_sz = 20
         plus_r = pygame.Rect(dest_x + map_w - btn_sz - 6, dest_y + map_h - btn_sz - 6, btn_sz, btn_sz)
@@ -13254,11 +18938,180 @@ class DispatcherPygameRenderer:
         self.screen.blit(z_surf, (z_x + 5, plus_r.y + 3))
 
         for b_rect, b_lbl in ((minus_r, "-"), (plus_r, "+")):
-            hov = b_rect.collidepoint(m_pos)
+            hov = can_hover_map and b_rect.collidepoint(m_pos)
             pygame.draw.rect(self.screen, (28, 86, 128) if hov else (20, 28, 42), b_rect, border_radius=4)
             pygame.draw.rect(self.screen, (0, 225, 255) if hov else (95, 130, 175), b_rect, 1, border_radius=4)
             t_s = self.font_sm_bold.render(b_lbl, True, (240, 248, 255))
             self.screen.blit(t_s, (b_rect.x + (btn_sz - t_s.get_width()) // 2, b_rect.y + 2))
+
+    def draw_inference_debug_overlay(self, state: Optional[dict]):
+        """Draws TENTATIVE candidates, expected-signal vectors, and rejected signal badges onto the map."""
+        if not self._is_why_enabled(state) or not self.show_inference_debug or not isinstance(state, dict):
+            return
+        elements = state.get("elements") or {}
+        inf_dbg = state.get("inference_debug") or {}
+        tent_list = inf_dbg.get("tentative") or []
+        masts = inf_dbg.get("masts") or {}
+
+        for trn in tent_list:
+            st = trn.get("status", "")
+            if st == "Potential":
+                continue
+            cur_eid = trn.get("current_element_id")
+            cur_el = elements.get(cur_eid) if cur_eid else None
+            if not cur_el:
+                continue
+            lx, ly = self.get_elem_logical_pos(cur_el)
+            sx, sy = self.logical_to_screen(lx, ly)
+            exp_id = trn.get("expected_signal_id")
+            exp_el = elements.get(exp_id) if exp_id else None
+            line_col = (255, 195, 70) if st == "Inferred" else (85, 225, 255)
+            if exp_el:
+                ex_lx, ex_ly = self.get_elem_logical_pos(exp_el)
+                ex_sx, ex_sy = self.logical_to_screen(ex_lx, ex_ly)
+                pygame.draw.line(self.screen, line_col, (sx, sy), (ex_sx, ex_sy), 2)
+                pygame.draw.circle(self.screen, line_col, (ex_sx, ex_sy), 5, 2)
+            else:
+                tag_e = self._render_cached_text(self.font_xs, "AT EDGE / NO NEXT SIG", (255, 105, 105))
+                bg_e = pygame.Rect(sx - tag_e.get_width() // 2 - 4, sy - 30, tag_e.get_width() + 8, tag_e.get_height() + 4)
+                pygame.draw.rect(self.screen, (50, 18, 22), bg_e, border_radius=3)
+                pygame.draw.rect(self.screen, (255, 95, 95), bg_e, 1, border_radius=3)
+                self.screen.blit(tag_e, (bg_e.x + 4, bg_e.y + 2))
+
+            if st == "Inferred":
+                lbl = f"TENT {trn.get('train_key', '')} (1/2 -> {exp_id or 'END'})"
+                if trn.get("is_dimmed"):
+                    lbl += " [COAST]"
+                t_s = self._render_cached_text(self.font_xs, lbl, (255, 232, 155))
+                bx = sx - t_s.get_width() // 2 - 4
+                by = sy + 12
+                bg_t = pygame.Rect(bx, by, t_s.get_width() + 8, t_s.get_height() + 4)
+                pygame.draw.rect(self.screen, (62, 42, 16), bg_t, border_radius=3)
+                pygame.draw.rect(self.screen, (255, 190, 65), bg_t, 1, border_radius=3)
+                self.screen.blit(t_s, (bx + 4, by + 2))
+
+        for msid, mrec in masts.items():
+            out_c = str(mrec.get("outcome") or "")
+            if out_c not in ("REJECTED", "ROUTE_CANCELLED", "SKIPPED_NON_NEXT", "BOUNCED"):
+                continue
+            mel = elements.get(msid)
+            if not mel:
+                continue
+            lx, ly = self.get_elem_logical_pos(mel)
+            sx, sy = self.logical_to_screen(lx, ly)
+            rc = str(mrec.get("reason_code") or out_c)
+            m_txt = f"! {msid}: {rc}"
+            m_s = self._render_cached_text(self.font_xs, m_txt, (255, 195, 190))
+            mb = pygame.Rect(sx - m_s.get_width() // 2 - 4, sy - 24, m_s.get_width() + 8, m_s.get_height() + 4)
+            pygame.draw.rect(self.screen, (56, 20, 24), mb, border_radius=3)
+            pygame.draw.rect(self.screen, (240, 105, 95), mb, 1, border_radius=3)
+            self.screen.blit(m_s, (mb.x + 4, mb.y + 2))
+
+    def draw_inference_audit_drawer(self, state: Optional[dict]):
+        """Draws the live filterable Inference Audit Log drawer ('Why?' troubleshooting console)."""
+        self.inference_audit_row_rects = []
+        self.inference_audit_filter_rects = {}
+        if not self._is_why_enabled(state) or not self.inference_audit_open:
+            self.inference_audit_rect = pygame.Rect(0, 0, 0, 0)
+            self.inference_audit_close_rect = pygame.Rect(0, 0, 0, 0)
+            return
+        pw = min(780, max(440, self.width - 36))
+        ph = min(260, max(160, self.height - 130))
+        px = 16
+        py = self.height - ph - 38
+        self.inference_audit_rect = pygame.Rect(px, py, pw, ph)
+        bg_surf = self._get_panel_bg_surface(pw, ph, (14, 19, 28, 244), border_rgb=(245, 185, 65))
+        self.screen.blit(bg_surf, (px, py))
+
+        # Header
+        hdr_s = self.font_md.render("TRAIN INFERENCE AUDIT LOG (Click row to focus)", True, (255, 210, 90))
+        self.screen.blit(hdr_s, (px + 10, py + 7))
+
+        # Close button
+        c_rect = pygame.Rect(px + pw - 28, py + 5, 22, 20)
+        self.inference_audit_close_rect = c_rect
+        pygame.draw.rect(self.screen, (95, 36, 40), c_rect, border_radius=3)
+        pygame.draw.rect(self.screen, (220, 100, 100), c_rect, 1, border_radius=3)
+        xs = self.font_sm_bold.render("X", True, (255, 230, 230))
+        self.screen.blit(xs, (c_rect.x + (22 - xs.get_width()) // 2, c_rect.y + 3))
+
+        # Filter pills
+        filters = [
+            ("ALL", "All"),
+            ("TENT_CONF", "Tent/Conf"),
+            ("REJECT", "Reject/Cancel"),
+            ("KHOP_COAST", "KHop/Coast"),
+        ]
+        fx = c_rect.x - 8
+        for fk, flbl in reversed(filters):
+            ft = self.font_xs.render(flbl, True, (240, 246, 255))
+            fw = ft.get_width() + 12
+            fx -= fw
+            fr = pygame.Rect(fx, py + 6, fw, 19)
+            self.inference_audit_filter_rects[fk] = fr
+            is_act = (self.inference_audit_filter == fk)
+            pygame.draw.rect(self.screen, (36, 98, 145) if is_act else (28, 38, 54), fr, border_radius=3)
+            pygame.draw.rect(self.screen, (95, 215, 255) if is_act else COLOR_HUD_BORDER, fr, 1, border_radius=3)
+            self.screen.blit(ft, (fr.x + 6, fr.y + 3))
+            fx -= 4
+
+        pygame.draw.line(self.screen, (48, 66, 94), (px + 8, py + 30), (px + pw - 8, py + 30), 1)
+
+        inf_dbg = (state.get("inference_debug") or {}) if isinstance(state, dict) else {}
+        entries = list(inf_dbg.get("audit") or [])
+        flt = self.inference_audit_filter
+        if flt == "TENT_CONF":
+            entries = [e for e in entries if e.get("kind") in ("CREATED_TENTATIVE", "CONFIRMED", "ADVANCED", "REACTIVATED")]
+        elif flt == "REJECT":
+            entries = [e for e in entries if e.get("kind") in ("REJECTED", "ROUTE_CANCELLED", "SKIPPED_NON_NEXT", "BOUNCED")]
+        elif flt == "KHOP_COAST":
+            entries = [e for e in entries if e.get("kind") in ("KHOP_ADVANCED", "COASTING", "EXPIRED")]
+
+        row_h = 20
+        body_y = py + 34
+        avail = max(1, (ph - 40) // row_h)
+        max_sc = max(0, len(entries) - avail)
+        self.inference_audit_scroll = max(0, min(max_sc, self.inference_audit_scroll))
+        vis = entries[self.inference_audit_scroll : self.inference_audit_scroll + avail]
+
+        if not vis:
+            es = self.font_sm.render("No inference audit events recorded yet. Drops, K-hop skips, cancels, and rejections appear here.", True, COLOR_TEXT_DIM)
+            self.screen.blit(es, (px + 12, body_y + 12))
+            return
+
+        kind_cols = {
+            "CONFIRMED": (110, 245, 145),
+            "ADVANCED": (130, 235, 175),
+            "REACTIVATED": (125, 245, 215),
+            "KHOP_ADVANCED": (95, 225, 255),
+            "CREATED_TENTATIVE": (255, 215, 95),
+            "COASTING": (225, 175, 95),
+            "REJECTED": (255, 120, 115),
+            "ROUTE_CANCELLED": (255, 95, 115),
+            "SKIPPED_NON_NEXT": (235, 155, 115),
+            "BOUNCED": (220, 150, 255),
+            "EXPIRED": (165, 175, 195),
+            "INIT_STATE": (130, 150, 175),
+        }
+        clip_r = pygame.Rect(px + 8, body_y, pw - 16, ph - 40)
+        prev_clip = self.screen.get_clip()
+        self.screen.set_clip(clip_r)
+        mx_pos, my_pos = pygame.mouse.get_pos()
+        for idx, ent in enumerate(vis):
+            ry = body_y + idx * row_h
+            rr = pygame.Rect(px + 8, ry, pw - 16, row_h - 1)
+            self.inference_audit_row_rects.append((rr, ent))
+            if rr.collidepoint(mx_pos, my_pos):
+                pygame.draw.rect(self.screen, (32, 48, 72), rr, border_radius=3)
+            k = str(ent.get("kind") or "")
+            col = kind_cols.get(k, (220, 230, 240))
+            line_txt = f"{ent.get('time_str', '')}  [{k}]  {ent.get('signal_id') or ent.get('element_id') or '-'}"
+            if ent.get("train_key"):
+                line_txt += f" -> {ent['train_key']}"
+            if ent.get("summary"):
+                line_txt += f" | {ent['summary']}"
+            self.screen.blit(self.font_xs.render(line_txt, True, col), (px + 12, ry + 3))
+        self.screen.set_clip(prev_clip)
 
     def draw_hud(self, state: Optional[dict]):
         bar_h = 46
@@ -13274,20 +19127,22 @@ class DispatcherPygameRenderer:
 
         is_res_mode = bool(getattr(self, "research_mode", False))
         btn_specs = [
-            ("prev", "<< Prev [", 10, 74),
-            ("pause", "Resume (Space)" if self.paused else "Pause (Space)", 88, 118),
-            ("next", "Next ] >>", 210, 74),
-            ("live", "LIVE (L)", 288, 70),
-            ("edit", f"Edit: {'ON' if self.edit_mode else 'OFF'} (E)", 362, 102),
-            ("save", "Save Prefs (S)", 468, 108),
-            ("toggle_labels", "Lbls(On)" if self.show_labels else "Lbls(Off)", 580, 72),
-            ("toggle_inferred", "InfTrns(On)" if self.show_inferred_trains else "InfTrns(Off)", 656, 92),
-            ("toggle_raw_log", rec_label, 752, 92),
-            ("coverage_map", "CovMap (M)", 848, 92),
-            ("banc_layouts", "CloudLayouts (B)", 944, 116),
-            ("local_layout", "Layout (O)", 1064, 88),
-            ("toggle_research_mode", "Mode: Research" if is_res_mode else "Mode: Monitor", 1156, 116),
+            ("prev", "<< Prev [", 10, 70),
+            ("pause", "Resume (Space)" if self.paused else "Pause (Space)", 84, 114),
+            ("next", "Next ] >>", 202, 70),
+            ("live", "LIVE (L)", 276, 66),
+            ("edit", f"Edit: {'ON' if self.edit_mode else 'OFF'} (E)", 346, 98),
+            ("save", "Save Prefs (S)", 448, 102),
+            ("toggle_labels", "Lbls(On)" if self.show_labels else "Lbls(Off)", 554, 68),
+            ("toggle_inferred", "InfTrns(On)" if self.show_inferred_trains else "InfTrns(Off)", 626, 86),
+            ("toggle_raw_log", rec_label, 716, 78),
+            ("coverage_map", "CovMap (M)", 798, 86),
+            ("banc_layouts", "CloudLayouts (B)", 888, 108),
+            ("local_layout", "Layout (O)", 1000, 82),
+            ("toggle_research_mode", "Mode: Research" if is_res_mode else "Mode: Monitor", 1086, 108),
         ]
+        if self._is_why_enabled(state):
+            btn_specs.append(("inference_debug", "Why?(I)", 1198, 66))
 
         for key, text, bx, bw in btn_specs:
             rect = pygame.Rect(bx, 8, bw, 30)
@@ -13297,6 +19152,8 @@ class DispatcherPygameRenderer:
                 bg = (195, 35, 35) if flash_rec else (115, 25, 25)
             elif key == "toggle_research_mode":
                 bg = (20, 132, 148) if is_res_mode else (36, 58, 86)
+            elif key == "inference_debug" and (self.show_inference_debug or self.inference_audit_open):
+                bg = (170, 105, 22)
             elif key == "coverage_map" and self.show_coverage_map:
                 bg = (35, 140, 75)
             elif key == "banc_layouts" and self.banc_coverage_modal:
@@ -13308,7 +19165,7 @@ class DispatcherPygameRenderer:
             else:
                 bg = (38, 48, 66)
             pygame.draw.rect(self.screen, bg, rect, border_radius=5)
-            border_c = (85, 235, 255) if (key == "toggle_research_mode" and is_res_mode) else COLOR_HUD_BORDER
+            border_c = (255, 210, 85) if (key == "inference_debug" and (self.show_inference_debug or self.inference_audit_open)) else ((85, 235, 255) if (key == "toggle_research_mode" and is_res_mode) else COLOR_HUD_BORDER)
             pygame.draw.rect(self.screen, border_c, rect, 1, border_radius=5)
             t_surf = self.font_sm_bold.render(text, True, (255, 255, 255))
             self.screen.blit(t_surf, (bx + (bw - t_surf.get_width()) // 2, 15))
@@ -13322,8 +19179,9 @@ class DispatcherPygameRenderer:
         layout_name = self.prefs.layout_filename
         status_str = f"{layout_name} | {self.zoom:.2f}x | Rx:{hist_len}"
         badge_surf = self.font_md.render(mode_badge, True, badge_col)
-        self.screen.blit(badge_surf, (1280, 14))
-        self.screen.blit(self.font_sm_thin.render(status_str, True, COLOR_TEXT), (1288 + badge_surf.get_width(), 16))
+        badge_x = (btn_specs[-1][2] + btn_specs[-1][3] + 10)
+        self.screen.blit(badge_surf, (badge_x, 14))
+        self.screen.blit(self.font_sm_thin.render(status_str, True, COLOR_TEXT), (badge_x + 8 + badge_surf.get_width(), 16))
 
         footer_h = 34
 
@@ -13391,16 +19249,25 @@ class DispatcherPygameRenderer:
             br_lbl = self.font_sm_bold.render("Browse...", True, (245, 250, 255))
             self.screen.blit(br_lbl, (browse_rect.centerx - br_lbl.get_width() // 2, browse_rect.centery - br_lbl.get_height() // 2))
 
-            prompt = f"LOAD LOCAL LAYOUT > {self.local_layout_buffer}_   (Enter=Load in Engine, Esc=Cancel, Tab=Complete, Ctrl+BS=Clear)"
             clip_w = max(40, btn_x - 24)
-            prev_clip = self.screen.get_clip()
-            self.screen.set_clip(pygame.Rect(14, self.height - footer_h, clip_w, footer_h))
-            self.screen.blit(self.font_md.render(prompt, True, COLOR_EDIT_ACCENT), (14, self.height - 25))
-            self.screen.set_clip(prev_clip)
+            in_rect = pygame.Rect(14, self.height - footer_h + 2, clip_w, footer_h - 4)
+            self.local_layout_input_rect = in_rect
+            self._get_text_editor().draw_text_in_box(
+                self.screen, in_rect, self.font_md, self.local_layout_buffer, "local_layout",
+                is_active=True, text_color=COLOR_EDIT_ACCENT, pad_x=2, text_y=self.height - 25,
+                prefix="LOAD LOCAL LAYOUT > ", prefix_color=COLOR_EDIT_ACCENT,
+                clip_rect=pygame.Rect(14, self.height - footer_h, clip_w, footer_h),
+            )
         elif self.renaming_active and self.selected_id:
             self.local_layout_browse_rect = pygame.Rect(0, 0, 0, 0)
-            prompt = f"RENAME [{self.selected_id}] > {self.rename_buffer}_   (Enter=Save, Esc=Cancel, Ctrl+BS=Clear)"
-            self.screen.blit(self.font_md.render(prompt, True, COLOR_EDIT_ACCENT), (14, self.height - 25))
+            self.local_layout_input_rect = pygame.Rect(0, 0, 0, 0)
+            ren_rect = pygame.Rect(14, self.height - footer_h + 2, max(80, self.width - 28), footer_h - 4)
+            self.rename_input_rect = ren_rect
+            self._get_text_editor().draw_text_in_box(
+                self.screen, ren_rect, self.font_md, self.rename_buffer, "rename",
+                is_active=True, text_color=COLOR_EDIT_ACCENT, pad_x=2, text_y=self.height - 25,
+                prefix=f"RENAME [{self.selected_id}] > ", prefix_color=COLOR_EDIT_ACCENT,
+            )
         elif self.selected_id and state:
             self.local_layout_browse_rect = pygame.Rect(0, 0, 0, 0)
             target = self._lookup_any_element(state, self.selected_id)
@@ -13422,6 +19289,11 @@ class DispatcherPygameRenderer:
             self.screen.blit(self.font_sm_thin.render(help_txt, True, COLOR_TEXT_DIM), (14, self.height - 23))
 
     def close(self):
+        try:
+            if getattr(self, "window_state", None) is not None:
+                self.window_state.save_state(pygame)
+        except Exception:
+            pass
         self._heartbeat_running = False
         self._stream_running = False
         if hasattr(self, "_stream_sock") and self._stream_sock:
@@ -13465,12 +19337,20 @@ class DispatcherPygameRenderer:
         running = True
         last_flash_on = None
         last_idle_draw_ts = 0.0
+        last_draw_mono = 0.0
+        pending_state_draw = False
+        live_draw_interval_sec = 0.12  # Cap background state-driven redraws to ~8.3 Hz
         last_toast = getattr(self, "status_toast", "")
         has_flashing = self._state_needs_flash(self.current_state())
         force_redraw = True
         try:
             while running:
-                incoming_states = self.receiver.poll_packets()
+                udp_states = self.receiver.poll_packets()
+                tcp_stream_active = (
+                    getattr(self, "_stream_sock", None) is not None
+                    and (time.monotonic() - float(getattr(self, "_last_tcp_stream_mono", 0.0) or 0.0)) < 10.0
+                )
+                incoming_states = [] if tcp_stream_active else udp_states
                 while self._pending_stream_states:
                     try:
                         incoming_states.append(self._pending_stream_states.popleft())
@@ -13483,14 +19363,17 @@ class DispatcherPygameRenderer:
                         break
                 if incoming_states:
                     self.last_packet_time = time.time()
-                    for st in incoming_states:
+                    n_inc = len(incoming_states)
+                    for idx_inc, st in enumerate(incoming_states):
                         self.total_packets_received += 1
-                        self._record_live_state(st)
+                        self._record_live_state(st, skip_signature=(idx_inc < n_inc - 1))
                     has_flashing = self._state_needs_flash(self.current_state())
+                    pending_state_draw = True
 
                 running = self.handle_events()
                 had_input = bool(getattr(self, "_last_events_had_activity", False))
                 now_ts = time.time()
+                now_mono = time.monotonic()
                 flash_on = (int(now_ts * 4.0) % 2) == 0
                 cur_toast = getattr(self, "status_toast", "")
                 toast_changed = cur_toast != last_toast
@@ -13501,11 +19384,15 @@ class DispatcherPygameRenderer:
                     or self.obs_sig_modal_active
                     or self.chat_id_modal_active
                     or self.chat_active_field
+                    or bool(getattr(self, "special_loco_modal", None))
                     or self.local_layout_prompt_active
                 )
                 flash_changed = (has_flashing or modal_cursor_active) and (flash_on != last_flash_on)
-                idle_tick = (now_ts - last_idle_draw_ts) >= 0.5
-                dirty = force_redraw or bool(incoming_states) or had_input or toast_changed or flash_changed or idle_tick
+                idle_tick = (now_ts - last_idle_draw_ts) >= 1.0
+                live_due = pending_state_draw and ((now_mono - last_draw_mono) >= live_draw_interval_sec)
+                has_change_pulses = self._has_active_change_pulses(now_mono)
+                pulse_due = has_change_pulses and ((now_mono - last_draw_mono) >= 0.075)
+                dirty = force_redraw or had_input or toast_changed or flash_changed or idle_tick or live_due or pulse_due
 
                 if dirty:
                     self.screen.fill(COLOR_BG)
@@ -13517,20 +19404,41 @@ class DispatcherPygameRenderer:
                         elements = state.get("elements", {})
                         self.draw_layout_state(state, flash_on, ref_now)
                         self.draw_nodes_and_overlays(elements, flash_on, ref_now)
+                        self.draw_changed_element_pulses(elements, now_mono=now_mono)
                         in_research_ui = bool(getattr(self, "research_mode", False))
                         if in_research_ui:
                             self.draw_observed_trains_overlay(state)
                         self.draw_telemetry_panels(state)
+                        self.draw_inference_debug_overlay(state)
+                        if not in_research_ui:
+                            self.ctc_panel_rect = pygame.Rect(0, 0, 0, 0)
+                            self.wiu_panel_rect = pygame.Rect(0, 0, 0, 0)
+                            self.wiu_timeline_rect = pygame.Rect(0, 0, 0, 0)
+                        for f_pid in list(getattr(self, "floating_panel_z_order", ())):
+                            if f_pid == "map_inset":
+                                self.draw_gps_map_inset_if_selected(state)
+                            elif f_pid == "emp_history":
+                                self.draw_emp_history_popup(state)
+                            elif f_pid == "train_path_history":
+                                self.draw_train_path_history_popup(state)
+                            elif f_pid == "special_loco_history":
+                                self.draw_special_loco_history_popup(state)
+                            elif f_pid == "readonly_inspector":
+                                self.draw_readonly_inspector(state, ref_now)
+                            elif f_pid == "ctc_panel" and in_research_ui:
+                                self.draw_ctc_bits_panel(state, ref_now)
+                            elif f_pid == "wiu_panel" and in_research_ui:
+                                self.draw_wiu_research_panel(state, ref_now)
+                            elif f_pid == "wiu_timeline" and in_research_ui:
+                                self.draw_wiu_timeline_panel(state, ref_now)
+                            elif f_pid == "inference_audit":
+                                self.draw_inference_audit_drawer(state)
                         self.draw_hovered_train_locator(state)
                         self.draw_hovered_wiu_locator(state)
                         self.draw_hovered_emp_locator(state)
-                        self.draw_gps_map_inset_if_selected(state)
-                        self.draw_emp_history_popup(state)
-                        self.draw_readonly_inspector(state, ref_now)
                         if in_research_ui:
-                            self.draw_ctc_bits_panel(state, ref_now)
-                            self.draw_wiu_research_panel(state, ref_now)
-                            self.draw_wiu_timeline_panel(state, ref_now)
+                            self.draw_hovered_ctc_check_locator(state)
+                            self.draw_hovered_wiu_research_locator(state)
                             self.draw_hovered_discovery_locator(state)
 
                     if self.show_coverage_map:
@@ -13554,21 +19462,25 @@ class DispatcherPygameRenderer:
                         self._draw_element_hover_tooltip(state)
                     if self.banc_coverage_modal:
                         self.banc_coverage_modal.draw(self.screen, self.font_sm, self.font_md, self.font_sm_bold)
+                    if getattr(self, "special_loco_modal", None):
+                        self.special_loco_modal.draw(self.screen, self.font_sm, self.font_md, self.font_sm_bold)
                     pygame.display.flip()
 
                     force_redraw = False
+                    pending_state_draw = False
                     last_flash_on = flash_on
                     last_toast = cur_toast
                     last_idle_draw_ts = now_ts
+                    last_draw_mono = time.monotonic()
                     is_interacting = had_input or bool(
                         getattr(self, "is_panning", False)
                         or getattr(self, "dragging_id", None)
                         or getattr(self, "resizing_panel_id", None)
                     )
-                    self.clock.tick(35 if is_interacting else 24)
+                    self.clock.tick(30 if is_interacting else (18 if has_change_pulses else 12))
                 else:
                     # Yield CPU cleanly when scene is idle so host PC stays responsive
-                    pygame.time.wait(30)
+                    pygame.time.wait(25 if (pending_state_draw or has_change_pulses) else 50)
         finally:
             self.save_preferences()
             self.close()
@@ -13585,6 +19497,8 @@ def main():
     parser.add_argument("--stale-timeout", type=float, default=None, help="Seconds of inactivity before element turns gray")
     parser.add_argument("--bind-ip", "--interface", default=None, help="Local network interface IP to bind/listen for multicast")
     parser.add_argument("--banc-config", default=None, help="Path to configuration file with Banc parameters")
+    parser.add_argument("--enable-why", action="store_true", default=False, help="Enable 'Why?' train-inference diagnostics and HUD button")
+    parser.add_argument("--no-special-loco-sound", action="store_true", default=False, help="Disable audible alert when a Special Loco packet arrives")
     args = parser.parse_args()
 
     cfg_viewer = {}
@@ -13609,6 +19523,8 @@ def main():
     engine_port = int(args.engine_port or cfg_viewer.get("engine_port") or DEFAULT_ENGINE_PORT)
     stale_timeout = float(args.stale_timeout or cfg_viewer.get("stale_timeout") or 15.0)
     banc_config_path = args.banc_config or (cfg_file if (cfg_file and os.path.exists(cfg_file)) else None)
+    enable_why_opt = True if args.enable_why else (True if cfg_viewer.get("enable_why") else None)
+    special_loco_sound_opt = False if args.no_special_loco_sound else bool(cfg_viewer.get("special_loco_sound", True))
 
     app = DispatcherPygameRenderer(
         mcast_group=mcast_group,
@@ -13618,6 +19534,8 @@ def main():
         stale_timeout_sec=stale_timeout,
         bind_ip=args.bind_ip,
         banc_config=banc_config_path,
+        enable_why=enable_why_opt,
+        special_loco_sound=special_loco_sound_opt,
     )
     app.run()
 

@@ -90,12 +90,12 @@
         "type": "u16",
         "name": "_emp_type_",
         "format": "X",
-        "expected_in": [7120,7121,7122,7123,7124,7125,7126,7127,7128]
+        "expected_in": [7120, 7124]
     },
     {
         "type": "calc",
         "name": "_ctc_id_",
-        "expression": "_ctc_dst_ if _ctc_src_.find('ctc') >= 0 else _ctc_src_"
+        "expression": "_ctc_dst_ if ('ctc' in _ctc_src_.lower() or '.cad.' in _ctc_src_.lower() or _ctc_src_.lower().startswith('b.')) else (_ctc_src_ if ('ctc' in _ctc_dst_.lower() or '.cad.' in _ctc_dst_.lower() or _ctc_dst_.lower().startswith('b.')) else (_ctc_dst_ if _emp_type_ == '1BD0' else _ctc_src_))"
     },
     {
         "type": "calc",
@@ -134,7 +134,7 @@
     {
         "type": "calc",
         "name": "_pay_sz_",
-        "expression":"(ack & 0xf) * 8 if _emp_type_ in ('1BD0','1BD4') else 16"
+        "expression":"(ack & 0xf) * 8"
     },
     {
         "type": "int_bits",

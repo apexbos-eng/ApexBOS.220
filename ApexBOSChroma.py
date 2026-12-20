@@ -51,6 +51,15 @@ except ImportError:
     zmq = None
 
 import config_loader
+try:
+    from window_state_utils import WindowStateManager, safe_sysfont
+except Exception:
+    WindowStateManager = None
+    safe_sysfont = None
+try:
+    import id_name_db as _id_name_db
+except Exception:
+    _id_name_db = None
 from version import VERSION
 
 # ---------------------------------------------------------------------------
@@ -720,23 +729,133 @@ def classify_blip_category(type_name: str, pkt_type: int) -> str:
 
 class PacketRuleEnricher:
     """
-    Optionally loads parse_packets.py rules and rrdata.json inside Chroma's own
-    process so blips can display WIU IDs, src->dst addresses, and Railroad names
-    without adding any load to Grabber.
+    Optionally loads parse_packets.py rules, rrdata.json, and the local
+    SQLite ID->Name database inside Chroma's own process so blips can display
+    human-readable names (or decimal IDs when unknown) without adding load to Grabber.
     """
 
-    def __init__(self, base_dir: str):
+    def __init__(self, base_dir: str, auto_seed_db: bool = True):
         self.base_dir = base_dir
         self.rrdata: Dict[str, str] = {}
         self.rules: List[dict] = []
         self._parse_fn = None
         self.atcs_decoder = None
+        self.id_names: Dict[str, str] = {}
+        self._id_names_ver: int = -1
+        self._id_db_path: str = os.path.join(self.base_dir, "config", "id_names.db")
+        self._id_db = _id_name_db.IdNameDatabase(self._id_db_path) if _id_name_db is not None else None
+        self._id_db_last_check_mono: float = 0.0
+        self._id_db_sync_thread: Optional[threading.Thread] = None
         self._load_assets()
+        self._load_initial_id_names(auto_seed_db=auto_seed_db)
         try:
             import ApexBOSLatch as _latch_mod
             self.atcs_decoder = _latch_mod.AtcsRulesDecoder(config_dir=os.path.join(self.base_dir, "config"))
         except Exception:
             self.atcs_decoder = None
+
+    def _load_initial_id_names(self, auto_seed_db: bool = True):
+        if self._id_db is None:
+            return
+        if os.path.isfile(self._id_db_path):
+            try:
+                loaded, ver = self._id_db.load_all_names()
+                if loaded:
+                    self.id_names = loaded
+                    self._id_names_ver = ver
+            except Exception:
+                pass
+        if auto_seed_db:
+            self.start_background_id_name_sync(force_reload=True)
+
+    def start_background_id_name_sync(self, force_reload: bool = False):
+        """Seeds config/id_names.db from changed workspace files & refreshes RAM dict off the main thread."""
+        if self._id_db is None:
+            return
+        th = self._id_db_sync_thread
+        if th is not None and th.is_alive():
+            return
+
+        def _sync_worker():
+            try:
+                self._id_db.seed_from_workspace(self.base_dir)
+                cur_ver = self._id_db.get_data_version()
+                if force_reload or cur_ver != self._id_names_ver or not self.id_names:
+                    loaded, ver = self._id_db.load_all_names()
+                    if loaded:
+                        self.id_names = loaded
+                        self._id_names_ver = ver
+            except Exception:
+                pass
+
+        t = threading.Thread(target=_sync_worker, daemon=True, name="ChromaIdNameSync")
+        self._id_db_sync_thread = t
+        t.start()
+
+    def maybe_refresh_id_names(self, min_interval_sec: float = 30.0):
+        """Lightweight periodic check to pick up new names written by Engine or Creator."""
+        if self._id_db is None:
+            return
+        now_m = time.monotonic()
+        if (now_m - self._id_db_last_check_mono) < min_interval_sec:
+            return
+        self._id_db_last_check_mono = now_m
+        cur_ver = self._id_db.get_data_version()
+        if cur_ver != self._id_names_ver and os.path.isfile(self._id_db_path):
+            loaded, ver = self._id_db.load_all_names()
+            if loaded:
+                self.id_names = loaded
+                self._id_names_ver = ver
+
+    def load_id_names_dict(self, mapping: Dict[Any, Any]):
+        """Merges an in-memory `{id: name}` dict atomically into `self.id_names`."""
+        if not isinstance(mapping, dict):
+            return
+        merged = dict(self.id_names)
+        for k_raw, v_raw in mapping.items():
+            nm = str(v_raw or "").strip()
+            if not nm:
+                continue
+            if _id_name_db is not None:
+                norm_k, disp = _id_name_db.normalize_id_keys(k_raw)
+                if norm_k and nm.lower() != norm_k and nm.lower() != disp.lower():
+                    merged[norm_k] = nm
+            else:
+                ks = str(k_raw or "").strip()
+                if ks and nm.lower() != ks.lower():
+                    merged[ks.lower()] = nm
+        self.id_names = merged
+
+    def lookup_name(self, raw_id: Any) -> str:
+        """O(1) lookup of human-readable name for a decimal, hex, or alphanumeric ID."""
+        if not raw_id or not self.id_names:
+            return ""
+        names_map = self.id_names
+        if _id_name_db is not None:
+            k, _ = _id_name_db.normalize_id_keys(raw_id)
+            if k and k in names_map:
+                return names_map[k]
+            dec_s = _id_name_db.hex_or_raw_to_decimal_str(raw_id, assume_hex_digits=False)
+            if dec_s and dec_s in names_map:
+                return names_map[dec_s]
+        s = str(raw_id).strip()
+        return names_map.get(s) or names_map.get(s.lower()) or ""
+
+    @staticmethod
+    def _to_decimal_display(raw_val: Any, assume_hex_digits: bool = False) -> str:
+        if raw_val in (None, ""):
+            return ""
+        if _id_name_db is not None:
+            return _id_name_db.hex_or_raw_to_decimal_str(raw_val, assume_hex_digits=assume_hex_digits)
+        s = str(raw_val).strip()
+        if not s:
+            return ""
+        if s.lower().startswith("0x"):
+            try:
+                return str(int(s, 16))
+            except (ValueError, TypeError):
+                return s
+        return s
 
     def _load_assets(self):
         # 1. Load rrdata.json for Railroad lookup
@@ -789,17 +908,18 @@ class PacketRuleEnricher:
         return ""
 
     def enrich(self, meta: Dict[str, Any]) -> Dict[str, Any]:
-        """Extracts WIU/Node ID, src, dst, railroad, and concise tag for waterfall blips."""
+        """Extracts decimal/canonical IDs, resolved names, src->dst, railroad, and concise waterfall label."""
+        self.maybe_refresh_id_names()
         if meta.get("protocol") == "atcs" and getattr(self, "atcs_decoder", None) is not None:
             try:
                 meta = self.atcs_decoder.decode(meta)
             except Exception:
                 pass
         tel = meta.get("telemetry") if isinstance(meta.get("telemetry"), dict) else {}
-        wiu = tel.get("wiu_id") or tel.get("radio_id") or tel.get("tid") or ""
-        src = tel.get("src") or tel.get("src_id") or ""
-        dst = tel.get("dst") or tel.get("dst_id") or ""
         parsed_extra: Dict[str, Any] = {}
+        parsed_wiu = ""
+        parsed_src = ""
+        parsed_dst = ""
 
         raw_hex = str(meta.get("hex") or "").strip()
         if raw_hex and self._parse_fn and self.rules:
@@ -807,61 +927,94 @@ class PacketRuleEnricher:
                 res = self._parse_fn(raw_hex, self.rules)
                 if isinstance(res, dict):
                     parsed_extra = res
-                    if not wiu:
-                        wiu = str(res.get("_node_id_") or res.get("wiu_id") or res.get("addr") or "")
-                    if not src:
-                        for k in ("_src_Id_", "_src_id_", "src_id", "src", "source"):
-                            if res.get(k) not in (None, ""):
-                                src = str(res[k])
-                                break
-                    if not dst:
-                        for k in ("_dst_Id_", "_dst_id_", "dst_id", "dst", "dest", "destination"):
-                            if res.get(k) not in (None, ""):
-                                dst = str(res[k])
-                                break
+                    if res.get("_node_id_") not in (None, ""):
+                        parsed_wiu = str(res["_node_id_"]).strip()
+                    elif res.get("wiu_id") not in (None, ""):
+                        parsed_wiu = str(res["wiu_id"]).strip()
+                    elif res.get("addr") not in (None, ""):
+                        parsed_wiu = str(res["addr"]).strip()
+                    for k in ("_src_Id_", "_src_id_", "src_id", "src", "source"):
+                        if res.get(k) not in (None, ""):
+                            parsed_src = str(res[k]).strip()
+                            break
+                    for k in ("_dst_Id_", "_dst_id_", "dst_id", "dst", "dest", "destination"):
+                        if res.get(k) not in (None, ""):
+                            parsed_dst = str(res[k]).strip()
+                            break
             except Exception:
                 pass
+
+        # Prefer explicit Grabber decimal IDs (`*_dec`) and full-precision rule-parsed decimal IDs (`_node_id_`),
+        # falling back to Grabber 6-hex telemetry converted to decimal (e.g. '04F219' -> '324121').
+        explicit_dec = tel.get("wiu_id_dec") or tel.get("radio_id_dec") or tel.get("tid_dec") or ""
+        raw_tel_id = tel.get("wiu_id") or tel.get("radio_id") or tel.get("tid") or ""
+        if explicit_dec not in (None, ""):
+            wiu = self._to_decimal_display(explicit_dec, assume_hex_digits=False)
+        elif parsed_wiu:
+            wiu = self._to_decimal_display(parsed_wiu, assume_hex_digits=False)
+        else:
+            wiu = self._to_decimal_display(raw_tel_id, assume_hex_digits=False)
+
+        raw_src = parsed_src or tel.get("src_dec") or tel.get("src") or tel.get("src_id") or ""
+        raw_dst = parsed_dst or tel.get("dst_dec") or tel.get("dst") or tel.get("dst_id") or ""
+        src = self._to_decimal_display(raw_src, assume_hex_digits=False)
+        dst = self._to_decimal_display(raw_dst, assume_hex_digits=False)
 
         pkt_type = int(meta.get("type", 0) or 0)
         type_name = str(meta.get("type_name") or f"0x{pkt_type:02X}")
         cat = classify_blip_category(type_name, pkt_type)
         rr = self.lookup_railroad(wiu or src)
 
+        wiu_name = self.lookup_name(wiu)
+        src_name = self.lookup_name(src)
+        dst_name = self.lookup_name(dst)
+        ctc_key = meta.get("ctc_id") or meta.get("mcp_addr")
+        ctc_name = self.lookup_name(ctc_key) if ctc_key else ""
+
         if cat == "BELL":
             dcode = str(meta.get("dtmf_code") or meta.get("code") or "").strip()
             short_lbl = f"BELL '{dcode}'" if dcode else "BELL DTMF"
         elif cat == "EOT" and meta.get("unit_id") is not None:
+            uid_i = int(meta["unit_id"])
+            uid_nm = self.lookup_name(uid_i)
             psi = meta.get("pressure_psi", "?")
-            short_lbl = f"EOT #{int(meta['unit_id']):05d} {psi}PSI"
+            short_lbl = f"EOT {uid_nm} {psi}PSI" if uid_nm else f"EOT #{uid_i:05d} {psi}PSI"
         elif cat == "HOT" and meta.get("unit_id") is not None:
-            short_lbl = f"HOT #{int(meta['unit_id']):05d}"
+            uid_i = int(meta["unit_id"])
+            uid_nm = self.lookup_name(uid_i)
+            short_lbl = f"HOT {uid_nm}" if uid_nm else f"HOT #{uid_i:05d}"
         elif cat == "DPU":
             lid = meta.get("loco_id", meta.get("unit_id", ""))
+            lid_nm = self.lookup_name(lid) if lid != "" else ""
             thr = meta.get("throttle", "")
-            short_lbl = f"DPU #{lid} {thr}".strip()
+            short_lbl = f"DPU {lid_nm or f'#{lid}'} {thr}".strip()
         elif cat == "RLC":
             ocu = int(meta.get("unit_id", 0) or 0)
-            short_lbl = f"RLC 0x{ocu:04X}"
-        elif cat == "ATCS" and (meta.get("mcp_addr") or meta.get("ctc_id")):
-            st_n = str(meta.get("atcs_station") or "").strip()
+            ocu_nm = self.lookup_name(ocu)
+            short_lbl = f"RLC {ocu_nm}" if ocu_nm else f"RLC {ocu}"
+        elif cat == "ATCS" and ctc_key:
+            st_n = str(meta.get("atcs_station") or ctc_name or "").strip()
             toks = meta.get("ctc_tokens") or []
             tok_s = f" {','.join(toks[:3])}" if toks else ""
             if st_n:
-                short_lbl = f"ATCS {st_n[:10]}{tok_s}"
+                short_lbl = f"ATCS {st_n[:14]}{tok_s}"
             else:
-                short_lbl = f"ATCS {str(meta.get('ctc_id') or meta.get('mcp_addr'))[-6:]}{tok_s}"
+                short_lbl = f"ATCS {self._to_decimal_display(ctc_key) or str(ctc_key)[-6:]}{tok_s}"
         elif cat == "EMP":
             if src and dst:
-                short_lbl = f"EMP 0x{pkt_type:02X} {src}->{dst}"
+                short_lbl = f"EMP 0x{pkt_type:02X} {src_name or src}->{dst_name or dst}"
             elif wiu:
-                short_lbl = f"EMP 0x{pkt_type:02X} {wiu}"
+                short_lbl = f"EMP 0x{pkt_type:02X} {wiu_name or wiu}"
             else:
                 short_lbl = f"EMP 0x{pkt_type:02X}"
         elif src and dst:
-            short_lbl = f"{src}->{dst}"
+            short_lbl = f"{src_name or src}->{dst_name or dst}"
         elif wiu:
-            prefix = "BASE" if cat == "BASE" else ("TID" if tel.get("tid") else "WIU")
-            short_lbl = f"{prefix} {wiu}"
+            if wiu_name:
+                short_lbl = wiu_name
+            else:
+                prefix = "BASE" if cat == "BASE" else ("TID" if tel.get("tid") or tel.get("tid_dec") else "WIU")
+                short_lbl = f"{prefix} {wiu}"
         else:
             short_lbl = cat if cat != "OTHER" else type_name[:8]
 
@@ -872,8 +1025,11 @@ class PacketRuleEnricher:
             "category": cat,
             "color": PKT_TYPE_COLORS.get(cat, (235, 235, 120)),
             "wiu": str(wiu),
+            "wiu_name": wiu_name or ctc_name,
             "src": str(src),
+            "src_name": src_name,
             "dst": str(dst),
+            "dst_name": dst_name,
             "railroad": rr,
             "short_label": short_lbl,
             "parsed": parsed_extra,
@@ -941,8 +1097,11 @@ class PacketBlipSubscriber:
             "category": en["category"],
             "color": en["color"],
             "wiu": en["wiu"],
+            "wiu_name": en.get("wiu_name", ""),
             "src": en["src"],
+            "src_name": en.get("src_name", ""),
             "dst": en["dst"],
+            "dst_name": en.get("dst_name", ""),
             "railroad": en["railroad"],
             "short_label": en["short_label"],
             "telemetry": meta.get("telemetry") or {},
@@ -960,8 +1119,11 @@ class PacketBlipSubscriber:
                 scroll_s = str(meta.get("_scroll_ptc_") or en["short_label"])
                 self.last_aux_summary["vox"] = (t_m, scroll_s)
             if ch > 0:
-                st = self.channel_stats.setdefault(ch, {"times": collections.deque(maxlen=300), "last_rssi": rssi, "last_df": df_hz, "last_wiu": ""})
+                st = self.channel_stats.setdefault(ch, {"times": collections.deque(maxlen=300), "last_rssi": rssi, "last_df": df_hz, "last_wiu": "", "last_ts": t_m})
                 st["times"].append(t_m)
+                prev_ts = float(st.get("last_ts") or 0.0)
+                if t_m >= prev_ts:
+                    st["last_ts"] = t_m
                 st["last_rssi"] = rssi
                 st["last_df"] = df_hz
                 if en["wiu"]:
@@ -970,6 +1132,14 @@ class PacketBlipSubscriber:
     def get_blips_snapshot(self) -> List[Dict[str, Any]]:
         with self.lock:
             return list(self.blips)
+
+    def get_channel_last_decode_times(self) -> Dict[int, float]:
+        with self.lock:
+            return {
+                ch: float(st["last_ts"])
+                for ch, st in self.channel_stats.items()
+                if st.get("last_ts") is not None
+            }
 
     def get_channel_ppm_counts(self, now_mono: float, window_sec: float = 60.0) -> Dict[int, int]:
         out: Dict[int, int] = {}
@@ -1704,6 +1874,42 @@ COLOR_RED = (245, 65, 65)
 COLOR_BTN = (28, 38, 54)
 COLOR_BTN_ON = (36, 98, 142)
 COLOR_BTN_WARN = (185, 48, 48)
+COLOR_CH_ORANGE = (255, 118, 28)
+COLOR_CH_GRAY = (118, 126, 138)
+CHROMA_STALE_ORANGE_SEC = 60.0
+CHROMA_STALE_GRAY_SEC = 300.0
+
+
+def _lerp_rgb(c0: Tuple[int, ...], c1: Tuple[int, ...], t: float) -> Tuple[int, ...]:
+    tf = min(1.0, max(0.0, float(t)))
+    return tuple(int(round(a + (b - a) * tf)) for a, b in zip(c0, c1))
+
+
+def compute_channel_activity_colors(
+    is_locked: bool,
+    age_sec: float,
+    orange_after_sec: float = CHROMA_STALE_ORANGE_SEC,
+    gray_at_sec: float = CHROMA_STALE_GRAY_SEC,
+) -> Tuple[Tuple[int, int, int], Tuple[int, int, int], Tuple[int, int, int], Tuple[int, int, int, int], Tuple[int, int, int]]:
+    """
+    Returns (fg_rgb, bd_rgb, bg_rgb, band_rgba, grid_rgb) for a monitored/locked channel.
+    Turns orange if no packet has been decoded for >= orange_after_sec (60s) and fades
+    toward gray up to gray_at_sec based on time since last successful decode, even if locked.
+    """
+    age = max(0.0, float(age_sec))
+    if age < orange_after_sec:
+        if is_locked:
+            return (255, 195, 55), COLOR_ACCENT, (55, 50, 22), (255, 195, 55, 28), (62, 68, 52)
+        return COLOR_CYAN, COLOR_CYAN, (20, 56, 72), (45, 220, 255, 24), (40, 72, 92)
+
+    fade_span = max(1.0, float(gray_at_sec) - float(orange_after_sec))
+    t = min(1.0, max(0.0, (age - float(orange_after_sec)) / fade_span))
+    fg = _lerp_rgb(COLOR_CH_ORANGE, COLOR_CH_GRAY, t)
+    bd = _lerp_rgb(COLOR_CH_ORANGE, (95, 104, 116), t)
+    bg = _lerp_rgb((74, 34, 14), (28, 34, 44), t)
+    band_rgba = _lerp_rgb((255, 118, 28, 28), (118, 126, 138, 14), t)
+    grid = _lerp_rgb((78, 48, 32), (34, 42, 54), t)
+    return fg, bd, bg, band_rgba, grid
 
 
 class ApexBOSChromaApp:
@@ -1722,6 +1928,8 @@ class ApexBOSChromaApp:
         width: int = 1280,
         height: int = 760,
         band: Optional[str] = None,
+        window_mode: Optional[str] = None,
+        window_geometry_path: Optional[str] = None,
     ):
         import pygame
         self.pygame = pygame
@@ -1750,16 +1958,39 @@ class ApexBOSChromaApp:
         self._last_aux_probe: float = 0.0
         grab_cfg = self.config.get("grabber", {})
 
-        self.width = max(800, int(width))
-        self.height = max(520, int(height))
+        req_w = max(800, int(width))
+        req_h = max(520, int(height))
+        self.window_state = (
+            WindowStateManager(
+                "chroma",
+                default_width=req_w,
+                default_height=req_h,
+                min_width=800,
+                min_height=520,
+                config_path=self.config_path,
+                geometry_path=window_geometry_path,
+                window_mode=window_mode,
+            )
+            if WindowStateManager is not None
+            else None
+        )
+        if self.window_state is not None:
+            self.width, self.height = self.window_state.prepare_before_set_mode(pygame)
+        else:
+            self.width = req_w
+            self.height = req_h
         self.screen = pygame.display.set_mode((self.width, self.height), pygame.RESIZABLE)
+        if self.window_state is not None:
+            self.width, self.height = self.window_state.apply_after_set_mode(pygame, self.screen)
+            self.screen = pygame.display.get_surface() or self.screen
         pygame.display.set_caption(f"ApexBOSChroma — {self._band_profile['label']} Spectrum & Waterfall ({VERSION})")
 
         self.clock = pygame.time.Clock()
-        self.font_xs = pygame.font.SysFont("Consolas,DejaVu Sans Mono,monospace", 10)
-        self.font_sm = pygame.font.SysFont("Consolas,DejaVu Sans Mono,monospace", 11)
-        self.font_sm_bold = pygame.font.SysFont("Consolas,DejaVu Sans Mono,monospace", 11, bold=True)
-        self.font_md = pygame.font.SysFont("Consolas,DejaVu Sans Mono,monospace", 13, bold=True)
+        _sf = safe_sysfont if safe_sysfont is not None else (lambda pg, nm, sz, bold=False: pg.font.SysFont(nm, sz, bold=bold))
+        self.font_xs = _sf(pygame, "Consolas,DejaVu Sans Mono,monospace", 10)
+        self.font_sm = _sf(pygame, "Consolas,DejaVu Sans Mono,monospace", 11)
+        self.font_sm_bold = _sf(pygame, "Consolas,DejaVu Sans Mono,monospace", 11, bold=True)
+        self.font_md = _sf(pygame, "Consolas,DejaVu Sans Mono,monospace", 13, bold=True)
 
         # Core DSP engine
         self.engine = ChromaSpectrumEngine(fft_size=4096, max_rows=520)
@@ -1804,6 +2035,9 @@ class ApexBOSChromaApp:
         _, ex_ch_list, ex_locked = config_loader.parse_channels_with_locks(ex_chans_raw) if ex_chans_raw else ([], list(grab_cfg.get("channels") or [101, 102]), set(grab_cfg.get("locked_channels") or []))
         self.monitored_channels: Set[int] = set(int(c) for c in ex_ch_list)
         self.locked_channels: Set[int] = set(int(c) for c in ex_locked)
+        now_init_m = time.monotonic()
+        self._monitor_started_mono: float = now_init_m
+        self._channel_watch_start_mono: Dict[int, float] = {ch: now_init_m for ch in self.monitored_channels}
         self.ppm: int = int(grab_cfg.get("ppm", grab_cfg.get("frequency_correction", 0)) or 0)
         g_raw = grab_cfg.get("gain", 20.7)
         self.gain_db: float = float(g_raw) if str(g_raw).replace(".", "", 1).isdigit() else 0.0
@@ -1965,6 +2199,11 @@ class ApexBOSChromaApp:
                 self.set_toast(f"Auto-detected running demodulator(s): {', '.join(b.upper() for b in newly)}")
 
     def shutdown(self):
+        try:
+            if getattr(self, "window_state", None) is not None and getattr(self, "pygame", None) is not None:
+                self.window_state.save_state(self.pygame)
+        except Exception:
+            pass
         if self.grabber_client is not None:
             if self.wideband_active:
                 try:
@@ -1997,7 +2236,12 @@ class ApexBOSChromaApp:
         if "wideband" in d and d["wideband"] is not None:
             self.wideband_active = bool(d["wideband"])
         if "channels" in d and isinstance(d["channels"], (list, tuple)):
-            self.monitored_channels = {int(c) for c in d["channels"]}
+            new_mon = {int(c) for c in d["channels"]}
+            now_sync_m = time.monotonic()
+            for ch_n in new_mon:
+                if ch_n not in self._channel_watch_start_mono:
+                    self._channel_watch_start_mono[ch_n] = now_sync_m
+            self.monitored_channels = new_mon
         if "locked_channels" in d and isinstance(d["locked_channels"], (list, tuple)):
             self.locked_channels = {int(c) for c in d["locked_channels"]}
         if "worker_ports" in d and isinstance(d["worker_ports"], (list, tuple)) and d["worker_ports"]:
@@ -2491,8 +2735,29 @@ class ApexBOSChromaApp:
         new_max = max(new_min + 15.0, min(10.0, self.max_db + max_d))
         self.min_db, self.max_db = new_min, new_max
 
-    def _draw_spectrum_pane(self, spec_rect, axis_rect):
+    def _get_channel_visual_colors(
+        self,
+        ch: int,
+        now_mono: float,
+        last_decode_map: Optional[Dict[int, float]] = None,
+    ) -> Tuple[Tuple[int, int, int], Tuple[int, int, int], Tuple[int, int, int], Tuple[int, int, int, int], Tuple[int, int, int]]:
+        is_lock = ch in self.locked_channels
+        if last_decode_map is None:
+            last_decode_map = self.blip_sub.get_channel_last_decode_times()
+        last_ts = last_decode_map.get(ch)
+        if last_ts is not None:
+            ref_ts = float(last_ts)
+        else:
+            ref_ts = self._channel_watch_start_mono.setdefault(ch, float(getattr(self, "_monitor_started_mono", now_mono)))
+        age_sec = max(0.0, float(now_mono) - ref_ts)
+        return compute_channel_activity_colors(is_lock, age_sec)
+
+    def _draw_spectrum_pane(self, spec_rect, axis_rect, now_mono: Optional[float] = None, ch_last_dec: Optional[Dict[int, float]] = None):
         pygame = self.pygame
+        if now_mono is None:
+            now_mono = time.monotonic()
+        if ch_last_dec is None:
+            ch_last_dec = self.blip_sub.get_channel_last_decode_times()
         pygame.draw.rect(self.screen, (11, 16, 24), spec_rect)
 
         # Shade captured passband vs out-of-band edges
@@ -2519,7 +2784,7 @@ class ApexBOSChromaApp:
                 bx0 = int(self.freq_to_x(fc - half_bw_hz, spec_rect)) - spec_rect.x
                 bx1 = int(self.freq_to_x(fc + half_bw_hz, spec_rect)) - spec_rect.x
                 bw = max(2, bx1 - bx0)
-                col = (255, 195, 55, 28) if ch in self.locked_channels else (45, 220, 255, 24)
+                _, _, _, col, _ = self._get_channel_visual_colors(ch, now_mono, ch_last_dec)
                 pygame.draw.rect(band_surf, col, (bx0, 0, bw, spec_rect.height))
         else:
             for ch in self.monitored_channels:
@@ -2529,7 +2794,7 @@ class ApexBOSChromaApp:
                 bx0 = int(self.freq_to_x(fc - 12500, spec_rect)) - spec_rect.x
                 bx1 = int(self.freq_to_x(fc + 12500, spec_rect)) - spec_rect.x
                 bw = max(2, bx1 - bx0)
-                col = (255, 195, 55, 28) if ch in self.locked_channels else (45, 220, 255, 24)
+                _, _, _, col, _ = self._get_channel_visual_colors(ch, now_mono, ch_last_dec)
                 pygame.draw.rect(band_surf, col, (bx0, 0, bw, spec_rect.height))
         self.screen.blit(band_surf, spec_rect.topleft)
 
@@ -2549,7 +2814,7 @@ class ApexBOSChromaApp:
                     continue
                 cx = int(self.freq_to_x(fc, spec_rect))
                 if spec_rect.left <= cx <= spec_rect.right:
-                    gcol = (40, 72, 92) if ch in self.monitored_channels else (22, 31, 44)
+                    gcol = self._get_channel_visual_colors(ch, now_mono, ch_last_dec)[4] if ch in self.monitored_channels else (22, 31, 44)
                     pygame.draw.line(self.screen, gcol, (cx, spec_rect.top), (cx, spec_rect.bottom), 1)
         else:
             first_ch = max(PTC_CH_MIN, int(math.floor((self.view_f_min - PTC_BASE_HZ) / PTC_STEP_HZ)))
@@ -2561,7 +2826,7 @@ class ApexBOSChromaApp:
                     continue
                 cx = int(self.freq_to_x(itc_channel_frequency(ch), spec_rect))
                 if spec_rect.left <= cx <= spec_rect.right:
-                    gcol = (40, 72, 92) if ch in self.monitored_channels else (22, 31, 44)
+                    gcol = self._get_channel_visual_colors(ch, now_mono, ch_last_dec)[4] if ch in self.monitored_channels else (22, 31, 44)
                     pygame.draw.line(self.screen, gcol, (cx, spec_rect.top), (cx, spec_rect.bottom), 1)
 
         # Noise floor horizontal reference line
@@ -2609,8 +2874,10 @@ class ApexBOSChromaApp:
         nf_lbl = self.font_xs.render(f"NF:{self.engine.noise_floor_db:.0f}", True, (110, 150, 175))
         self.screen.blit(nf_lbl, (4, spec_rect.bottom - 14))
 
-    def _draw_channel_ruler(self, ruler_rect, now_mono: float):
+    def _draw_channel_ruler(self, ruler_rect, now_mono: float, ch_last_dec: Optional[Dict[int, float]] = None):
         pygame = self.pygame
+        if ch_last_dec is None:
+            ch_last_dec = self.blip_sub.get_channel_last_decode_times()
         self.channel_hit_rects.clear()
         pygame.draw.rect(self.screen, (18, 25, 36), ruler_rect)
         pygame.draw.line(self.screen, COLOR_BORDER, (ruler_rect.left, ruler_rect.top), (ruler_rect.right, ruler_rect.top), 1)
@@ -2644,10 +2911,11 @@ class ApexBOSChromaApp:
                 is_mon = ch in self.monitored_channels
                 is_lock = ch in self.locked_channels
                 if is_mon:
-                    bg = (55, 50, 22) if is_lock else (20, 56, 72)
-                    bd = COLOR_ACCENT if is_lock else COLOR_CYAN
+                    fg, bd, bg, _, _ = self._get_channel_visual_colors(ch, now_mono, ch_last_dec)
                     pygame.draw.rect(self.screen, bg, ch_rect)
                     pygame.draw.rect(self.screen, bd, ch_rect, 1)
+                else:
+                    fg, bd = COLOR_TEXT, COLOR_BORDER
 
                 # Activity mini-bar at top of channel slot (matches PTC Band)
                 cnt = ch_ppm.get(ch, 0)
@@ -2655,7 +2923,7 @@ class ApexBOSChromaApp:
                     bar_w = max(2, min(bw - 2, int(bw * min(1.0, cnt / 20.0))))
                     pygame.draw.rect(self.screen, COLOR_GREEN, (bx0 + 1, ruler_rect.top + 2, bar_w, 3))
 
-                pygame.draw.line(self.screen, COLOR_ACCENT if is_lock else (COLOR_CYAN if is_mon else COLOR_BORDER), (cx, ruler_rect.top), (cx, ruler_rect.top + 4), 1)
+                pygame.draw.line(self.screen, fg if is_mon else COLOR_BORDER, (cx, ruler_rect.top), (cx, ruler_rect.top + 4), 1)
 
                 # Line 1: channel number / mnemonic (mirrors PTC channel flag top line)
                 if min_px_gap >= 40.0:
@@ -2664,7 +2932,7 @@ class ApexBOSChromaApp:
                     tag = f"{short_name}." if is_lock else short_name
                 else:
                     tag = f"{ch}." if is_lock else str(ch)
-                col = COLOR_ACCENT if is_lock else (COLOR_CYAN if is_mon else COLOR_TEXT)
+                col = fg
                 ts = self.font_xs.render(tag, True, col)
                 lx = cx - ts.get_width() // 2
                 if lx >= last_lbl_right + 2:
@@ -2699,10 +2967,11 @@ class ApexBOSChromaApp:
             is_mon = ch in self.monitored_channels
             is_lock = ch in self.locked_channels
             if is_mon:
-                bg = (55, 50, 22) if is_lock else (20, 56, 72)
-                bd = COLOR_ACCENT if is_lock else COLOR_CYAN
+                fg, bd, bg, _, _ = self._get_channel_visual_colors(ch, now_mono, ch_last_dec)
                 pygame.draw.rect(self.screen, bg, ch_rect)
                 pygame.draw.rect(self.screen, bd, ch_rect, 1)
+            else:
+                fg = COLOR_TEXT_DIM
 
             # Activity mini-bar at top of channel slot
             cnt = ch_ppm.get(ch, 0)
@@ -2713,15 +2982,16 @@ class ApexBOSChromaApp:
             pygame.draw.line(self.screen, COLOR_BORDER, (cx, ruler_rect.top), (cx, ruler_rect.top + 4), 1)
             if (ch % lbl_step == 0) or (is_mon and px_per_ch >= 14):
                 tag = f"{ch}." if is_lock else str(ch)
-                col = COLOR_ACCENT if is_lock else (COLOR_CYAN if is_mon else COLOR_TEXT_DIM)
-                ts = self.font_xs.render(tag, True, col)
+                ts = self.font_xs.render(tag, True, fg)
                 self.screen.blit(ts, (cx - ts.get_width() // 2, ruler_rect.top + 6))
                 if px_per_ch >= 68:
                     fs = self.font_xs.render(f"{fc/1e6:.4f}", True, COLOR_TEXT_DIM)
                     self.screen.blit(fs, (cx - fs.get_width() // 2, ruler_rect.top + 16))
 
-    def _draw_waterfall_and_blips(self, wf_rect, now_mono: float):
+    def _draw_waterfall_and_blips(self, wf_rect, now_mono: float, ch_last_dec: Optional[Dict[int, float]] = None):
         pygame = self.pygame
+        if ch_last_dec is None:
+            ch_last_dec = self.blip_sub.get_channel_last_decode_times()
         self.blip_hit_rects.clear()
         lut = COLOR_PALETTES[PALETTE_NAMES[self.palette_idx]]
 
@@ -2750,7 +3020,7 @@ class ApexBOSChromaApp:
             if fc < self.view_f_min or fc > self.view_f_max:
                 continue
             cx = int(self.freq_to_x(fc, wf_rect))
-            col = (255, 195, 55) if ch in self.locked_channels else (45, 220, 255)
+            col = self._get_channel_visual_colors(ch, now_mono, ch_last_dec)[0]
             pygame.draw.line(self.screen, col, (cx, wf_rect.top), (cx, wf_rect.top + 6), 2)
 
         # Flowing Packet Blips locked directly to waterfall row timestamps (zero depth jitter)
@@ -2839,10 +3109,14 @@ class ApexBOSChromaApp:
             id_parts = []
             if inspect_b["railroad"]:
                 id_parts.append(f"RR: {inspect_b['railroad']}")
+            if inspect_b.get("wiu_name"):
+                id_parts.append(f"Name: {inspect_b['wiu_name']}")
             if inspect_b["wiu"]:
-                id_parts.append(f"WIU/ID: {inspect_b['wiu']}")
+                id_parts.append(f"ID: {inspect_b['wiu']}")
             if inspect_b["src"] or inspect_b["dst"]:
-                id_parts.append(f"Route: {inspect_b['src'] or '?'} -> {inspect_b['dst'] or '?'}")
+                s_disp = f"{inspect_b['src_name']} ({inspect_b['src']})" if inspect_b.get("src_name") and inspect_b["src"] else (inspect_b.get("src_name") or inspect_b["src"] or "?")
+                d_disp = f"{inspect_b['dst_name']} ({inspect_b['dst']})" if inspect_b.get("dst_name") and inspect_b["dst"] else (inspect_b.get("dst_name") or inspect_b["dst"] or "?")
+                id_parts.append(f"Route: {s_disp} -> {d_disp}")
             id_parts.append(f"SyncErr: {inspect_b['sync_errors']} | Len: {inspect_b['length']}B")
             lines.append(" | ".join(id_parts))
             if inspect_b["hex"]:
@@ -2911,17 +3185,25 @@ class ApexBOSChromaApp:
     def draw(self):
         self.screen.fill(COLOR_BG)
         now_m = time.monotonic()
+        ch_last_dec = self.blip_sub.get_channel_last_decode_times()
         top_h, footer_h, spec_rect, ruler_rect, wf_rect, axis_rect = self._layout_rects()
         self._draw_toolbar(top_h)
-        self._draw_spectrum_pane(spec_rect, axis_rect)
-        self._draw_channel_ruler(ruler_rect, now_m)
-        self._draw_waterfall_and_blips(wf_rect, now_m)
+        self._draw_spectrum_pane(spec_rect, axis_rect, now_mono=now_m, ch_last_dec=ch_last_dec)
+        self._draw_channel_ruler(ruler_rect, now_m, ch_last_dec=ch_last_dec)
+        self._draw_waterfall_and_blips(wf_rect, now_m, ch_last_dec=ch_last_dec)
         self._draw_crosshair_and_inspector(spec_rect, ruler_rect, wf_rect)
         self._draw_footer(footer_h, spec_rect, wf_rect)
 
     # ----- Event Handling -----
     def handle_event(self, event) -> bool:
         pygame = self.pygame
+        win_mgr = getattr(self, "window_state", None)
+        if win_mgr is not None:
+            win_res = win_mgr.handle_event(pygame, event)
+            if win_res is not None:
+                self.width, self.height = win_res
+                self.screen = pygame.display.get_surface() or self.screen
+                return True
         _, _, spec_rect, ruler_rect, wf_rect, axis_rect = self._layout_rects()
 
         if event.type == pygame.QUIT:
@@ -2929,7 +3211,7 @@ class ApexBOSChromaApp:
         elif event.type == pygame.VIDEORESIZE:
             self.width = max(800, event.w)
             self.height = max(520, event.h)
-            self.screen = pygame.display.set_mode((self.width, self.height), pygame.RESIZABLE)
+            self.screen = pygame.display.get_surface() or self.screen
         elif event.type == pygame.KEYDOWN:
             if event.key == pygame.K_ESCAPE:
                 if self.selected_blip is not None:

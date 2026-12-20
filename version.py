@@ -5,6 +5,6 @@ All user-facing applications and engine modules import and display
 their version from this single module.
 """
 
-VERSION = "v26.1210.03"
+VERSION = "v26.1220.17"
 __version__ = VERSION
 VERSION_NUMBER = VERSION.lstrip("vV")

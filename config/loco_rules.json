@@ -8,9 +8,22 @@
         "name": "_size_"
     },
     {
-        "type": "u8",
+        "type": "int_bits",
+        "name": "_msb_type_",
+        "length": 4,
+        "format": "i",
+        "expected_in": [5, 7]
+    },
+    {
+        "type": "int_bits",
+        "name": "_lsb_type_",
+        "length": 4,
+        "format": "i"
+    },
+    {
+        "type": "calc",
         "name": "_type_",
-        "expected": 112,
+        "expression": "(_msb_type_ << 4) + _lsb_type_",
         "format": "X"
     },
     {
@@ -62,7 +75,8 @@
         "name": "_emp_size_"
     },
     {
-        "type": "skip",
+        "type": "string",
+        "name": "_pre_addr_",
         "length": 7
     },
     {
@@ -72,13 +86,18 @@
     },
     {
         "type": "calc",
-        "name": "_loco_idx_",
-        "expression": "_addr_.find('l.')"
+        "name": "_scan_addr_",
+        "expression": "_addr_ if extract_loco_id(_addr_, 1) else (_pre_addr_ + '\\x00' + _addr_)"
+    },
+    {
+        "type": "calc",
+        "name": "_loco_",
+        "expression": "extract_loco_id(_scan_addr_, 1)"
     },
     {
         "type": "calc",
         "name": "isLoco",
-        "expression": "int(_loco_idx_ >= 0)",
+        "expression": "int(len(_loco_) > 0)",
         "expected": 1
     },
     {
@@ -88,18 +107,13 @@
     },
     {
         "type": "calc",
+        "name": "_loco_idx_",
+        "expression": "_scan_addr_.lower().find('l.')"
+    },
+    {
+        "type": "calc",
         "name": "_loco_raw_",
-        "expression": "_addr_[_loco_idx_:].split('\\x00',1)[0]"
-    },
-    {
-        "type": "calc",
-        "name": "_loco_md_",
-        "expression": "_loco_raw_.split('.')[2]"
-    },
-    {
-        "type": "calc",
-        "name": "_loco_",
-        "expression": "_loco_md_.split('+',1)[0].upper() + _loco_md_.split('+',1)[1]"
+        "expression": "extract_loco_raw(_scan_addr_, 1)"
     },
     {
         "type": "printf",

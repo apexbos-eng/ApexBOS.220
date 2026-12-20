@@ -242,6 +242,18 @@ DEPENDENCY_GROUPS: Tuple[Tuple[str, str, Tuple[str, ...], str], ...] = (
         ("engine.parsers", "spy.rules"),
         "Signal decoding rule files shared by Dispatcher Engine and ApexBOSSpy.",
     ),
+    (
+        "window_mode",
+        "GUI Startup Window Mode",
+        ("viewer.window_mode", "creator.window_mode", "chroma.window_mode"),
+        "Startup window placement for GUI apps ('maximized', 'suggested', or 'last').",
+    ),
+    (
+        "enable_why",
+        "Enable Inference Why? Diagnostics",
+        ("engine.enable_why", "viewer.enable_why"),
+        "Enable live train-inference 'Why?' overlay, audit log, and engine diagnostic payload (disabled by default).",
+    ),
 )
 
 
@@ -529,6 +541,10 @@ FIELD_TYPE_SPECS: Dict[str, Dict[str, Any]] = {
         "max": 300.0,
         "help": "Interval in seconds between Dispatcher Engine train-tracking updates.",
     },
+    "engine.enable_why": {
+        "kind": "bool",
+        "help": "Enable train-inference 'Why?' diagnostic tracking and broadcast payload (default: false).",
+    },
     "engine.emp_tracking_enabled": {
         "kind": "bool",
         "help": "Enable EMP message tracking and panel telemetry in Engine.",
@@ -565,6 +581,33 @@ FIELD_TYPE_SPECS: Dict[str, Dict[str, Any]] = {
     "engine.emp_blue_alert_msg_ids": {
         "kind": "str_list",
         "help": "JSON list of EMP IDs highlighted in blue & pinned until user deletes them.",
+    },
+    "engine.special_locos_file": {
+        "kind": "str",
+        "non_empty": True,
+        "help": "Path to JSON watchlist of special locomotives to track across CTC, Radio, EMP, DPU, and EOT.",
+    },
+    "engine.special_locos_track_in_boards": {
+        "kind": "bool",
+        "help": "Track/highlight special locos in Train Board / EMP Panel even if no Special Locos Panel is in the layout.",
+    },
+    "engine.special_locos_max_packets": {
+        "kind": "int",
+        "min": 0,
+        "max": 50000,
+        "help": "Max packet sightings retained per special locomotive (0 = unlimited by count; bound by retention time only).",
+    },
+    "engine.special_locos_max_locations": {
+        "kind": "int",
+        "min": 5,
+        "max": 200,
+        "help": "Max recent location breadcrumbs retained per special locomotive (oldest dropped first).",
+    },
+    "engine.special_locos_history_retention_sec": {
+        "kind": "float",
+        "min": 30.0,
+        "max": 604800.0,
+        "help": "Seconds before older special locomotive packet/location history entries expire (default 10800 = 3 hours; 0=disable age pruning).",
     },
     "engine.parsers": {
         "kind": "str_list",
@@ -655,6 +698,15 @@ FIELD_TYPE_SPECS: Dict[str, Dict[str, Any]] = {
         "non_empty": True,
         "help": "Node identity string used by Viewer.",
     },
+    "viewer.window_mode": {
+        "kind": "enum",
+        "choices": ("maximized", "suggested", "last"),
+        "help": "Startup window state for Viewer: 'maximized' (default), 'suggested' (built-in default size), or 'last' (restore last size, position & maximized state).",
+    },
+    "viewer.enable_why": {
+        "kind": "bool",
+        "help": "Show 'Why?(I)' train-inference overlay, audit drawer, and tooltip diagnostics (default: false).",
+    },
     "creator.db_path": {
         "kind": "str",
         "non_empty": True,
@@ -664,6 +716,16 @@ FIELD_TYPE_SPECS: Dict[str, Dict[str, Any]] = {
         "kind": "str",
         "non_empty": True,
         "help": "Default layout JSON opened/saved in ApexBOSCreator.",
+    },
+    "creator.window_mode": {
+        "kind": "enum",
+        "choices": ("maximized", "suggested", "last"),
+        "help": "Startup window state for Creator: 'maximized' (default), 'suggested' (built-in default size), or 'last' (restore last size, position & maximized state).",
+    },
+    "chroma.window_mode": {
+        "kind": "enum",
+        "choices": ("maximized", "suggested", "last"),
+        "help": "Startup window state for ApexBOSChroma: 'maximized' (default), 'suggested' (built-in default size), or 'last' (restore last size, position & maximized state).",
     },
     "creator.banc_host": {
         "kind": "host",
@@ -1700,6 +1762,7 @@ def _prompt_modal_line(
     p = pairs or _init_colors()
     buf = list(initial)
     cur = len(buf)
+    select_all = False
     while True:
         h, w = stdscr.getmaxyx()
         box_w = min(max(48, len(title) + 12), w - 4)
@@ -1721,8 +1784,13 @@ def _prompt_modal_line(
         txt = "".join(buf)
         scroll = max(0, cur - avail + 1)
         shown = txt[scroll:scroll + avail]
-        _safe_addnstr(win, 3, 4, shown.ljust(avail), avail, p.get("input_box", curses.A_REVERSE))
-        _safe_addnstr(win, 5, 2, "[Enter] Confirm   [Esc] Cancel", box_w - 4, p.get("modal", curses.A_NORMAL))
+        box_attr = p.get("input_box", curses.A_REVERSE)
+        if select_all and shown:
+            _safe_addnstr(win, 3, 4, " " * avail, avail, box_attr)
+            _safe_addnstr(win, 3, 4, shown, len(shown), box_attr | curses.A_BOLD)
+        else:
+            _safe_addnstr(win, 3, 4, shown.ljust(avail), avail, box_attr)
+        _safe_addnstr(win, 5, 2, "[Enter] Confirm  [Ctrl+A] Select All  [Esc] Cancel", box_w - 4, p.get("modal", curses.A_NORMAL))
         try:
             win.move(3, 4 + max(0, min(cur - scroll, avail)))
         except Exception:
@@ -1734,24 +1802,48 @@ def _prompt_modal_line(
             return None
         if _is_enter_key(ch):
             return "".join(buf)
-        if ch in (curses.KEY_BACKSPACE, "\b", "\x7f", 8, 127):
-            if cur > 0:
+        if ch in ("\x01", 1):
+            select_all = bool(buf)
+            cur = len(buf)
+        elif ch in ("\x15", 21):
+            buf = []
+            cur = 0
+            select_all = False
+        elif ch in (curses.KEY_BACKSPACE, "\b", "\x7f", 8, 127):
+            if select_all:
+                buf = []
+                cur = 0
+                select_all = False
+            elif cur > 0:
                 del buf[cur - 1]
                 cur -= 1
         elif ch == curses.KEY_DC:
-            if cur < len(buf):
+            if select_all:
+                buf = []
+                cur = 0
+                select_all = False
+            elif cur < len(buf):
                 del buf[cur]
         elif ch == curses.KEY_LEFT:
+            select_all = False
             cur = max(0, cur - 1)
         elif ch == curses.KEY_RIGHT:
+            select_all = False
             cur = min(len(buf), cur + 1)
         elif ch == curses.KEY_HOME:
+            select_all = False
             cur = 0
         elif ch == curses.KEY_END:
+            select_all = False
             cur = len(buf)
         elif isinstance(ch, str) and len(ch) == 1 and ch.isprintable():
-            buf.insert(cur, ch)
-            cur += 1
+            if select_all:
+                buf = [ch]
+                cur = 1
+                select_all = False
+            else:
+                buf.insert(cur, ch)
+                cur += 1
 
 
 def _prompt_modal_confirm(

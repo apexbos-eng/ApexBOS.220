@@ -132,6 +132,11 @@ DEFAULT_CONFIG = {
         "train_logic_interval_sec": 7.0,
         "time_scale": 360.0,
         "dedup_ttl": 0.4,
+        "special_locos_file": "config/special_locos.json",
+        "special_locos_track_in_boards": False,
+        "special_locos_max_packets": 0,
+        "special_locos_max_locations": 25,
+        "special_locos_history_retention_sec": 10800.0,
         **get_default_emp_engine_config(),
         "parsers": [
             "x33_rule.json",
@@ -218,12 +223,16 @@ class PacketStats:
         self.banc_total += count
         for _ in range(count):
             self.banc_times.append(now)
+        if len(self.banc_times) > 4096:
+            self._clean(self.banc_times, now)
 
     def add_mcast(self, count: int = 1):
         now = time.time()
         self.mcast_total += count
         for _ in range(count):
             self.mcast_times.append(now)
+        if len(self.mcast_times) > 4096:
+            self._clean(self.mcast_times, now)
 
     def add_decoded(self, count: int = 1):
         self.decoded_total += count
@@ -334,6 +343,7 @@ class DispatcherHostMonitor:
         self._banc_task = None
         self._mcast_task = None
         self._banc_reset_needed = False
+        self._shutting_down = False
 
         self.banc_host = connections.get("banc_host", "none")
         self.banc_port = connections.get("banc_port", 23009)
@@ -341,6 +351,7 @@ class DispatcherHostMonitor:
 
         self.active_file = self._resolve_layout_path(layout_file, config_path=config.get("config_path"))
         self.messages: deque = deque(maxlen=200)
+        self._startup_ui_ready: bool = False
         self._last_collision_msgs: set = set()
         self.last_seen_banc_time: float = 0.0
         self.banc_pacing_queue: Optional[asyncio.Queue] = None
@@ -362,12 +373,21 @@ class DispatcherHostMonitor:
         engine_cfg["layout_server_port"] = layout_port
         engine_cfg["config_path"] = config.get("config_path")
         engine_cfg["quiet"] = (self.stdscr is not None)
-        engine_cfg["log_fn"] = self.log_message if self.stdscr is not None else None
+        import weakref as _weakref
+        self_ref = _weakref.ref(self)
+
+        def _weak_log(lvl, msg):
+            inst = self_ref()
+            if inst is not None:
+                inst.log_message(lvl, msg)
+
+        engine_cfg["log_fn"] = _weak_log
         if dedup_ttl is not None:
             engine_cfg["dedup_ttl"] = dedup_ttl
         if unicast_clients:
             engine_cfg["unicast_clients"] = unicast_clients
 
+        self.log_message("INFO", f"Starting ApexBOS.220 Dispatcher Engine ({VERSION})...")
         self.engine = DispatcherEngine(
             config=engine_cfg,
             layout_filepath=self.active_file if not self.banc_layout_name else None,
@@ -407,6 +427,17 @@ class DispatcherHostMonitor:
             self.log_message("WARN", f"Layout file '{self.active_file}' not found on disk (serving empty layout)")
         if not self.engine.parsers:
             self.log_message("WARN", "No valid packet parser rule files found! Check 'parsers' in config.")
+
+    def shutdown(self):
+        """Stops the monitor's DispatcherEngine and releases sockets and server threads."""
+        eng = getattr(self, "engine", None)
+        if eng is not None:
+            try:
+                eng.shutdown()
+            except Exception:
+                pass
+
+    close = shutdown
 
     def _get_connections(self) -> dict:
         eng = self.config.get("engine", {}) if isinstance(self.config.get("engine"), dict) else {}
@@ -527,6 +558,10 @@ class DispatcherHostMonitor:
         if target in ("banc", "both") and old_source == "mcast":
             self._banc_reset_needed = True
             self.ensure_banc_listener_running()
+        elif target in ("banc", "both"):
+            self.ensure_banc_listener_running()
+        if target in ("mcast", "both"):
+            self.ensure_mcast_listener_running()
 
         self.log_message("ALERT", f"Packet source switched: {old_source.upper()} -> {target.upper()}")
         return True
@@ -546,13 +581,30 @@ class DispatcherHostMonitor:
         self.set_packet_source(nxt)
         return self.packet_source
 
-    def ensure_banc_listener_running(self):
-        if not self.is_banc_valid():
+    def ensure_mcast_listener_running(self):
+        if getattr(self, "_shutting_down", False) or not self.is_multicast_valid():
             return
         try:
             loop = asyncio.get_running_loop()
-        except RuntimeError:
-            loop = None
+        except (RuntimeError, AttributeError):
+            try:
+                loop = asyncio.get_event_loop()
+            except Exception:
+                loop = None
+        if loop is not None and loop.is_running():
+            if self._mcast_task is None or self._mcast_task.done():
+                self._mcast_task = loop.create_task(mcast_listener(self, self.config))
+
+    def ensure_banc_listener_running(self):
+        if getattr(self, "_shutting_down", False) or not self.is_banc_valid():
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except (RuntimeError, AttributeError):
+            try:
+                loop = asyncio.get_event_loop()
+            except Exception:
+                loop = None
         if loop is not None and loop.is_running():
             if self._banc_task is None or self._banc_task.done():
                 self._banc_task = loop.create_task(banc_listener(self, self.config))
@@ -747,12 +799,33 @@ class DispatcherHostMonitor:
 
         return os.path.abspath(os.path.join(script_dir, layout_file))
 
+    def _draw_startup_progress(self):
+        if self.stdscr is None:
+            return
+        try:
+            self.stdscr.erase()
+            max_y, max_x = self.stdscr.getmaxyx()
+            if max_y > 1 and max_x > 4:
+                hdr = f"ApexBOS.220 Dispatcher Engine ({VERSION}) - Initializing..."
+                self.stdscr.addnstr(0, 0, hdr, max_x - 1)
+                self.stdscr.addnstr(1, 0, "-" * min(max_x - 1, len(hdr)), max_x - 1)
+                avail_rows = max(0, max_y - 3)
+                recent = list(self.messages)[:avail_rows][::-1]
+                for idx, (ts, lvl, txt) in enumerate(recent):
+                    line = f"[{ts}] [{lvl:<5}] {txt}"
+                    self.stdscr.addnstr(2 + idx, 0, line, max_x - 1)
+            self.stdscr.refresh()
+        except Exception:
+            pass
+
     def log_message(self, level: str, text: str):
         ts = time.strftime("%H:%M:%S")
         entry = (ts, level.upper(), text)
         self.messages.appendleft(entry)
         if self.stdscr is None:
             print(f"[{ts}] [{level.upper():<5}] {text}", flush=True)
+        elif not getattr(self, "_startup_ui_ready", True):
+            self._draw_startup_progress()
 
     def reload_layout(self):
         # Always follow the layout currently loaded in DispatcherEngine (which may have been
@@ -801,6 +874,10 @@ class DispatcherHostMonitor:
                 self.log_message("ERROR", f"Failed to reload layout '{resolved}': {exc}")
         else:
             self.log_message("WARN", f"Cannot reload layout: file '{resolved}' does not exist")
+        if getattr(self, "packet_source", "mcast") in ("mcast", "both"):
+            self.ensure_mcast_listener_running()
+        if getattr(self, "packet_source", "mcast") in ("banc", "both"):
+            self.ensure_banc_listener_running()
 
     def reload_parsers(self):
         try:
@@ -1011,6 +1088,7 @@ class DispatcherHostMonitor:
     def draw(self):
         if self.stdscr is None:
             return
+        self._startup_ui_ready = True
         if not self._initial_cleared:
             self.stdscr.clear()
             self._initial_cleared = True
@@ -1539,32 +1617,70 @@ async def mcast_listener(monitor: DispatcherHostMonitor, config: dict):
         monitor.log_message("ERROR", f"Multicast group enforcement error on Windows: {exc}")
         return
 
-    if getattr(monitor, "packet_source", "mcast") == "banc":
-        monitor.log_message("INFO", f"Multicast standby on UDP {group}:{port} (Banc configured as active packet source)")
-    else:
-        monitor.log_message("INFO", f"Listening for raw ApexBOSFlux packets on UDP Multicast {group}:{port}")
-
-    client = mosfet_client.MulticastClient(group=group, port=int(port))
+    standby_logged = False
+    last_err_log = 0.0
     try:
-        if hasattr(client, "listen_batches"):
-            async for batch in client.listen_batches(max_batch=128):
-                if getattr(monitor, "packet_source", "mcast") not in ("mcast", "both"):
-                    continue
-                for raw_data, addr in batch:
-                    raw_data, meta = _parse_mcast_prefix(raw_data)
-                    _ingest_packet_with_defer(monitor, raw_data, source="MCAST", meta=meta, defer_broadcast=True)
-                _flush_monitor_broadcast(monitor)
-        else:
-            async for raw_data, addr in client.listen():
-                if getattr(monitor, "packet_source", "mcast") not in ("mcast", "both"):
-                    continue
-                raw_data, meta = _parse_mcast_prefix(raw_data)
-                _ingest_packet_with_defer(monitor, raw_data, source="MCAST", meta=meta, defer_broadcast=True)
-                _flush_monitor_broadcast(monitor)
+        while not getattr(monitor, "_shutting_down", False):
+            # In pure Banc mode, sleep cleanly instead of waking asyncio on discarded datagrams;
+            # on switching back to MCAST/BOTH, open a fresh socket + IGMP join immediately.
+            if getattr(monitor, "packet_source", "mcast") not in ("mcast", "both"):
+                if not standby_logged:
+                    monitor.log_message("INFO", f"Multicast standby on UDP {group}:{port} (Banc configured as active packet source)")
+                    standby_logged = True
+                await asyncio.sleep(0.25)
+                continue
+
+            standby_logged = False
+            monitor.log_message("INFO", f"Listening for raw ApexBOSFlux packets on UDP Multicast {group}:{port}")
+            client = mosfet_client.MulticastClient(group=group, port=int(port))
+            try:
+                if hasattr(client, "listen_batches"):
+                    async for batch in client.listen_batches(max_batch=128):
+                        if getattr(monitor, "_shutting_down", False):
+                            return
+                        if getattr(monitor, "packet_source", "mcast") not in ("mcast", "both"):
+                            break
+                        for raw_data, addr in batch:
+                            try:
+                                raw_data, meta = _parse_mcast_prefix(raw_data)
+                                _ingest_packet_with_defer(monitor, raw_data, source="MCAST", meta=meta, defer_broadcast=True)
+                            except Exception as pkt_exc:
+                                now_e = time.time()
+                                if now_e - last_err_log >= 15.0:
+                                    last_err_log = now_e
+                                    monitor.log_message("WARN", f"Multicast packet parse/ingest warning: {pkt_exc}")
+                        try:
+                            _flush_monitor_broadcast(monitor)
+                        except Exception as flush_exc:
+                            now_e = time.time()
+                            if now_e - last_err_log >= 15.0:
+                                last_err_log = now_e
+                                monitor.log_message("WARN", f"Multicast broadcast flush warning: {flush_exc}")
+                else:
+                    async for raw_data, addr in client.listen():
+                        if getattr(monitor, "_shutting_down", False):
+                            return
+                        if getattr(monitor, "packet_source", "mcast") not in ("mcast", "both"):
+                            break
+                        try:
+                            raw_data, meta = _parse_mcast_prefix(raw_data)
+                            _ingest_packet_with_defer(monitor, raw_data, source="MCAST", meta=meta, defer_broadcast=True)
+                            _flush_monitor_broadcast(monitor)
+                        except Exception as pkt_exc:
+                            now_e = time.time()
+                            if now_e - last_err_log >= 15.0:
+                                last_err_log = now_e
+                                monitor.log_message("WARN", f"Multicast packet ingest warning: {pkt_exc}")
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                now_e = time.time()
+                if now_e - last_err_log >= 15.0:
+                    last_err_log = now_e
+                    monitor.log_message("WARN", f"Multicast listener reconnecting after error ({group}:{port}): {exc}")
+                await asyncio.sleep(1.0)
     except asyncio.CancelledError:
         pass
-    except Exception as exc:
-        monitor.log_message("ERROR", f"Multicast listener stopped with error: {exc}")
 
 
 def _ingest_packet_with_defer(monitor: Any, raw_data: bytes, source: str, meta: Optional[dict] = None, defer_broadcast: bool = False):
@@ -1603,14 +1719,19 @@ async def aux_zmq_listener(monitor: DispatcherHostMonitor, config: dict, probe_i
         ("BELL", "ApexBOSVox", int(vox_cfg.get("zmq_port", 18401))),
     ]
 
+    def _open_aux_sub():
+        s = ctx.socket(zmq.SUB)
+        s.setsockopt(zmq.SUBSCRIBE, b"")
+        config_loader.configure_zmq_socket_keepalive(s, zmq_mod=zmq)
+        return s
+
     ctx = zmq.Context.instance()
-    sock = ctx.socket(zmq.SUB)
-    sock.setsockopt(zmq.SUBSCRIBE, b"")
-    sock.setsockopt(zmq.LINGER, 0)
-    sock.setsockopt(zmq.TCP_KEEPALIVE, 1)
+    sock = _open_aux_sub()
 
     connected: Dict[str, str] = {}
     last_probe = 0.0
+    last_rx_mono = time.monotonic()
+    idle_recycle_sec = 300.0
     try:
         while True:
             # In pure Banc mode, ATCS and EOT/HOT/DPU/RLC arrive via Banc alongside PTC
@@ -1618,6 +1739,16 @@ async def aux_zmq_listener(monitor: DispatcherHostMonitor, config: dict, probe_i
                 await asyncio.sleep(0.5)
                 continue
             now_m = time.monotonic()
+            if connected and (now_m - last_rx_mono) >= idle_recycle_sec:
+                # Refresh long-idle aux ZMQ SUB pipes cleanly before any OS/NAT stall
+                try:
+                    sock.close(linger=0)
+                except Exception:
+                    pass
+                sock = _open_aux_sub()
+                connected.clear()
+                last_probe = 0.0
+                last_rx_mono = now_m
             if (now_m - last_probe) >= probe_interval:
                 last_probe = now_m
                 for tag, label, port in targets:
@@ -1643,6 +1774,7 @@ async def aux_zmq_listener(monitor: DispatcherHostMonitor, config: dict, probe_i
                         break
                     if not frames:
                         break
+                    last_rx_mono = now_m
                     drained += 1
                     first = frames[0]
                     meta: Dict[str, Any] = {}
@@ -1666,10 +1798,16 @@ async def aux_zmq_listener(monitor: DispatcherHostMonitor, config: dict, probe_i
                             )
                         )
                     )
-                    _ingest_packet_with_defer(monitor, first, source=src_tag, meta=meta or None, defer_broadcast=True)
+                    try:
+                        _ingest_packet_with_defer(monitor, first, source=src_tag, meta=meta or None, defer_broadcast=True)
+                    except Exception:
+                        pass
 
             if drained > 0:
-                _flush_monitor_broadcast(monitor)
+                try:
+                    _flush_monitor_broadcast(monitor)
+                except Exception:
+                    pass
 
             if not connected:
                 await asyncio.sleep(0.25)
@@ -1861,7 +1999,10 @@ async def banc_pacer_worker(
                     pacing_queue.task_done()
 
                 flush_iv = 0.0 if (stop_requested or pacing_queue.empty()) else None
-                _flush_monitor_broadcast(monitor, min_interval_sec=flush_iv)
+                try:
+                    _flush_monitor_broadcast(monitor, min_interval_sec=flush_iv)
+                except Exception as exc:
+                    monitor.log_message("WARN", f"Error flushing paced Banc broadcast: {exc}")
                 await asyncio.sleep(0)
                 continue
 
@@ -1886,16 +2027,22 @@ async def banc_pacer_worker(
                 else:
                     elapsed_real = now - last_ingest_time
 
-                delay = pacer.calculate_delay(
-                    curr_timestamp=row_t,
-                    prev_timestamp=prev_timestamp,
-                    elapsed_real=elapsed_real,
-                    queue_backlog=backlog,
-                    is_startup=False,
-                )
+                try:
+                    delay = pacer.calculate_delay(
+                        curr_timestamp=row_t,
+                        prev_timestamp=prev_timestamp,
+                        elapsed_real=elapsed_real,
+                        queue_backlog=backlog,
+                        is_startup=False,
+                    )
+                except Exception:
+                    delay = 0.0
 
             if delay > 0.002:
-                _flush_monitor_broadcast(monitor, min_interval_sec=0.0)
+                try:
+                    _flush_monitor_broadcast(monitor, min_interval_sec=0.0)
+                except Exception:
+                    pass
                 await asyncio.sleep(delay)
 
             defer_now = backlog > 0 or (is_startup and pacer.startup_burst)
@@ -1905,7 +2052,10 @@ async def banc_pacer_worker(
                 monitor.log_message("ERROR", f"Error ingesting paced Banc packet: {exc}")
 
             if defer_now and pacing_queue.empty():
-                _flush_monitor_broadcast(monitor, min_interval_sec=0.0)
+                try:
+                    _flush_monitor_broadcast(monitor, min_interval_sec=0.0)
+                except Exception as exc:
+                    monitor.log_message("WARN", f"Error flushing paced Banc broadcast: {exc}")
 
             if row_t > 0.0:
                 prev_timestamp = row_t
@@ -1995,6 +2145,9 @@ async def banc_listener(monitor: DispatcherHostMonitor, config: dict):
 
     try:
         while getattr(monitor, "packet_source", "banc") in ("banc", "both"):
+            if pacer_task.done():
+                pacer_task = asyncio.create_task(banc_pacer_worker(pacing_queue, monitor, pacer))
+                monitor.banc_pacer_task = pacer_task
             try:
                 if getattr(monitor, "_banc_reset_needed", False):
                     monitor._banc_reset_needed = False
@@ -2127,8 +2280,11 @@ async def banc_listener(monitor: DispatcherHostMonitor, config: dict):
                     last_est_poll = now_est
                     try:
                         train_ests = await client.get_estimates(category="train", geo_filter=geo_filter, timeout=3.0)
-                        if train_ests and getattr(monitor, "engine", None) and getattr(monitor.engine, "train_scroller", None):
-                            monitor.engine.train_scroller.apply_rf_location_estimates(train_ests)
+                        if train_ests and getattr(monitor, "engine", None):
+                            if hasattr(monitor.engine, "apply_rf_location_estimates"):
+                                monitor.engine.apply_rf_location_estimates(train_ests)
+                            elif getattr(monitor.engine, "train_scroller", None):
+                                monitor.engine.train_scroller.apply_rf_location_estimates(train_ests)
                     except Exception:
                         pass
 
@@ -2341,8 +2497,15 @@ async def main_loop(
             now_tick = time.time()
             if now_tick - last_rf_prune_check >= 5.0:
                 last_rf_prune_check = now_tick
+                if monitor.is_multicast_valid() and getattr(monitor, "packet_source", "mcast") in ("mcast", "both"):
+                    monitor.ensure_mcast_listener_running()
+                if monitor.is_banc_valid() and getattr(monitor, "packet_source", "mcast") in ("banc", "both"):
+                    monitor.ensure_banc_listener_running()
                 expired_rf = monitor.engine.train_scroller.prune_rf_trains(now=now_tick)
-                if expired_rf:
+                removed_caches = 0
+                if hasattr(monitor.engine, "prune_stale_caches"):
+                    removed_caches = monitor.engine.prune_stale_caches()
+                if expired_rf or removed_caches:
                     monitor.engine._last_transmitted_signature = monitor.engine._compute_logical_signature()
                     monitor.engine.broadcast_state(monitor.engine.get_render_state())
             if stdscr is not None:
@@ -2383,6 +2546,7 @@ async def main_loop(
                     last_console_stats = now
             await asyncio.sleep(0.08 if stdscr is not None else 0.15)
     finally:
+        monitor._shutting_down = True
         if stdscr is not None:
             sys.stdout = old_stdout
             sys.stderr = old_stderr
@@ -2476,6 +2640,7 @@ def load_config(config_path: str) -> dict:
 
     if "engine" not in loaded or not isinstance(loaded["engine"], dict):
         loaded["engine"] = eng_sub
+    loaded["config_path"] = os.path.abspath(config_path)
 
     return loaded
 
@@ -2545,10 +2710,16 @@ def main():
         default=False,
         help="Force packet ingestion from both Multicast UDP and ApexBOSBanc Cloud",
     )
+    parser.add_argument(
+        "--enable-why",
+        action="store_true",
+        default=False,
+        help="Enable train-inference 'Why?' diagnostic tracking and broadcast payload (default: disabled).",
+    )
     args = parser.parse_args()
 
     config = load_config(args.config)
-    config["config_path"] = args.config
+    config.setdefault("config_path", os.path.abspath(args.config))
     cli_source = None
     if args.both_source or args.source == "both":
         cli_source = "both"
@@ -2584,6 +2755,8 @@ def main():
         config.setdefault("connections", {})["banc_pacing"] = False
     if args.no_startup_burst:
         config.setdefault("connections", {})["banc_startup_burst"] = False
+    if getattr(args, "enable_why", False):
+        config.setdefault("engine", {})["enable_why"] = True
     eng_cfg = config.get("engine", {})
     layout_file = args.layout
     if not layout_file:

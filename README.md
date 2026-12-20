@@ -13,6 +13,32 @@ A minimalist railway dispatching game and trackside board simulator—or maybe s
 
 ---
 
+## What's New in `v26.1220.17` (Since `v26.1210.03`)
+
+- **Special Locomotives Tracking & Global Watchlist (`special_locos.py`, Creator, Viewer, Engine)**:
+  - Add a **Special Locos Panel (`+SpecLocos`)** to any layout in Creator and maintain a single **global watchlist** (CTC IDs, human names/aliases, 24-bit radio IDs, DPU/TRID, and HOT/EOT IDs) editable directly in both **Creator** and **Viewer**.
+  - Dual-gated engine logic tracks sighted locomotives without polluting normal layouts, estimates accuracy-tiered GPS position and heading, renders map breadcrumb trails, fades panel colors gracefully with inactivity, provides **Clear Sighted** reset, and highlights matches on the Train Board and EMP Panel.
+- **Top-Down Train Inference & Decoupled Occupancy (`train_logic.py`, Engine & Viewer)**:
+  - Switched train tracking to a **top-down signal-aspect corridor model** completely decoupled from track occupancy (occupied blocks continue rendering red without generating phantom trains or false collisions).
+  - Tracks **Confirmed** (dark red) and **Tentative** (lighter red) trains while suppressing redundant tentative overlays once confirmed trains enter the corridor, prunes stale/negative-TTI collision alerts, adds an optional **`Why?`** inference audit log (disabled by default), and adds a **Confirmed Train Path History** dialog (`Path History` -> click signal or **`Map All`**).
+- **Rich Class D EMP Decoding & Train Board GPS (`emp_panel.py`, Viewer, Engine)**:
+  - Reassembles multi-fragment bulletins, fault reports, and diagnostic messages with expanded ASCII text, speed-restriction and track-designator extraction, automatic PII/foreman/engineer/`TAT#` redaction, red-alert handling for message **`2083` (`0x0823`)**, **`10201` LCCM** coordinate parsing, strict loco-to-loco attribution filtering, and 35 saved history entries per EMP row.
+  - Added clickable **`GPS`** buttons on PTC Loco rows in the Train Board and an **`EMP Messages`** button inside Edit Train Info with scroll-position preservation, a **`Top`** button, clickable **`w.*` CTC GPS** pins, and **`Map All`**.
+- **Creator OSM Infrastructure Overlays & Mutual Turnout/Signal Binding (`ApexBOSCreator.py`, `atcs_converter.py`)**:
+  - Big Map GPS Picker (`B`) now supports on-demand **OpenStreetMap Overpass** overlays (**`Signals`**, **`Turnouts`**, **`Crossings`**, **`Tracks`**) within the current viewport with mirror progress status and local caching.
+  - Mutual **Signal $\leftrightarrow$ Turnout** binding automatically syncs protecting signals and turnout guarding signals (plus rear track selection); ATCS `.lay` converter now extracts `K` and `C` bits; connected track sides hide redundant resize handles; and `Z`/`X` keys zoom smoothly.
+- **High-Throughput Performance, Resilience & Viewer Polish (`View_ApexBOS.220.py`, `dispatcher_engine.py`, `ApexBOSFlux.py`)**:
+  - Startup layout pre-compilation, bounded overnight cache aging (preserving static wayside WIU/CTC IDs indefinitely), viewport-culled Viewer drawing, 3-second pulsating change halos on updated signals/turnouts, fixed bottom/middle signal head click hitboxes, explicit turnout switch-point gaps, and self-healing **ApexBOSFlux** ZMQ receiver recovery.
+  - Corner-docked Train Board / EMP hover tooltips so nearby rows remain visible, enlarged opaque hovered train cards, `-.-MPH` display for unknown speeds, portable `window_mode` (`maximized` default / `suggested` / `last` including upstream Linux `pygame._sdl2.video.Window` fixes), active-panel **Z-order event isolation** across Viewer and Creator, verification error hover pointers + 3-second highlight rings in Creator, and a shared **`ui_text_editor.py`** package delivering key repeat, cursor navigation (`Left`/`Right`/`Home`/`End`/`Ctrl+Arrow`/click), `Delete`, `Ctrl+A`/`C`/`X`/`V` across all GUIs and the TUI Config Editor.
+- **Interactive Split K|C CTC Research, 35-Row WIU Decoding & Special Loco Audio (`View_ApexBOS.220.py`, `special_locos.py`)**:
+  - Resizable **CTC Research** panel splits each bit cell into `1x2 K` (left) and `1x2 C` (right) pixels, separates `K Δ` / `C Δ` columns, draws `CFG`/`EFF` & `EFF/#1` dividers, adds header element checkmarks with colored bit numbers, flags unconfigured changed bits, and draws cross-panel hover pointers.
+  - Resizable **WIU Research** expands to 35 transitions with decoded colored signal heads, `NRM`/`REV` turnout glyphs, and numeric bit values; Special Locos Panel adds toggleable **`Snd:ON/OFF`** arrival audio alerts and 3-hour time-bounded history.
+- **Station Name Resolution, Decimal IDs & Channel Staleness (`id_name_db.py`, `ApexBOSGrabber.py`, `ApexBOSChroma.py`, Viewer)**:
+  - Shared background SQLite WAL dictionary (`config/id_names.db`) populated asynchronously by Engine and Creator (`GET_ID_NAMES` IPC) plus explicit `*_dec` decimal telemetry from Grabber allows **ApexBOSChroma** and **Viewer's WIU Table** (separate `ID` & sortable/resizable `NAME` columns + **`Clr Cache`** buttons) to display real equipment names and clean decimal IDs without raw hex or engine blocking.
+  - Monitored Chroma channels (even locked ones) turn **orange** after 60s without decoded packets and progressively fade toward gray until the next decode; Creator Base Station elements accept alphanumeric `radio_id` values.
+
+---
+
 ## What's New in `v26.1210.03` (Since `v26.1205.10`)
 
 - **Automatic GitHub Release Update Check & Direct Download (`ApexBOSLauncher.py` & `update.py`)**:

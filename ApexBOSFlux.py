@@ -431,6 +431,22 @@ def _endpoint_to_default_channel(endpoint: str) -> int:
         return 0
 
 
+def _parse_endpoint_host_port(endpoint: str) -> Tuple[str, int]:
+    """Parses tcp://host:port into (normalized_host, port), returning ('', 0) on invalid input."""
+    try:
+        raw = str(endpoint or "").strip()
+        if "://" in raw:
+            raw = raw.split("://", 1)[1]
+        if ":" not in raw:
+            return ("", 0)
+        host_part, port_str = raw.rsplit(":", 1)
+        host = normalize_host_arg(host_part.strip("[]"))
+        port = int(port_str)
+        return (host, port) if (host and 0 < port <= 65535) else ("", 0)
+    except Exception:
+        return ("", 0)
+
+
 def classify_packet_protocol(
     data_bytes: Optional[bytes],
     hex_data: str = "",
@@ -625,15 +641,29 @@ class ZmqConnection:
     Receives both single and multipart frames, extracting true RSSI while remaining backwards
     compatible with hex strings without RSSI from legacy sources.
     """
+    RECV_TIMEOUT_SEC = 5.0
+    RESTORING_REBUILD_SEC = 15.0
+    IDLE_RECYCLE_SEC = 300.0
+
     def __init__(self, endpoint, ctx, mcast_sock, mcast_addr, stats, packet_queue):
         self.endpoint = endpoint
         self._default_channel = _endpoint_to_default_channel(endpoint)
+        self._host, self._port = _parse_endpoint_host_port(endpoint)
         self.ctx = ctx
         self.mcast_sock = mcast_sock
         self.mcast_addr = mcast_addr
         self.stats = stats
         self.packet_queue = packet_queue
         self.stats.register_endpoint(endpoint)
+
+        self.recv_timeout_sec = float(self.RECV_TIMEOUT_SEC)
+        self.restoring_rebuild_sec = float(self.RESTORING_REBUILD_SEC)
+        self.idle_recycle_sec = float(self.IDLE_RECYCLE_SEC)
+        self.last_rx_mono = time.monotonic()
+        self.restoring_since_mono: Optional[float] = None
+        self._recycle_requested = False
+        self._fast_recycle = False
+        self._wake_event = asyncio.Event()
         
         self.is_running = True
         self.sock = None
@@ -642,14 +672,33 @@ class ZmqConnection:
         self.supervisor_task = asyncio.create_task(self.connection_supervisor())
 
     async def _setup_socket(self):
-        """Creates socket, applies reconnect/keepalive options, subscribes to all, and connects."""
+        """Creates socket, applies reconnect/keepalive/heartbeat options, subscribes to all, and connects."""
         self.sock = self.ctx.socket(zmq.SUB)
         self.sock.setsockopt(zmq.RECONNECT_IVL, 500)
         self.sock.setsockopt(zmq.RECONNECT_IVL_MAX, 3000)
-        self.sock.setsockopt(zmq.TCP_KEEPALIVE, 1)
-        self.sock.setsockopt(zmq.TCP_KEEPALIVE_IDLE, 30)
-        self.sock.setsockopt(zmq.TCP_KEEPALIVE_INTVL, 5)
-        self.sock.setsockopt(zmq.LINGER, 0)
+        try:
+            import config_loader as _cfg_zmq
+            _cfg_zmq.configure_zmq_socket_keepalive(self.sock, zmq_mod=zmq)
+        except Exception:
+            for _opt_name, _opt_val in (
+                ("TCP_KEEPALIVE", 1),
+                ("TCP_KEEPALIVE_IDLE", 30),
+                ("TCP_KEEPALIVE_INTVL", 5),
+                ("TCP_KEEPALIVE_CNT", 3),
+                ("LINGER", 0),
+            ):
+                _opt = getattr(zmq, _opt_name, None)
+                if _opt is not None:
+                    try:
+                        self.sock.setsockopt(_opt, _opt_val)
+                    except Exception:
+                        pass
+
+        self._recycle_requested = False
+        self._fast_recycle = False
+        self.restoring_since_mono = None
+        self.last_rx_mono = time.monotonic()
+        self._wake_event.clear()
         
         # Subscribe to all topics to receive binary b'I' frames, hex text, and multipart
         self.sock.setsockopt(zmq.SUBSCRIBE, b"")
@@ -658,6 +707,28 @@ class ZmqConnection:
         self.monitor.setsockopt(zmq.LINGER, 0)
         self.sock.connect(self.endpoint)
         self.monitor_task = asyncio.create_task(self.monitor_loop())
+
+    def _close_zmq_handles(self):
+        """Disables ZMQ monitor before closing monitor and subscriber sockets to prevent handle/port leaks."""
+        sock = self.sock
+        monitor = self.monitor
+        self.sock = None
+        self.monitor = None
+        if sock is not None and hasattr(sock, "disable_monitor"):
+            try:
+                sock.disable_monitor()
+            except Exception:
+                pass
+        if monitor is not None:
+            try:
+                monitor.close(linger=0)
+            except Exception:
+                pass
+        if sock is not None:
+            try:
+                sock.close(linger=0)
+            except Exception:
+                pass
 
     async def _cleanup_socket(self):
         """Safely cleans up monitor and subscriber sockets."""
@@ -669,22 +740,10 @@ class ZmqConnection:
                 pass
             self.monitor_task = None
 
-        if self.monitor:
-            try:
-                self.monitor.close(linger=0)
-            except Exception:
-                pass
-            self.monitor = None
-
-        if self.sock:
-            try:
-                self.sock.close(linger=0)
-            except Exception:
-                pass
-            self.sock = None
+        self._close_zmq_handles()
 
     async def monitor_loop(self):
-        """Monitors socket state transitions and updates connection status."""
+        """Monitors socket state transitions, updates status, and triggers recovery on closed/dead sockets."""
         try:
             while self.is_running and self.monitor:
                 msg = await self.monitor.recv_multipart()
@@ -692,16 +751,30 @@ class ZmqConnection:
                 event_id = ev['event']
                 if event_id == zmq.EVENT_CONNECTED:
                     self.stats.update_status(self.endpoint, "ACTIVE")
+                    self.restoring_since_mono = None
+                    self.last_rx_mono = time.monotonic()
                 elif event_id in (zmq.EVENT_DISCONNECTED, zmq.EVENT_CONNECT_RETRIED, zmq.EVENT_CONNECT_DELAYED):
                     self.stats.update_status(self.endpoint, "RESTORING")
+                    if self.restoring_since_mono is None:
+                        self.restoring_since_mono = time.monotonic()
                 elif event_id == zmq.EVENT_CLOSED:
                     self.stats.update_status(self.endpoint, "RESTORING")
-                    break
+                    if self.restoring_since_mono is None:
+                        self.restoring_since_mono = time.monotonic()
+                    sock_obj = self.sock
+                    # On Linux, failed TCP connects emit EVENT_CLOSED for the transient connecter FD
+                    # while the SUB socket itself remains open; only recycle when the SUB handle closed.
+                    if sock_obj is None or getattr(sock_obj, "closed", False):
+                        self._recycle_requested = True
+                        self._wake_event.set()
+                        break
         except asyncio.CancelledError:
             pass
         except Exception:
             if self.is_running:
                 self.stats.update_status(self.endpoint, "RESTORING")
+                if self.restoring_since_mono is None:
+                    self.restoring_since_mono = time.monotonic()
 
     async def connection_supervisor(self):
         """Supervises connection lifecycle and automatically restores connection after a failure."""
@@ -716,69 +789,141 @@ class ZmqConnection:
             except Exception:
                 pass
             finally:
+                fast_rc = bool(self._fast_recycle)
                 if self.is_running:
                     self.stats.update_status(self.endpoint, "RESTORING")
                 await self._cleanup_socket()
 
             if self.is_running:
-                await asyncio.sleep(backoff)
-                backoff = min(backoff * 1.5, 5.0)
+                if fast_rc:
+                    backoff = 1.0
+                    await asyncio.sleep(0.05)
+                else:
+                    await asyncio.sleep(backoff)
+                    backoff = min(backoff * 1.5, 5.0)
             else:
                 break
 
     async def _read_loop(self):
-        """Continuously receives messages, extracts true RSSI, and queues packets."""
+        """Continuously receives messages, keeps a single persistent recv future across timeouts, and recycles dead/idle pipes."""
         noblock_flag = getattr(zmq, "NOBLOCK", 1) if zmq is not None else None
         again_exc = getattr(zmq, "Again", Exception) if zmq is not None else Exception
-        while self.is_running and self.sock:
-            frames = await self.sock.recv_multipart()
-            if not frames:
-                continue
+        recv_fut = None
+        try:
+            while self.is_running and self.sock:
+                poll_timeout = max(0.05, float(self.recv_timeout_sec or 5.0))
+                if recv_fut is None:
+                    recv_fut = asyncio.ensure_future(self.sock.recv_multipart())
+                wake_fut = asyncio.ensure_future(self._wake_event.wait())
+                try:
+                    done, pending = await asyncio.wait(
+                        [recv_fut, wake_fut],
+                        timeout=poll_timeout,
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                except asyncio.CancelledError:
+                    if not wake_fut.done():
+                        wake_fut.cancel()
+                    raise
 
-            batch = [frames]
-            if noblock_flag is not None and not getattr(self, "_no_noblock", False):
-                for _ in range(31):
+                if wake_fut in pending:
+                    wake_fut.cancel()
                     try:
-                        more_frames = await self.sock.recv_multipart(noblock_flag)
-                        if more_frames:
-                            batch.append(more_frames)
-                        else:
-                            break
-                    except again_exc:
-                        break
-                    except TypeError:
-                        self._no_noblock = True
-                        break
-
-            upload_paused = bool(getattr(self.stats, "upload_paused", False))
-            include_hex = not upload_paused
-            mcast_sock = self.mcast_sock
-            mcast_addr = self.mcast_addr
-            default_ch = self._default_channel
-
-            for msg_frames in batch:
-                data_bytes, hex_data, rssi, channel_hint = parse_incoming_zmq_packet(
-                    msg_frames, include_hex=include_hex
-                )
-                if not data_bytes:
-                    continue
-                self.stats.add_packet(self.endpoint)
-
-                # Send to packet buffer queue for cloud bursting only when uploads are active
-                if not upload_paused:
-                    await self.packet_queue.put((self.endpoint, data_bytes, hex_data, rssi, channel_hint))
-
-                if mcast_sock and mcast_addr:
-                    try:
-                        ch = channel_hint if (channel_hint and channel_hint > 0) else default_ch
-                        ch_val = 0 if ch < 0 else (999 if ch > 999 else ch)
-                        if rssi is not None:
-                            mcast_payload = (b"CH%03d:RSSI=%.1f:" % (ch_val, rssi)) + data_bytes
-                        else:
-                            mcast_payload = (b"CH%03d:" % ch_val) + data_bytes
-                        mcast_sock.sendto(mcast_payload, mcast_addr)
-                    except Exception:
+                        await wake_fut
+                    except (asyncio.CancelledError, Exception):
                         pass
+
+                if self._recycle_requested or wake_fut in done:
+                    return
+
+                if recv_fut not in done:
+                    # Do NOT cancel recv_fut on idle poll timeout (avoids desyncing ZMQ_FD in older pyzmq).
+                    now_m = time.monotonic()
+                    if self.monitor_task is not None and self.monitor_task.done():
+                        return
+                    if self.restoring_since_mono is not None and (now_m - self.restoring_since_mono) >= self.restoring_rebuild_sec:
+                        if self._host and self._port > 0:
+                            if await is_port_open(self._host, self._port):
+                                return
+                            # Port is still offline; keep native ZMQ RECONNECT_IVL without churning sockets.
+                            self.restoring_since_mono = now_m
+                        else:
+                            return
+                    if self.stats.statuses.get(self.endpoint) != "ACTIVE":
+                        # Do not count offline/initializing time toward ACTIVE idle-recycle threshold.
+                        self.last_rx_mono = now_m
+                    elif self.idle_recycle_sec > 0.0 and (now_m - self.last_rx_mono) >= self.idle_recycle_sec:
+                        self._fast_recycle = True
+                        return
+                    continue
+
+                done_fut = recv_fut
+                recv_fut = None
+                if done_fut.cancelled():
+                    return
+                exc = done_fut.exception()
+                if exc is not None:
+                    raise exc
+                frames = done_fut.result()
+                if not frames:
+                    continue
+
+                self.last_rx_mono = time.monotonic()
+                self.restoring_since_mono = None
+                batch = [frames]
+                if noblock_flag is not None and not getattr(self, "_no_noblock", False):
+                    for _ in range(31):
+                        try:
+                            more_frames = await self.sock.recv_multipart(noblock_flag)
+                            if more_frames:
+                                batch.append(more_frames)
+                            else:
+                                break
+                        except again_exc:
+                            break
+                        except TypeError:
+                            self._no_noblock = True
+                            break
+
+                upload_paused = bool(getattr(self.stats, "upload_paused", False))
+                include_hex = not upload_paused
+                mcast_sock = self.mcast_sock
+                mcast_addr = self.mcast_addr
+                default_ch = self._default_channel
+
+                for msg_frames in batch:
+                    data_bytes, hex_data, rssi, channel_hint = parse_incoming_zmq_packet(
+                        msg_frames, include_hex=include_hex
+                    )
+                    if not data_bytes:
+                        continue
+                    self.stats.add_packet(self.endpoint)
+
+                    # Send to packet buffer queue for cloud bursting only when uploads are active
+                    if not upload_paused:
+                        await self.packet_queue.put((self.endpoint, data_bytes, hex_data, rssi, channel_hint))
+
+                    if mcast_sock and mcast_addr:
+                        try:
+                            ch = channel_hint if (channel_hint and channel_hint > 0) else default_ch
+                            ch_val = 0 if ch < 0 else (999 if ch > 999 else ch)
+                            if rssi is not None:
+                                mcast_payload = (b"CH%03d:RSSI=%.1f:" % (ch_val, rssi)) + data_bytes
+                            else:
+                                mcast_payload = (b"CH%03d:" % ch_val) + data_bytes
+                            mcast_sock.sendto(mcast_payload, mcast_addr)
+                        except Exception:
+                            pass
+
+                if self._recycle_requested:
+                    return
+        finally:
+            if recv_fut is not None and not recv_fut.done():
+                recv_fut.cancel()
+                try:
+                    await recv_fut
+                except (asyncio.CancelledError, Exception):
+                    pass
 
     def close(self):
         """Terminates connection and cancels background supervisor task."""
@@ -787,18 +932,7 @@ class ZmqConnection:
             self.supervisor_task.cancel()
         if self.monitor_task:
             self.monitor_task.cancel()
-        if self.monitor:
-            try:
-                self.monitor.close(linger=0)
-            except Exception:
-                pass
-            self.monitor = None
-        if self.sock:
-            try:
-                self.sock.close(linger=0)
-            except Exception:
-                pass
-            self.sock = None
+        self._close_zmq_handles()
 
 # ---------------------------------------------------------------------------
 # Cloud Bursting Routine
@@ -1041,11 +1175,11 @@ async def local_display_loop(stats):
         try:
             while True:
                 now_t = time.time()
-                active_ep = sum(1 for e in stats.endpoints.values() if e.get("status") == "CONNECTED")
+                active_ep = sum(1 for ep in stats.endpoints if stats.statuses.get(ep) == "ACTIVE")
                 cur_line = (
                     f"[{datetime.now().strftime('%H:%M:%S')}] ApexBOSFlux | "
                     f"Sources:{active_ep}/{len(stats.endpoints)} | "
-                    f"TotalPkts:{stats.total_packets} | Buf:{stats.packets_in_buffer} | "
+                    f"Pkts/min:{stats.total_packets.get_rate()} | Buf:{stats.packets_in_buffer} | "
                     f"Bursts:{stats.cloud_bursts} ({stats.cloud_last_status})"
                 )
                 if cur_line != last_line and (now_t - last_print_ts >= 10.0 or last_print_ts == 0.0):
@@ -1673,6 +1807,7 @@ async def main():
         if bg_tasks:
             await asyncio.gather(*bg_tasks, return_exceptions=True)
         for conn in list(active_connections.values()):
+            conn.close()
             for ct in (getattr(conn, "supervisor_task", None), getattr(conn, "monitor_task", None)):
                 if ct is not None and not ct.done():
                     ct.cancel()

@@ -60,6 +60,7 @@ CORE_SCRIPTS = [
     "parse_packets.py",
     "train_logic.py",
     "emp_panel.py",
+    "special_locos.py",
     "emp_decoder.py",
     "emp_phy.py",
     "itcvl_converter.py",
@@ -69,6 +70,9 @@ CORE_SCRIPTS = [
     "rf_localizer.py",
     "config_loader.py",
     "install_utils.py",
+    "window_state_utils.py",
+    "ui_text_editor.py",
+    "id_name_db.py",
 ]
 
 LAUNCHER_FILES = [
@@ -170,6 +174,10 @@ EXCLUDED_EXACT_FILES = {
     "config/MosFET.json",
     "config/banc.json",
     "config/mosfet_client.json",
+    "inland_empire_layout.json",
+    "layouts/inland_empire_layout.json",
+    "LosAngeles_GR.json",
+    "layouts/LosAngeles_GR.json",
 }
 
 FORBIDDEN_SECRET_STRINGS = (
@@ -203,7 +211,10 @@ ALLOWED_NEW_DIST_FILES = {
     "atcs_converter.py",
     "rf_localizer.py",
     "emp_panel.py",
+    "special_locos.py",
     "config_editor.py",
+    "window_state_utils.py",
+    "ui_text_editor.py",
 }
 
 GENERATED_DIST_FILES = {
@@ -245,7 +256,7 @@ def collect_package_files() -> List[str]:
     - Includes layouts/arrow_layout.json
     - Includes config/signals*.json
     - Includes the 7 parser rules
-    - Strictly excludes channels.json, complex_layout.json, gps_selector.py, signals_220.json
+    - Strictly excludes channels.json, complex_layout.json, gps_selector.py, signals_220.json, inland_empire_layout.json, LosAngeles_GR.json
     - Strictly excludes *.itcvl and all files inside frags/
     - Strictly excludes any file not tracked as a git object (except generated config.json)
     """
@@ -464,6 +475,7 @@ def verify_distribution_zip(zip_path: str) -> bool:
             "parse_packets.py",
             "train_logic.py",
             "emp_panel.py",
+            "special_locos.py",
             "PackFIG.py",
         ]
         for req in required_files:
@@ -522,9 +534,11 @@ def verify_distribution_zip(zip_path: str) -> bool:
         # 4. Verify strictly forbidden files do not exist
         git_files = get_git_tracked_files()
         for name in all_names:
-            base = os.path.basename(name.rstrip("/"))
+            norm_zip = name.rstrip("/").replace("\\", "/")
+            base = os.path.basename(norm_zip)
+            rel_in_repo_chk = "/".join(norm_zip.split("/")[1:])
 
-            if base in EXCLUDED_EXACT_FILES:
+            if base in EXCLUDED_EXACT_FILES or rel_in_repo_chk in EXCLUDED_EXACT_FILES:
                 raise ValueError(f"Forbidden file found in ZIP: {name}")
 
             if name.endswith(".itcvl"):

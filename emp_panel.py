@@ -29,7 +29,7 @@ from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 # Configurable EMP Message Tier Sets & Privacy IDs
 # ---------------------------------------------------------------------------
 DEFAULT_RED_ALERT_MSG_IDS = frozenset({
-    "1071", "2070", "2081", "2084", "2087", "2210",
+    "1071", "2070", "2081", "2083", "2084", "2087", "2210",
     "3592", "3593", "3594", "6005", "6012", "6010",
 })
 
@@ -139,7 +139,7 @@ DEFAULT_EMP_MSG_NAMES: Dict[str, str] = {
 }
 
 _RE_FOREMAN_LINE = re.compile(
-    r"(\b(?:Foreman|EIC|Employee in Charge|Contact)\b:?)[^\r\n|]*",
+    r"(\b(?:Employee\s+in\s+Charge|Foreman|Engineer|Employee|EIC|Contact|Conductor|Flagman|Pilot)(?:\s+(?:Name|No\.?|#))?\b(?:\s*[:=\-])?)([^\r\n|;]*)",
     re.IGNORECASE,
 )
 
@@ -188,18 +188,49 @@ def compute_emp_signal_rank(
         return 25
     return 15
 _RE_TAT_RECIPIENT = re.compile(
-    r"(\bIssued\s+for\s+TAT#\s*[A-Za-z0-9-]+\s+to\s+)[A-Za-z][A-Za-z .,'-]+",
+    r"(\b(?:Issued\s+for\s+)?TAT\s*#\s*)([A-Za-z0-9-]+)(\s+to\s+)([^\r\n|;]+)",
+    re.IGNORECASE,
+)
+_RE_TAT_NUMBER = re.compile(
+    r"(\bTAT\s*#\s*)([A-Za-z0-9-]+)",
     re.IGNORECASE,
 )
 _RE_CREW_RESULT = re.compile(
-    r"\b(Passed|Failed)\s+([A-Za-z][A-Za-z .,'-]{1,40})"
+    r"\b(Passed|Failed)\s+([A-Za-z][A-Za-z'.-]+,\s*[A-Za-z][A-Za-z'.-]+(?:\s+[A-Za-z]\.?)?)",
+    re.IGNORECASE,
 )
+_RE_NAME_LAST_FIRST = re.compile(
+    r"^([A-Za-z][A-Za-z'.-]+,\s*[A-Za-z][A-Za-z'.-]+)(.*)$",
+    re.DOTALL,
+)
+_RE_NAME_WORD_TOK = re.compile(r"[A-Za-z][A-Za-z'.-]*\.?")
+_EMP_NON_NAME_WORDS = frozenset({
+    "track", "tracks", "main", "mp", "milepost", "mile", "miles", "speed", "mph",
+    "effective", "eff", "until", "exp", "expires", "between", "from", "to", "into",
+    "on", "at", "in", "of", "for", "with", "without", "by", "before", "after",
+    "sub", "subdiv", "subdivision", "rule", "rules", "form", "restriction", "bulletin",
+    "issued", "order", "orders", "protection", "all", "trains", "train", "must",
+    "may", "will", "shall", "can", "should", "is", "are", "was", "were", "has",
+    "have", "had", "do", "does", "did", "be", "being", "been", "not", "no", "none",
+    "verify", "note", "void", "clear", "limit", "limits", "crossing", "xng", "grd",
+    "switch", "switches", "signal", "signals", "work", "working", "zone", "gang",
+    "crew", "territory", "division", "date", "time", "utc", "pst", "mst", "cst",
+    "est", "am", "pm", "withheld", "name", "unknown", "contact", "call", "radio",
+    "channel", "ch", "freq", "frequency", "approach", "stop", "proceed", "prepared",
+    "passing", "entering", "leaving", "occupy", "occupying", "protect", "protecting",
+    "and", "or",
+})
 _RE_LOCO_ADDR = re.compile(r"(?:^|\x00)([lh])\.([a-z0-9]+)\.([a-z0-9+_-]+)", re.IGNORECASE)
 _RE_UNIT_PAIR = re.compile(rb"([A-Z]{2,4})\s{1,8}(\d{1,6})")
 _RE_POS_TEXT = re.compile(rb"(?<![\d.])(-?\d{2}\.\d{3,7}),\s?(-\d{2,3}\.\d{3,7})")
 _RE_POS_DMM = re.compile(
-    rb"(?<!\d)(\d{1,2}):(\d{1,2}(?:\.\d{1,6})?)\s*([NSns])\s*[,;/\s]\s*"
-    rb"(\d{1,3}):(\d{1,2}(?:\.\d{1,6})?)\s*([EWew])(?![A-Za-z0-9])"
+    rb"(?<!\d)(\d{1,2}):(\d{1,2}(?:\.\d{1,8})?)\s*([NSns])\s*[,;/\s]\s*"
+    rb"(\d{1,3}):(\d{1,2}(?:\.\d{1,8})?)\s*([EWew])(?=$|[^A-Za-z0-9]|LCCM)"
+)
+_RE_POS_NMEA = re.compile(
+    rb"(?<!\d)(\d{1,2})(\d{2}\.\d{1,8})\s*([NSns])\s*[,;/\s]\s*"
+    rb"(\d{1,3})(\d{2}\.\d{1,8})\s*([EWew])(?=$|[^A-Za-z0-9]|LCCM)",
+    re.IGNORECASE,
 )
 _RE_TRACK_TAG = re.compile(rb"^[A-Z0-9_][A-Z0-9_ ]*$")
 _RE_RUN_ASCII = re.compile(rb"[ -~]{4,}")
@@ -552,10 +583,12 @@ def format_emp_endpoint(addr: Optional[str], rf_node: Any = None) -> str:
     """Formats a human-friendly short label for an EMP source/destination endpoint."""
     raw = str(addr or "").strip()
     if raw:
-        m = re.match(r"^[lh]\.([a-z0-9]+)\.([a-z0-9]+)\+(\d+)$", raw, re.IGNORECASE)
+        raw_clean = re.sub(r"[^\x20-\x7e]", "", raw).strip()
+        m = re.match(r"^[lh]\.([a-z0-9]+)(?:\.([a-z0-9_]+))?\+(\d+)(?:[@.].*)?$", raw_clean, re.IGNORECASE)
         if m:
-            return f"{m.group(2).upper()} {m.group(3)}"
-        return raw[:36]
+            pref = m.group(2) if (m.group(2) and m.group(2).isalpha() and m.group(2).lower() not in ("loc", "loco", "unit", "eng")) else m.group(1)
+            return f"{pref.upper()} {m.group(3)}"
+        return raw_clean[:36]
     if rf_node is not None and str(rf_node).strip() != "":
         try:
             return f"0x{int(rf_node):06X}"
@@ -566,31 +599,141 @@ def format_emp_endpoint(addr: Optional[str], rf_node: Any = None) -> str:
 
 def extract_loco_from_emp_addrs(emp_from: str, emp_to: str) -> Tuple[Optional[str], Optional[str], int]:
     """Extracts (loco_id, loco_raw, loco_idx) from EMP From/To strings without hardcoded packet offsets."""
+    try:
+        from parse_packets import parse_loco_address_match
+    except ImportError:
+        parse_loco_address_match = None
+
     for idx, candidate in ((0, str(emp_from or "").strip()), (1, str(emp_to or "").strip())):
         if not candidate:
             continue
-        pos = candidate.lower().find("l.")
-        if pos >= 0:
-            raw_tok = candidate[pos:].split("\x00", 1)[0].strip()
-            parts = raw_tok.split(".")
-            if len(parts) >= 3 and parts[2]:
-                loco_part = parts[2]
-                if "+" in loco_part:
-                    road, num = loco_part.split("+", 1)
-                    return f"{road.upper()}{num}", raw_tok, idx
-                if loco_part.isdigit() and parts[1]:
-                    return f"{parts[1].upper()}{loco_part}", raw_tok, idx
-                return loco_part.upper(), raw_tok, idx
+        if parse_loco_address_match is not None:
+            loco_id, raw_tok, _rr = parse_loco_address_match(candidate, require_digits=False)
+            if loco_id:
+                return loco_id, raw_tok, idx
+        else:
+            pos = candidate.lower().find("l.")
+            if pos >= 0:
+                raw_tok = candidate[pos:].split("\x00", 1)[0].strip()
+                parts = raw_tok.split(".")
+                if len(parts) == 2 and "+" in parts[1]:
+                    rr_p, num_p = parts[1].split("+", 1)
+                    clean = re.sub(r"[^A-Za-z0-9_-]+", "", f"{rr_p}{num_p}").upper()
+                    if clean:
+                        return clean, raw_tok, idx
+                elif len(parts) >= 3 and parts[2]:
+                    loco_part = parts[2]
+                    if "+" in loco_part:
+                        road, num = loco_part.split("+", 1)
+                        clean = re.sub(r"[^A-Za-z0-9_-]+", "", f"{road}{num}").upper()
+                        if clean:
+                            return clean, raw_tok, idx
+                    if loco_part.isdigit() and parts[1]:
+                        return f"{parts[1].upper()}{loco_part}", raw_tok, idx
+                    clean = re.sub(r"[^A-Za-z0-9_-]+", "", loco_part).upper()
+                    if clean:
+                        return clean, raw_tok, idx
     return None, None, -1
 
 
-def sanitize_emp_text(text: str) -> str:
-    """Redacts foreman, EIC, and crew member names from public bulletin/warning text."""
+def _redact_person_tail(rest: str, require_capitalized: bool) -> Tuple[str, bool]:
+    """Redacts only the person name prefix from `rest`, preserving trailing clause text."""
+    if not rest:
+        return rest, False
+    ws_len = len(rest) - len(rest.lstrip(" \t"))
+    ws = rest[:ws_len]
+    stripped = rest[ws_len:]
+    if not stripped:
+        return rest, False
+    if stripped.lower().startswith("(name withheld)") or stripped.lower().startswith("(withheld)"):
+        return rest, False
+
+    m_lf = _RE_NAME_LAST_FIRST.match(stripped)
+    if m_lf:
+        head_lf = m_lf.group(1)
+        tail_lf = m_lf.group(2) or ""
+        first_part = head_lf.split(",", 1)[1].strip()
+        last_part = head_lf.split(",", 1)[0].strip()
+        if (
+            first_part.lower() not in _EMP_NON_NAME_WORDS
+            and last_part.lower() not in _EMP_NON_NAME_WORDS
+            and (not require_capitalized or (last_part[0].isupper() and first_part[0].isupper()))
+        ):
+            # Also consume optional middle initial / middle name token when clearly part of name
+            m_mid = re.match(r"^([ \t]+)([A-Za-z][A-Za-z'.-]{0,14}\.?)(.*)$", tail_lf, re.DOTALL)
+            if m_mid:
+                mid_tok = m_mid.group(2)
+                mid_low = mid_tok.rstrip(".").lower()
+                if mid_low not in _EMP_NON_NAME_WORDS and (not require_capitalized or mid_tok[0].isupper()):
+                    tail_lf = m_mid.group(3)
+            return ws + "(name withheld)" + tail_lf, True
+
+    # Scan up to 4 contiguous alphabetic name tokens separated strictly by horizontal spaces
+    pos = 0
+    consumed_end = 0
+    count = 0
+    n_len = len(stripped)
+    while pos < n_len and count < 4:
+        if count > 0:
+            sp = 0
+            while pos + sp < n_len and stripped[pos + sp] in (" ", "\t"):
+                sp += 1
+            if sp == 0:
+                break
+            cand_start = pos + sp
+        else:
+            cand_start = 0
+        m_tok = _RE_NAME_WORD_TOK.match(stripped, cand_start)
+        if not m_tok:
+            break
+        tok = m_tok.group(0)
+        tok_low = tok.rstrip(".").lower()
+        if tok_low in _EMP_NON_NAME_WORDS:
+            break
+        if require_capitalized and not tok[0].isupper():
+            break
+        consumed_end = m_tok.end()
+        pos = consumed_end
+        count += 1
+
+    if count == 0:
+        return rest, False
+    return ws + "(name withheld)" + stripped[consumed_end:], True
+
+
+def _sub_role_name(m) -> str:
+    prefix = m.group(1) or ""
+    rest = m.group(2) or ""
+    has_delim = prefix.rstrip().endswith((":", "=", "-"))
+    redacted_rest, changed = _redact_person_tail(rest, require_capitalized=not has_delim)
+    if not changed:
+        return m.group(0)
+    if redacted_rest and not redacted_rest[0].isspace():
+        return f"{prefix} {redacted_rest}"
+    return prefix + redacted_rest
+
+
+def _sub_tat_recipient(m) -> str:
+    prefix = m.group(1) or ""
+    to_kw = m.group(3) or " to "
+    rest = m.group(4) or ""
+    redacted_rest, changed = _redact_person_tail(rest, require_capitalized=False)
+    if not changed:
+        redacted_rest = rest
+    return f"{prefix}(withheld){to_kw}{redacted_rest}"
+
+
+def sanitize_emp_text(text: str, preserve_newlines: bool = False) -> str:
+    """Redacts foreman, engineer, employee, EIC, TAT# numbers & recipient names from bulletin/warning text."""
     if not text:
         return ""
-    s = _RE_FOREMAN_LINE.sub(r"\1 (name withheld)", str(text))
-    s = _RE_TAT_RECIPIENT.sub(r"\1(name withheld)", s)
+    s = _RE_FOREMAN_LINE.sub(_sub_role_name, str(text))
+    s = _RE_TAT_RECIPIENT.sub(_sub_tat_recipient, s)
+    s = _RE_TAT_NUMBER.sub(r"\1(withheld)", s)
     s = _RE_CREW_RESULT.sub(r"\1 (withheld)", s)
+    if preserve_newlines:
+        lines = [" ".join(ln.split()) for ln in s.splitlines()]
+        return "\n".join(ln for ln in lines if ln)
     return " ".join(s.split())
 
 
@@ -676,34 +819,44 @@ def _valid_gps_latlon(lat_deg: float, lon_deg: float) -> Optional[Tuple[float, f
     return round(lat_deg, 6), round(lon_deg, 6)
 
 
+def _dmm_groups_to_latlon(
+    lat_d_b: bytes, lat_m_b: bytes, lat_h_b: bytes,
+    lon_d_b: bytes, lon_m_b: bytes, lon_h_b: bytes,
+) -> Optional[Tuple[float, float]]:
+    """Converts matched degree/minute/hemisphere byte groups into validated (lat, lon)."""
+    try:
+        lat_d = int(lat_d_b)
+        lat_m = float(lat_m_b)
+        lat_h = lat_h_b.upper()
+        lon_d = int(lon_d_b)
+        lon_m = float(lon_m_b)
+        lon_h = lon_h_b.upper()
+        if 0 <= lat_d <= 85 and 0.0 <= lat_m < 60.0 and 0 <= lon_d <= 180 and 0.0 <= lon_m < 60.0:
+            lat_val = lat_d + (lat_m / 60.0)
+            lon_val = lon_d + (lon_m / 60.0)
+            if lat_h == b"S":
+                lat_val = -lat_val
+            if lon_h == b"W":
+                lon_val = -lon_val
+            return _valid_gps_latlon(lat_val, lon_val)
+    except (ValueError, TypeError):
+        pass
+    return None
+
+
 def _extract_text_gps(buf: bytes) -> Optional[Tuple[float, float]]:
-    """Extracts ASCII GPS coordinates in DMM (`34:11.4331N 117:21.9985W`) or decimal (`34.19,-117.36`) form."""
+    """Extracts ASCII GPS coordinates in colon DMM (`34:11.4331N 117:21.9985W`),
+    colonless NMEA DMM (`3411.93183N,11722.95297W`), or decimal (`34.19,-117.36`) form.
+    """
     if not buf:
         return None
     view = buf[:4096]
-    m_dmm = _RE_POS_DMM.search(view)
-    if m_dmm:
-        try:
-            lat_d = int(m_dmm.group(1))
-            lat_m = float(m_dmm.group(2))
-            lat_h = m_dmm.group(3).upper()
-            lon_d = int(m_dmm.group(4))
-            lon_m = float(m_dmm.group(5))
-            lon_h = m_dmm.group(6).upper()
-            if 0 <= lat_d <= 85 and 0.0 <= lat_m < 60.0 and 0 <= lon_d <= 180 and 0.0 <= lon_m < 60.0:
-                lat_val = lat_d + (lat_m / 60.0)
-                lon_val = lon_d + (lon_m / 60.0)
-                if lat_h == b"S":
-                    lat_val = -lat_val
-                if lon_h == b"W":
-                    lon_val = -lon_val
-                lla = _valid_gps_latlon(lat_val, lon_val)
-                if lla:
-                    return lla
-        except (ValueError, TypeError):
-            pass
-    m_pos = _RE_POS_TEXT.search(view)
-    if m_pos:
+    for pat in (_RE_POS_DMM, _RE_POS_NMEA):
+        for m in pat.finditer(view):
+            lla = _dmm_groups_to_latlon(*m.groups())
+            if lla:
+                return lla
+    for m_pos in _RE_POS_TEXT.finditer(view):
         try:
             lla = _valid_gps_latlon(float(m_pos.group(1)), float(m_pos.group(2)))
             if lla:
@@ -765,17 +918,49 @@ def _decode_emp_2081_2087(eid_int: int, body: bytes, extra: Dict[str, Any]) -> O
 
     if faults:
         extra["fault_alert"] = faults[0]
+        extra["_all_faults_"] = list(faults)
+        extra["_sys_state_lbl_"] = sys_state_lbl
         prefix = f"{sys_state_lbl} | " if sys_state_lbl else ""
         return f"{prefix}{' ; '.join(faults[:2])}"
     if sys_state_lbl:
+        extra["_sys_state_lbl_"] = sys_state_lbl
         return f"{sys_state_lbl} (no active faults)"
     return None
 
 
+_EMP_1041_TRAIN_TYPES = {
+    1: "Freight",
+    2: "Passenger",
+    3: "Intermodal",
+    4: "Hi-Spd Pass",
+    5: "Tilt",
+    6: "Commuter",
+    99: "All Trains",
+}
+_EMP_1041_DIRECTIONS = {
+    0: "Unspec",
+    1: "Asc",
+    2: "Bidir",
+    3: "Desc",
+}
+
+
+def _decode_utc_datetime_7(buf: bytes, offset: int) -> Optional[str]:
+    if offset + 7 > len(buf) or buf[offset] == 0:
+        return None
+    yr = (buf[offset] << 8) | buf[offset + 1]
+    mo = buf[offset + 2]
+    dy = buf[offset + 3]
+    if not (2000 <= yr <= 2100 and 1 <= mo <= 12 and 1 <= dy <= 31):
+        return None
+    return f"{yr:04d}-{mo:02d}-{dy:02d} {buf[offset + 4]:02d}:{buf[offset + 5]:02d}:{buf[offset + 6]:02d}Z"
+
+
 def _decode_emp_1041(body: bytes, extra: Dict[str, Any]) -> Optional[str]:
-    """Decodes EMsg 1041 Bulletin Dataset with subdiv, MP bounds, track, and redacted text."""
+    """Decodes EMsg 1041 Bulletin Dataset with subdiv, speeds, tracks/MPs, times, and full redacted text."""
     if len(body) < 16 or not re.fullmatch(rb"[A-Z]{2,4} {0,2}", body[:4]):
         return None
+    scac_txt = body[:4].decode("latin-1", errors="ignore").strip()
     sub_cnt = body[4]
     pos = 5
     sub_id = None
@@ -790,19 +975,120 @@ def _decode_emp_1041(body: bytes, extra: Dict[str, Any]) -> Optional[str]:
         return None
     rest_cnt = body[pos] if pos < len(body) else 0
     pos += 1
-    if rest_cnt > 24 or pos + rest_cnt * 5 + 15 > len(body):
+    if rest_cnt > 24:
         return None
-    pos += rest_cnt * 5
-    # UTC effective(7) + UTC expiry(7) + tod_cnt(1)
-    pos += 14
-    tod_cnt = body[pos] if pos < len(body) else 0
-    pos += 1
-    # Each ToD filter is typically 4B
-    if tod_cnt <= 16:
-        pos += tod_cnt * 4
-    seg_locs = _scan_track_locs(body, max(4, pos - 2))
+
+    # Parse binary Restrictions (4B each: speed, train_type, head_end, restricted) + Timestamps + Segments
+    rest_entries: List[Tuple[int, str]] = []
+    seg_entries: List[Tuple[int, float, float, str, int]] = []
+    eff_utc: Optional[str] = None
+    exp_utc: Optional[str] = None
+    parsed_structured_hdr = False
+
+    if pos + rest_cnt * 4 + 17 <= len(body):
+        cand_rest: List[Tuple[int, str]] = []
+        rp = pos
+        for _ in range(rest_cnt):
+            spd_v = body[rp]
+            ttype_v = body[rp + 1]
+            tname_v = _EMP_1041_TRAIN_TYPES.get(ttype_v, f"T{ttype_v}")
+            cand_rest.append((spd_v, tname_v))
+            rp += 4
+        # TTC(1B) + Eff(7B) + Exp(7B) + tod_cnt(1B) + tod_cnt*4B + unk(1B) + seg_cnt(1B)
+        cand_eff = _decode_utc_datetime_7(body, rp + 1)
+        cand_exp = _decode_utc_datetime_7(body, rp + 8)
+        tod_c = body[rp + 15]
+        seg_p = rp + 16 + (tod_c * 4 if tod_c <= 16 else 0) + 1
+        if tod_c <= 16 and seg_p < len(body):
+            seg_cnt = body[seg_p]
+            if seg_cnt <= 24:
+                sp = seg_p + 1
+                cand_segs: List[Tuple[int, float, float, str, int]] = []
+                seg_ok = True
+                for _ in range(seg_cnt):
+                    if sp + 17 > len(body):
+                        seg_ok = False
+                        break
+                    sdir = body[sp]
+                    mp1 = int.from_bytes(body[sp + 1 : sp + 5], "big") / 10000.0
+                    mp2 = int.from_bytes(body[sp + 7 : sp + 11], "big") / 10000.0
+                    tlen = body[sp + 13]
+                    if not (1 <= tlen <= 24 and sp + 17 + tlen <= len(body)):
+                        seg_ok = False
+                        break
+                    trk_raw = body[sp + 14 : sp + 14 + tlen]
+                    if not all(32 <= c < 127 for c in trk_raw):
+                        seg_ok = False
+                        break
+                    trk_nm = " ".join(trk_raw.decode("latin-1", errors="ignore").split())
+                    seg_sub = _u16_at(body, sp + 14 + tlen) or (sub_id or 0)
+                    cand_segs.append((sdir, mp1, mp2, trk_nm, seg_sub))
+                    sp += 17 + tlen
+                # Accept exact ITCM schema when either seg_cnt >= 1 validated cleanly or 0 segments preceded text
+                if seg_ok and (seg_cnt > 0 or (sp + 8 <= len(body))):
+                    rest_entries = cand_rest
+                    seg_entries = cand_segs
+                    eff_utc = cand_eff
+                    exp_utc = cand_exp
+                    pos = sp
+                    parsed_structured_hdr = True
+
+    seg_locs = []
+    if not parsed_structured_hdr:
+        if pos + rest_cnt * 5 + 15 > len(body):
+            partial_chunks = _extract_full_ascii_strings(body[max(4, pos):], min_len=3, sanitize=True, preserve_newlines=True)
+            head = f"BULLETIN #{bnum_txt.strip()}" + (f" Sub {sub_id}" if sub_id else "")
+            if partial_chunks:
+                extra["detail_text"] = sanitize_emp_text(head + "\n" + "\n".join(partial_chunks), preserve_newlines=True)
+                return sanitize_emp_text(f"{head} | {partial_chunks[0]}")
+            return head
+        pos += rest_cnt * 5
+        pos += 14
+        tod_cnt = body[pos] if pos < len(body) else 0
+        pos += 1
+        if tod_cnt <= 16:
+            pos += tod_cnt * 4
+        seg_locs = _scan_track_locs(body, max(4, pos - 2))
+
+    # Build Speed Restrictions & Track/Segment summaries cleanly
+    spd_short = ""
+    spd_detail = ""
+    if rest_entries:
+        extra["bulletin_speeds"] = [{"speed_mph": s, "train_type": tn} for s, tn in rest_entries]
+        uniq_spds = sorted({s for s, _ in rest_entries})
+        if len(uniq_spds) == 1:
+            s_only = uniq_spds[0]
+            spd_short = f"{s_only}MPH"
+            tnames = [tn for _, tn in rest_entries]
+            spd_detail = f"Speed: {s_only} MPH ({', '.join(tnames)})"
+        else:
+            spd_short = "/".join(str(s) for s in uniq_spds) + "MPH"
+            spd_detail = "Speeds: " + ", ".join(f"{tn} {s} MPH" for s, tn in rest_entries)
+
     trk_s = ""
-    if seg_locs:
+    trk_detail = ""
+    if seg_entries:
+        extra["bulletin_tracks"] = [
+            {"direction": sdir, "mp_start": mp1, "mp_end": mp2, "track": tn, "subdiv": ssub}
+            for sdir, mp1, mp2, tn, ssub in seg_entries
+        ]
+        all_mps = [v for _, m1, m2, _, _ in seg_entries for v in (m1, m2)]
+        mp_lo, mp_hi = min(all_mps), max(all_mps)
+        mp_str = f"MP {mp_lo:.2f}" if abs(mp_hi - mp_lo) < 0.01 else f"MP {mp_lo:.2f}-{mp_hi:.2f}"
+        uniq_trks: List[str] = []
+        for _, _, _, tn, _ in seg_entries:
+            if tn and tn not in uniq_trks:
+                uniq_trks.append(tn)
+        trk_list_str = ",".join(uniq_trks)
+        trk_s = f"{mp_str} {trk_list_str}".strip()
+        trk_items: List[str] = []
+        for sdir, mp1, mp2, tn, _ in seg_entries:
+            seg_mp = f"MP {mp1:.3f}" if abs(mp2 - mp1) < 0.0005 else f"MP {mp1:.3f}-{mp2:.3f}"
+            dir_lbl = _EMP_1041_DIRECTIONS.get(sdir, "")
+            dir_part = f" ({dir_lbl})" if (dir_lbl and sdir not in (0, 2)) else ""
+            trk_items.append(f"{tn} {seg_mp}{dir_part}".strip())
+        trk_detail = "Tracks: " + " | ".join(trk_items)
+    elif seg_locs:
         mps = [l[2] for l in seg_locs]
         mp_lo, mp_hi = min(mps), max(mps)
         trk_name = seg_locs[0][3]
@@ -810,25 +1096,98 @@ def _decode_emp_1041(body: bytes, extra: Dict[str, Any]) -> Optional[str]:
         trk_s = f"{mp_str} {trk_name}".strip()
         pos = max(pos, seg_locs[-1][1])
 
-    # Search forward for length-prefixed Summary string (`Restriction ...` / `RearEndProtection ...`)
+    # Try exact ITCM 1041 structure first: Summary (len-prefixed) + line_cnt + line_cnt * Line (len-prefixed)
+    scan_lo = max(4, pos if parsed_structured_hdr else (seg_locs[-1][1] - 2 if seg_locs else pos - 6))
     summary_txt = ""
-    for k in range(max(pos - 6, 14), max(pos - 6, len(body) - 10)):
-        cand, nxt = _read_len_ascii(body, k)
-        if cand and len(cand) >= 12 and (cand[0].isalnum()) and (
-            cand.startswith("Restriction")
-            or cand.startswith("RearEnd")
-            or "GRD XNG" in cand
-            or "Bulletin" in cand
-        ):
-            summary_txt = sanitize_emp_text(cand)
-            break
+    struct_lines: List[str] = []
+    first_chunk_start = None
+    for k in range(scan_lo, max(scan_lo, len(body) - 10)):
+        if k > 0 and chr(body[k - 1]).isalnum():
+            continue
+        s0, p0 = _read_len_ascii(body, k)
+        if not s0 or len(s0) < 12 or not s0[0].isalnum() or p0 >= len(body):
+            continue
+        lcnt = body[p0]
+        if 1 <= lcnt <= 24:
+            ptr = p0 + 1
+            parsed_lns: List[str] = []
+            truncated_tail = False
+            for _ in range(lcnt):
+                ln_txt, nxt_ptr = _read_len_ascii(body, ptr)
+                if ln_txt is None:
+                    # Handle incomplete/fragmented tail cleanly if line text was truncated mid-stream at buffer end
+                    if ptr + 1 < len(body) and body[ptr] >= 4:
+                        rem_tail = body[ptr + 1 :]
+                        if len(rem_tail) >= 3 and all(32 <= c < 127 for c in rem_tail):
+                            parsed_lns.append(rem_tail.decode("latin-1", errors="ignore"))
+                            truncated_tail = True
+                    break
+                parsed_lns.append(ln_txt)
+                ptr = nxt_ptr
+            if (len(parsed_lns) == lcnt and parsed_lns) or (truncated_tail and parsed_lns):
+                summary_txt = sanitize_emp_text(s0)
+                struct_lines = [sanitize_emp_text(x, preserve_newlines=True) for x in parsed_lns if x and x.strip()]
+                first_chunk_start = k
+                break
+
+    # Fallback scan for length-prefixed / printable text chunks (synthetic or partial bulletins)
+    all_chunks: List[str] = []
+    if not struct_lines:
+        for k in range(max(pos - 6, 14), max(pos - 6, len(body) - 10)):
+            cand, _ = _read_len_ascii(body, k)
+            if cand and len(cand) >= 12 and (cand[0].isalnum()) and (
+                cand.startswith("Restriction")
+                or cand.startswith("RearEnd")
+                or "GRD XNG" in cand
+                or "Bulletin" in cand
+            ):
+                if not summary_txt:
+                    summary_txt = sanitize_emp_text(cand)
+                first_chunk_start = k
+                break
+
+        scan_from = pos if pos < len(body) else max(4, pos - 6)
+        if first_chunk_start is not None and first_chunk_start < scan_from:
+            scan_from = first_chunk_start
+        all_chunks = _extract_full_ascii_strings(body[scan_from:], min_len=3, sanitize=True, preserve_newlines=True)
+        if not summary_txt and all_chunks:
+            summary_txt = sanitize_emp_text(all_chunks[0])
 
     head_parts = [f"BULLETIN #{bnum_txt.strip()}"]
     if sub_id:
         head_parts.append(f"Sub {sub_id}")
+    if spd_short:
+        head_parts.append(spd_short)
     if trk_s:
         head_parts.append(trk_s)
-    head = " ".join(head_parts[:2]) + (f" {trk_s}" if trk_s else "")
+    head = " ".join(head_parts)
+
+    det_hdr_parts = [f"BULLETIN #{bnum_txt.strip()}" + (f" ({scac_txt})" if scac_txt else "")]
+    if sub_id:
+        det_hdr_parts.append(f"Sub {sub_id}")
+    if eff_utc:
+        det_hdr_parts.append(f"Eff: {eff_utc}")
+    if exp_utc:
+        det_hdr_parts.append(f"Exp: {exp_utc}")
+
+    detail_lines: List[str] = [" | ".join(det_hdr_parts)]
+    if spd_detail:
+        detail_lines.append(spd_detail)
+    if trk_detail:
+        detail_lines.append(trk_detail)
+    if struct_lines:
+        for ln in struct_lines:
+            if ln and ln not in detail_lines:
+                detail_lines.append(ln)
+        if summary_txt and summary_txt not in detail_lines:
+            detail_lines.append(summary_txt)
+    elif all_chunks:
+        detail_lines.extend(all_chunks)
+    elif summary_txt:
+        detail_lines.append(summary_txt)
+
+    extra["detail_text"] = sanitize_emp_text("\n".join(detail_lines), preserve_newlines=True)
+
     if summary_txt:
         return sanitize_emp_text(f"{head} | {summary_txt}")
     return head
@@ -1111,6 +1470,180 @@ def _u16_at(buf: bytes, idx: int) -> Optional[int]:
     return (buf[idx] << 8) | buf[idx + 1]
 
 
+def _is_bulletin_emp(eid_str: str, emsg_name: str = "") -> bool:
+    return str(eid_str or "").strip() == "1041" or "bulletin" in str(emsg_name or "").lower()
+
+
+def _is_diagnostic_emp(eid_str: str, emsg_name: str = "") -> bool:
+    return str(eid_str or "").strip() in ("2202", "2088", "10209") or "diagnostic" in str(emsg_name or "").lower()
+
+
+def _is_fault_emp(eid_str: str, emsg_name: str = "") -> bool:
+    return str(eid_str or "").strip() in ("2081", "2087", "6005") or "fault" in str(emsg_name or "").lower()
+
+
+def _is_warning_emp(eid_str: str, emsg_name: str = "") -> bool:
+    return str(eid_str or "").strip() == "2083" or "warning" in str(emsg_name or "").lower()
+
+
+def _decode_emp_2083(body: bytes, extra: Dict[str, Any]) -> Optional[str]:
+    """Decodes WRE PTC Warning (2083 / 0x0823): train, version, warning code, text, and track locations."""
+    if len(body) < 10 or body[4:8] != b"WRE ":
+        return None
+    scac = body[:4].decode("latin-1", errors="ignore").strip()
+    pos = 9
+    train_txt = ""
+    if pos < len(body):
+        if body[pos] == 0:
+            pos += 1
+        else:
+            t_val, nxt = _read_len_ascii(body, pos)
+            if t_val is not None:
+                train_txt = sanitize_emp_text(t_val.strip())
+                pos = nxt
+    ver_txt = ""
+    if pos < len(body):
+        v_val, nxt = _read_len_ascii(body, pos)
+        if v_val is not None:
+            ver_txt = v_val.strip()
+            pos = nxt
+
+    warn_code: Optional[int] = None
+    warn_text = ""
+    loc_start = pos
+    if pos + 3 < len(body):
+        cand_code = (body[pos + 1] << 8) | body[pos + 2]
+        w_val, k_end = _read_len_ascii(body, pos + 3)
+        if w_val and len(w_val.strip()) >= 3:
+            warn_code = cand_code
+            warn_text = sanitize_emp_text(w_val.strip())
+            loc_start = k_end
+
+    locs = _scan_track_locs(body, loc_start) if loc_start < len(body) else []
+    if warn_text:
+        if train_txt:
+            extra["train_name"] = train_txt
+        if warn_code is not None:
+            extra["warning_code"] = warn_code
+        parts: List[str] = []
+        if train_txt:
+            parts.append(f"train {train_txt}: {warn_text}")
+        else:
+            parts.append(warn_text)
+        if locs:
+            mps = [l[2] for l in locs]
+            mp_lo, mp_hi = min(mps), max(mps)
+            mp_s = f"MP {mp_lo:.2f}" if abs(mp_hi - mp_lo) < 0.01 else f"MP {mp_lo:.2f}-{mp_hi:.2f}"
+            trks = []
+            for l in locs:
+                if l[3] and l[3] not in trks:
+                    trks.append(l[3])
+            parts.append(f"{mp_s} {','.join(trks)}".strip())
+        summary = f"WARN {' | '.join(parts)}" + (f" (code {warn_code})" if warn_code is not None else "")
+        summary = sanitize_emp_text(summary)
+        extra["fault_alert"] = summary
+        det_lines = [summary]
+        if scac or ver_txt:
+            meta_p = [p for p in (scac, f"ver {ver_txt}" if ver_txt else "") if p]
+            if meta_p:
+                det_lines.append(" | ".join(meta_p))
+        all_ascii = _extract_full_ascii_strings(body[8:], min_len=3, sanitize=True)
+        if all_ascii:
+            det_lines.append("ASCII: " + " | ".join(all_ascii))
+        extra["detail_text"] = "\n".join(det_lines)
+        return summary
+
+    p_txt = _extract_printable_fields(body[9:], max_items=4)
+    if p_txt:
+        out_s = sanitize_emp_text(f"WARN {p_txt}")
+        extra["fault_alert"] = out_s
+        return out_s
+    return None
+
+
+def _is_len_ascii_chunk(
+    buf: bytes,
+    idx: int,
+    _depth: int = 0,
+    at_boundary: bool = False,
+) -> Optional[Tuple[str, int]]:
+    """Checks whether `buf[idx]` begins a length-prefixed printable ASCII string."""
+    n = len(buf)
+    if idx < 0 or idx >= n:
+        return None
+    ln = buf[idx]
+    if ln < 3 or ln > 240 or idx + 1 + ln > n:
+        return None
+    sub = buf[idx + 1 : idx + 1 + ln]
+    if not all(32 <= c < 127 for c in sub):
+        return None
+    nxt = idx + 1 + ln
+    if ln < 32:
+        if ln in (9, 10, 13) and nxt < n and 32 <= buf[nxt] < 127:
+            return None
+        return sub.decode("latin-1", errors="ignore"), nxt
+    # For printable length bytes (>=32), require clean boundaries so raw prose isn't clipped
+    prev_ws_pad = idx > 0 and buf[idx - 1] == 32 and (idx >= 2 and buf[idx - 2] in (0, 32))
+    if not (at_boundary or _depth > 0 or idx == 0 or buf[idx - 1] < 32 or buf[idx - 1] >= 127 or prev_ws_pad):
+        return None
+    chain_ok = False
+    if nxt == n or buf[nxt] < 32 or buf[nxt] >= 127:
+        chain_ok = True
+    elif _depth < 32 and _is_len_ascii_chunk(buf, nxt, _depth + 1, at_boundary=True) is not None:
+        chain_ok = True
+    if not chain_ok:
+        return None
+    if 65 <= ln <= 90 and 97 <= sub[0] <= 122 and nxt < n and 32 <= buf[nxt] < 127:
+        return None
+    return sub.decode("latin-1", errors="ignore"), nxt
+
+
+def _extract_full_ascii_strings(
+    buf: bytes,
+    min_len: int = 3,
+    sanitize: bool = True,
+    preserve_newlines: bool = False,
+) -> List[str]:
+    """Extracts all printable ASCII strings/runs in order without item or length truncation."""
+    if not buf:
+        return []
+    out: List[str] = []
+    n = len(buf)
+    i = 0
+    prev_lp_end = -1
+    while i < n:
+        lp = _is_len_ascii_chunk(buf, i, at_boundary=(i == prev_lp_end))
+        if lp is not None:
+            raw_s, nxt = lp
+            s = raw_s.strip()
+            if s and (len(s) >= min_len or (i == 0 and len(s) >= 2 and s.isupper() and s.isalpha())):
+                if sum(1 for c in s if c.isalnum()) >= 2:
+                    cleaned = sanitize_emp_text(s, preserve_newlines=preserve_newlines) if sanitize else " ".join(s.split())
+                    if cleaned and (not out or out[-1] != cleaned):
+                        out.append(cleaned)
+            prev_lp_end = nxt
+            i = nxt
+            continue
+
+        if 32 <= buf[i] < 127:
+            e = i + 1
+            while e < n and 32 <= buf[e] < 127:
+                e += 1
+            s = buf[i:e].decode("latin-1", errors="ignore").strip()
+            if s and (
+                (len(s) >= min_len and sum(1 for c in s if c.isalnum()) >= 2)
+                or (i == 0 and len(s) >= 2 and s.isupper() and s.isalpha())
+            ):
+                cleaned = sanitize_emp_text(s, preserve_newlines=preserve_newlines) if sanitize else " ".join(s.split())
+                if cleaned and (not out or out[-1] != cleaned):
+                    out.append(cleaned)
+            i = e
+            continue
+
+        i += 1
+    return out
+
+
 def _extract_printable_fields(buf: bytes, max_items: int = 6) -> str:
     """Fast extraction of length-prefixed/TLV/ASCII phrases without brute-force trig."""
     items: List[str] = []
@@ -1125,7 +1658,7 @@ def _extract_printable_fields(buf: bytes, max_items: int = 6) -> str:
             s = s[:-4].strip()
         if s and s not in seen:
             seen.add(s)
-            items.append(s[:48])
+            items.append(s[:160])
 
     # Explicit coordinate text check
     for m_pos in _RE_POS_TEXT.finditer(buf):
@@ -1189,6 +1722,48 @@ def summarize_emp_body(
         lla = _extract_text_gps(body) or _extract_text_gps(scan_src)
         if lla:
             extra["lat"], extra["lon"] = lla
+
+    all_faults = extra.pop("_all_faults_", None)
+    sys_lbl = extra.pop("_sys_state_lbl_", "")
+    if not extra.get("detail_text"):
+        is_bul = _is_bulletin_emp(emsg_id, emsg_name)
+        is_diag = _is_diagnostic_emp(emsg_id, emsg_name)
+        is_flt = _is_fault_emp(emsg_id, emsg_name)
+        is_warn = _is_warning_emp(emsg_id, emsg_name)
+        if is_bul or is_diag or is_flt or is_warn:
+            ascii_src = body if body else (raw_stream or b"")
+            ascii_strs = _extract_full_ascii_strings(
+                ascii_src,
+                min_len=3,
+                sanitize=True,
+                preserve_newlines=is_bul,
+            )
+            detail_parts: List[str] = []
+            if is_flt and all_faults:
+                prefix = f"{sys_lbl} | " if sys_lbl else ""
+                detail_parts.append(f"{prefix}{' ; '.join(all_faults)}")
+            elif summary_txt:
+                detail_parts.append(summary_txt)
+
+            if is_bul and ascii_strs:
+                full_bul_txt = "\n".join(ascii_strs)
+                if not detail_parts:
+                    detail_parts.append(full_bul_txt)
+                elif full_bul_txt != detail_parts[0] and full_bul_txt not in detail_parts[0]:
+                    if detail_parts[0] in full_bul_txt:
+                        detail_parts = [full_bul_txt]
+                    else:
+                        detail_parts.append(full_bul_txt)
+            elif ascii_strs:
+                ascii_joined = " | ".join(ascii_strs)
+                if not detail_parts:
+                    detail_parts.append(ascii_joined)
+                elif ascii_joined != detail_parts[0]:
+                    detail_parts.append(f"ASCII: {ascii_joined}")
+
+            if detail_parts:
+                extra["detail_text"] = "\n".join(detail_parts)
+
     return summary_txt, extra
 
 
@@ -1319,7 +1894,12 @@ def _summarize_emp_body_inner(
                     break
                 lines.append(sanitize_emp_text(chunk.decode("latin-1")))
                 k += 1 + body[k]
-            snippet = " | ".join(ln for ln in lines[:3] if ln)
+            all_lines = [ln for ln in lines if ln]
+            if all_lines:
+                extra["detail_text"] = sanitize_emp_text(f"{title}\n" + "\n".join(all_lines), preserve_newlines=True)
+            else:
+                extra["detail_text"] = sanitize_emp_text(title)
+            snippet = " | ".join(all_lines[:3])
             return sanitize_emp_text(f"{title}: {snippet}" if snippet else title), extra
 
     # 5. Position Report (2080) & System State (2010) - targeted offset ECEF only
@@ -1370,9 +1950,9 @@ def _summarize_emp_body_inner(
             if p_txt:
                 return sanitize_emp_text(f'"{p_txt}" -> {a_txt or "?"}'), extra
         else:
-            p_txt = _extract_printable_fields(body[9:], max_items=4)
-            if p_txt:
-                return f"WARN {p_txt}", extra
+            out_2083 = _decode_emp_2083(body, extra)
+            if out_2083:
+                return out_2083, extra
 
     # 7. WIU Status / Subscription (5100, 1500, 1501, 2500, 2501)
     if eid_int in (1500, 1501, 2500, 2501, 5100) and len(body) >= 8:
@@ -1436,6 +2016,7 @@ class EmpReassembler:
         self.max_sessions = max(16, int(max_sessions))
         self.session_ttl_sec = max(5.0, float(session_ttl_sec))
         self.sessions: Dict[Tuple[str, str, int], dict] = {}
+        self._orphan_frags: Dict[Tuple[str, str, int], dict] = {}
         self._last_prune_ts: float = 0.0
         self._next_session_uid: int = 0
 
@@ -1465,6 +2046,37 @@ class EmpReassembler:
         while len(self.sessions) > self.max_sessions:
             oldest_k = min(self.sessions.keys(), key=lambda k: self.sessions[k].get("last_ts", 0.0))
             del self.sessions[oldest_k]
+        exp_o = [k for k, v in self._orphan_frags.items() if v.get("last_ts", 0.0) < cutoff]
+        for k in exp_o:
+            del self._orphan_frags[k]
+        while len(self._orphan_frags) > 128:
+            oldest_ok = min(self._orphan_frags.keys(), key=lambda k: self._orphan_frags[k].get("last_ts", 0.0))
+            del self._orphan_frags[oldest_ok]
+
+    def buffer_orphan_continuation(
+        self,
+        src: Any,
+        dst: Any,
+        ser_no: Any,
+        seq: int,
+        frag_bytes: bytes,
+        now: float,
+    ) -> None:
+        """Buffers out-of-order continuation fragments arriving shortly before seq=0."""
+        seq_i = int(seq)
+        if seq_i <= 0 or not frag_bytes:
+            return
+        key = self.make_key(src, dst, ser_no)
+        rec = self._orphan_frags.get(key)
+        if rec is None:
+            if len(self._orphan_frags) >= 128:
+                self.prune_stale(now + 3.0)
+            rec = {"last_ts": now, "frags": {}}
+            self._orphan_frags[key] = rec
+        rec["last_ts"] = now
+        prev_b = rec["frags"].get(seq_i)
+        if prev_b is None or len(frag_bytes) > len(prev_b):
+            rec["frags"][seq_i] = bytes(frag_bytes)
 
     def ingest_init(
         self,
@@ -1482,7 +2094,42 @@ class EmpReassembler:
         now: float,
     ) -> dict:
         key = self.make_key(src, dst, ser_no)
+        seq_i = int(seq)
+        emp_len_i = max(0, int(emp_len or 0))
+        init_b = bytes(init_body or b"")
+        orphan = self._orphan_frags.pop(key, None)
+
+        prev = self.sessions.get(key)
+        if (
+            prev is not None
+            and (now - float(prev.get("last_ts", 0.0) or 0.0)) <= self.session_ttl_sec
+            and prev.get("emsg_id") == str(emsg_id)
+            and prev.get("emp_len") == emp_len_i
+            and prev.get("to_addr", "") == str(to_addr or "")
+            and prev.get("from_addr", "") == str(from_addr or "")
+            and bool(prev.get("private")) == bool(private)
+        ):
+            existing_b0 = prev["frags"].get(seq_i, b"")
+            if not existing_b0 or not init_b or existing_b0[:16] == init_b[:16]:
+                prev["last_ts"] = now
+                if not private and len(init_b) > len(existing_b0):
+                    prev["frags"][seq_i] = init_b
+                if not private and orphan and isinstance(orphan.get("frags"), dict):
+                    for o_seq, o_bytes in orphan["frags"].items():
+                        if o_seq > 0 and (o_seq not in prev["frags"] or len(o_bytes) > len(prev["frags"][o_seq])):
+                            prev["frags"][o_seq] = o_bytes
+                            if o_seq not in prev["seq_order"]:
+                                prev["seq_order"].append(o_seq)
+                return prev
+
         self._next_session_uid += 1
+        frags_map = {} if private else {seq_i: init_b}
+        seq_order = [seq_i]
+        if not private and orphan and isinstance(orphan.get("frags"), dict):
+            for o_seq, o_bytes in sorted(orphan["frags"].items()):
+                if o_seq > 0:
+                    frags_map[o_seq] = o_bytes
+                    seq_order.append(o_seq)
         sess = {
             "session_uid": self._next_session_uid,
             "key": key,
@@ -1493,12 +2140,12 @@ class EmpReassembler:
             "emsg_name": str(emsg_name or ""),
             "to_addr": str(to_addr or ""),
             "from_addr": str(from_addr or ""),
-            "emp_len": max(0, int(emp_len or 0)),
+            "emp_len": emp_len_i,
             "private": bool(private),
-            "frags": {} if private else {int(seq): bytes(init_body or b"")},
+            "frags": frags_map,
             "first_ts": now,
             "last_ts": now,
-            "seq_order": [int(seq)],
+            "seq_order": seq_order,
         }
         self.sessions[key] = sess
         if len(self.sessions) > self.max_sessions:
@@ -1564,7 +2211,7 @@ class EmpPanel:
         self.fade_timeout_sec: float = 120.0
         self.expire_timeout_sec: float = 900.0
         self.sticky_summary_ttl_sec: float = 90.0
-        self.history_maxlen: int = 8
+        self.history_maxlen: int = 35
         self.max_conversations: int = 200
 
         self.red_alert_ids: Set[str] = set(DEFAULT_RED_ALERT_MSG_IDS)
@@ -1592,6 +2239,7 @@ class EmpPanel:
         fade_timeout_sec: Optional[float] = None,
         expire_timeout_sec: Optional[float] = None,
         sticky_summary_ttl_sec: Optional[float] = None,
+        history_maxlen: Optional[int] = None,
         **_ignored_kwargs: Any,
     ):
         if tracking_enabled is not None:
@@ -1626,6 +2274,16 @@ class EmpPanel:
         if sticky_summary_ttl_sec is not None:
             try:
                 self.sticky_summary_ttl_sec = max(0.0, float(sticky_summary_ttl_sec))
+            except (ValueError, TypeError):
+                pass
+        if history_maxlen is not None:
+            try:
+                new_hlen = max(1, int(history_maxlen))
+                if new_hlen != self.history_maxlen:
+                    self.history_maxlen = new_hlen
+                    for rec in self.conversations.values():
+                        old_q = rec.get("recent_msgs")
+                        rec["recent_msgs"] = deque(old_q or (), maxlen=new_hlen)
             except (ValueError, TypeError):
                 pass
 
@@ -1760,6 +2418,7 @@ class EmpPanel:
             new_lon = round(float(extra["lon"]), 6) if (extra and extra.get("lon") is not None) else None
 
             # Record non-private message into bounded in-memory per-link ring buffer
+            detail_txt = str(extra.get("detail_text") or "").strip() if isinstance(extra, dict) else ""
             if not sess.get("private"):
                 hist_entry = {
                     "_session_uid": sess_uid,
@@ -1773,25 +2432,28 @@ class EmpPanel:
                     "channel": int(channel or 0),
                     "rssi": round(float(rssi_val), 1),
                 }
+                if detail_txt and detail_txt != summary_txt:
+                    hist_entry["details"] = detail_txt
                 if new_lat is not None and new_lon is not None:
                     hist_entry["lat"] = new_lat
                     hist_entry["lon"] = new_lon
                 recent_q = rec["recent_msgs"]
-                if (
-                    recent_q
-                    and sess_uid is not None
-                    and recent_q[0].get("_session_uid") == sess_uid
-                ):
-                    recent_q[0] = hist_entry
+                replaced_q = False
+                if sess_uid is not None:
+                    for qi, qitem in enumerate(recent_q):
+                        if qitem.get("_session_uid") == sess_uid:
+                            recent_q[qi] = hist_entry
+                            replaced_q = True
+                            break
                 elif (
                     recent_q
-                    and sess_uid is None
                     and recent_q[0].get("emsg_id") == emsg_id
                     and recent_q[0].get("ser_no") == ser_no_i
                     and not recent_q[0].get("complete", True)
                 ):
                     recent_q[0] = hist_entry
-                else:
+                    replaced_q = True
+                if not replaced_q:
                     recent_q.appendleft(hist_entry)
 
             # Sticky signal priority: prevent acks/confirmations/routine chatter from clobbering substantive reports
@@ -1816,6 +2478,8 @@ class EmpPanel:
                 rec["tier"] = tier
                 rec["summary"] = summary_txt
                 rec["sticky_summary"] = summary_txt
+                rec["details"] = detail_txt
+                rec["sticky_details"] = detail_txt
                 rec["sticky_rank"] = new_rank
                 rec["sticky_ts"] = now
                 rec["sticky_session_uid"] = sess_uid
@@ -1890,8 +2554,8 @@ class EmpPanel:
                 raw_txt = f"{to_addr} {from_addr} " + bytes(
                     x & 0xFF for x in (parsed_pkt.get("_emp_rest_bytes_") or ()) if isinstance(x, int)
                 ).decode("latin-1", errors="ignore")
-                if re.search(r"(?i)foreman|\bEIC\b|employee in charge", raw_txt):
-                    # Redact foreman/EIC names inside scroll text while permitting sanitized bulletin tracking
+                if re.search(r"(?i)foreman|engineer|employee|\bEIC\b|contact|conductor|flagman|pilot|\bTAT\s*#", raw_txt):
+                    # Redact foreman/engineer/employee/EIC/TAT names inside scroll text while permitting sanitized bulletin tracking
                     if parsed_pkt.get("_scroll_ptc_"):
                         parsed_pkt["_scroll_ptc_"] = sanitize_emp_text(parsed_pkt["_scroll_ptc_"])
 
@@ -1954,11 +2618,10 @@ class EmpPanel:
                 now=ts,
                 raw_stream=rest_raw if not is_priv else None,
             )
+            conv_key_init = f"{format_emp_endpoint(from_addr, src)}->{format_emp_endpoint(to_addr, dst)}"
             if extra:
                 parsed_pkt["_emp_extra_"] = extra
-                parsed_pkt["_emp_summary_"] = self.conversations.get(
-                    f"{format_emp_endpoint(from_addr, src)}->{format_emp_endpoint(to_addr, dst)}", {}
-                ).get("summary", "")
+                parsed_pkt["_emp_summary_"] = self.conversations.get(conv_key_init, {}).get("summary", "")
             return {
                 "private": is_priv,
                 "emsg_id": emsg_id,
@@ -1966,9 +2629,17 @@ class EmpPanel:
                 "tier": self.classify_tier(emsg_id),
                 "tracked": True,
                 "extra": extra,
+                "conv_key": conv_key_init,
+                "entry": self.conversations.get(conv_key_init),
             }
 
-        # Case B: Continuation fragment falling through to generic x70_rules.json (_emp_tail_)
+        # Case B: Continuation fragment falling through to x70_rules.json (_emp_tail_)
+        # OR grabbed by an intermediate Class D rule (e.g. loco_rules.json) carrying raw wire bytes
+        frag_src = src
+        frag_dst = None
+        frag_ser = None
+        frag_seq = None
+        frag_bytes: Optional[bytes] = None
         emp_tail = parsed_pkt.get("_emp_tail_")
         if isinstance(emp_tail, list) and len(emp_tail) >= 6:
             # Byte layout starting at offset 8 from x70_rules (_node_id_ was bytes 5..7 = _src_):
@@ -1976,17 +2647,34 @@ class EmpPanel:
             frag_dst = (int(emp_tail[0]) << 16) | (int(emp_tail[1]) << 8) | int(emp_tail[2])
             frag_ser = int(emp_tail[3])
             frag_seq = int(emp_tail[4])
+            frag_bytes = bytes(int(x) & 0xFF for x in emp_tail[6:])
+        else:
+            raw_hex_s = str(parsed_pkt.get("_raw_hex_") or parsed_pkt.get("raw_hex") or "").strip()
+            if raw_hex_s and len(raw_hex_s) >= 30 and len(raw_hex_s) % 2 == 0:
+                try:
+                    wb = bytes.fromhex(raw_hex_s)
+                    if len(wb) >= 15 and ((wb[3] >> 4) in (5, 7)) and wb[12] > 0:
+                        frag_src = int.from_bytes(wb[5:8], "big")
+                        frag_dst = int.from_bytes(wb[8:11], "big")
+                        frag_ser = int(wb[11])
+                        frag_seq = int(wb[12])
+                        frag_bytes = bytes(wb[14:])
+                except ValueError:
+                    frag_bytes = None
+
+        if frag_bytes is not None and frag_dst is not None and frag_ser is not None and frag_seq is not None:
             if frag_seq <= 0:
                 return None
-            if not self.reassembler.has_active_session(src, frag_dst, frag_ser):
+            if not self.reassembler.has_active_session(frag_src, frag_dst, frag_ser):
+                if self.tracking_enabled:
+                    self.reassembler.buffer_orphan_continuation(frag_src, frag_dst, frag_ser, frag_seq, frag_bytes, ts)
                 return None
-            if self.reassembler.is_session_private(src, frag_dst, frag_ser):
+            if self.reassembler.is_session_private(frag_src, frag_dst, frag_ser):
                 redact_private_emp_packet(parsed_pkt, "?", "Private Fragment")
                 return {"private": True, "tracked": False}
             if not self.tracking_enabled:
                 return None
-            frag_bytes = bytes(int(x) & 0xFF for x in emp_tail[6:])
-            sess = self.reassembler.ingest_continuation(src, frag_dst, frag_ser, frag_seq, frag_bytes, ts)
+            sess = self.reassembler.ingest_continuation(frag_src, frag_dst, frag_ser, frag_seq, frag_bytes, ts)
             if sess is None or not self.is_msg_tracked(sess["emsg_id"]):
                 return None
             body, complete = self.reassembler.assembled_body(sess)
@@ -2000,7 +2688,7 @@ class EmpPanel:
                 loco_id=loco_id,
                 now=ts,
             )
-            conv_key_c = f"{format_emp_endpoint(sess.get('from_addr'), src)}->{format_emp_endpoint(sess.get('to_addr'), frag_dst)}"
+            conv_key_c = f"{format_emp_endpoint(sess.get('from_addr'), frag_src)}->{format_emp_endpoint(sess.get('to_addr'), frag_dst)}"
             if loco_id and not parsed_pkt.get("_loco_"):
                 parsed_pkt["_loco_"] = loco_id
                 parsed_pkt["is_locomotive"] = True
@@ -2019,6 +2707,8 @@ class EmpPanel:
                 "tier": self.classify_tier(sess["emsg_id"]),
                 "tracked": True,
                 "extra": extra,
+                "conv_key": conv_key_c,
+                "entry": self.conversations.get(conv_key_c),
             }
         return None
 
@@ -2038,6 +2728,8 @@ class EmpPanel:
     def get_conversation_history(self, conv_key: str) -> dict:
         """Returns bounded in-memory message history for a specific EMP link (newest first)."""
         ck = str(conv_key or "").strip()
+        if ck.upper().startswith("LOCO:"):
+            return self.get_loco_history(ck[5:].strip())
         with self._lock:
             rec = self.conversations.get(ck) if ck else None
             if rec is None and ck:
@@ -2064,6 +2756,8 @@ class EmpPanel:
                     "channel": int(item.get("channel", 0) or 0),
                     "rssi": item.get("rssi"),
                 }
+                if item.get("details"):
+                    entry_out["details"] = item["details"]
                 if item.get("lat") is not None and item.get("lon") is not None:
                     entry_out["lat"] = item["lat"]
                     entry_out["lon"] = item["lon"]
@@ -2071,6 +2765,8 @@ class EmpPanel:
             return {
                 "ok": True,
                 "conv_key": rec.get("conv_key", ck),
+                "from_addr": rec.get("from_addr", ""),
+                "to_addr": rec.get("to_addr", ""),
                 "src": rec.get("src", ""),
                 "dst": rec.get("dst", ""),
                 "loco_id": rec.get("loco_id"),
@@ -2079,6 +2775,121 @@ class EmpPanel:
                 "sticky_superseded": bool(rec.get("sticky_superseded", False)),
                 "entries": clean_entries,
             }
+
+    @staticmethod
+    def _normalize_loco_token(val: Any) -> str:
+        raw = str(val or "").strip()
+        if not raw:
+            return ""
+        if raw.upper().startswith("LOCO-"):
+            raw = raw[5:]
+        if raw.lower().startswith(("l.", "h.")):
+            lid, _, _ = extract_loco_from_emp_addrs(raw, "")
+            if lid:
+                return str(lid).upper()
+        cleaned = re.sub(r"[^A-Za-z0-9]", "", raw).upper()
+        return cleaned
+
+    def get_loco_history(self, loco_query: str, extra_ids: Optional[Iterable[str]] = None) -> dict:
+        """Returns all bounded EMP message history entries to/from a PTC locomotive (newest first)."""
+        raw_q = str(loco_query or "").strip()
+        disp_q = raw_q[5:].strip() if raw_q.upper().startswith("LOCO-") else raw_q
+        norm_targets: Set[str] = set()
+
+        def _add_alias(tok: Any):
+            s = str(tok or "").strip()
+            if not s:
+                return
+            nk = self._normalize_loco_token(s)
+            if nk:
+                norm_targets.add(nk)
+
+        _add_alias(raw_q)
+        if extra_ids:
+            for ex in extra_ids:
+                _add_alias(ex)
+
+        combined: List[dict] = []
+        matched_links: List[str] = []
+        total_pkts = 0
+        with self._lock:
+            if not norm_targets:
+                return {
+                    "ok": False,
+                    "error": "Missing locomotive identifier",
+                    "conv_key": f"LOCO:{disp_q}",
+                    "loco_id": disp_q,
+                    "entries": [],
+                }
+            for rec in self.conversations.values():
+                rec_lid = self._normalize_loco_token(rec.get("loco_id"))
+                from_a = str(rec.get("from_addr") or "").strip()
+                to_a = str(rec.get("to_addr") or "").strip()
+                src_s = str(rec.get("src") or "").strip()
+                dst_s = str(rec.get("dst") or "").strip()
+                f_lid, _, _ = extract_loco_from_emp_addrs(from_a, "")
+                t_lid, _, _ = extract_loco_from_emp_addrs(to_a, "")
+                f_norm = self._normalize_loco_token(f_lid or src_s)
+                t_norm = self._normalize_loco_token(t_lid or dst_s)
+
+                # Match strictly by EMP locomotive endpoint identity (never shared base-station RF IDs)
+                is_from_hit = bool(f_norm and f_norm in norm_targets)
+                is_to_hit = bool(t_norm and t_norm in norm_targets)
+                is_rec_hit = bool((not f_lid and not t_lid) and rec_lid and rec_lid in norm_targets)
+                if not (is_from_hit or is_to_hit or is_rec_hit):
+                    continue
+
+                ck = str(rec.get("conv_key") or "")
+                matched_links.append(ck)
+                total_pkts += int(rec.get("packet_count", 0) or 0)
+                if is_from_hit and not is_to_hit:
+                    dir_lbl = "TX"
+                    peer_lbl = dst_s or to_a
+                elif is_to_hit and not is_from_hit:
+                    dir_lbl = "RX"
+                    peer_lbl = src_s or from_a
+                else:
+                    dir_lbl = "TX" if f_norm in norm_targets else "RX"
+                    peer_lbl = (dst_s or to_a) if dir_lbl == "TX" else (src_s or from_a)
+
+                for item in list(rec.get("recent_msgs") or ()):
+                    entry_out = {
+                        "ts": item.get("ts", 0.0),
+                        "emsg_id": item.get("emsg_id", ""),
+                        "emsg_name": item.get("emsg_name", ""),
+                        "tier": item.get("tier", "normal"),
+                        "summary": item.get("summary", ""),
+                        "complete": bool(item.get("complete", True)),
+                        "ser_no": int(item.get("ser_no", 0) or 0),
+                        "channel": int(item.get("channel", 0) or 0),
+                        "rssi": item.get("rssi"),
+                        "conv_key": ck,
+                        "from_addr": from_a,
+                        "to_addr": to_a,
+                        "src": src_s,
+                        "dst": dst_s,
+                        "direction": dir_lbl,
+                        "peer": peer_lbl,
+                    }
+                    if item.get("details"):
+                        entry_out["details"] = item["details"]
+                    if item.get("lat") is not None and item.get("lon") is not None:
+                        entry_out["lat"] = item["lat"]
+                        entry_out["lon"] = item["lon"]
+                    combined.append(entry_out)
+
+        combined.sort(
+            key=lambda e: (float(e.get("ts") or 0.0), str(e.get("conv_key") or ""), int(e.get("ser_no") or 0)),
+            reverse=True,
+        )
+        return {
+            "ok": True,
+            "conv_key": f"LOCO:{disp_q}",
+            "loco_id": disp_q,
+            "links": matched_links,
+            "packet_count": total_pkts,
+            "entries": combined,
+        }
 
     def to_state_dict(self, now: Optional[float] = None) -> dict:
         ts_now = float(now if now is not None else time.time())
@@ -2111,6 +2922,7 @@ class EmpPanel:
                     "tier": rec.get("tier", "normal"),
                     "persistent": is_persistent,
                     "summary": rec.get("summary", ""),
+                    **({"details": rec["details"]} if rec.get("details") and rec.get("details") != rec.get("summary", "") else {}),
                     "complete": bool(rec.get("complete", True)),
                     "frags_count": int(rec.get("frags_count", 1)),
                     "packet_count": int(rec.get("packet_count", 0)),
@@ -2128,6 +2940,16 @@ class EmpPanel:
                     "high_watermark_rssi": rec.get("high_watermark_rssi"),
                     "lat": rec.get("lat"),
                     "lon": rec.get("lon"),
+                    **(
+                        {
+                            "special_loco_key": rec.get("special_loco_key"),
+                            "special_loco_name": rec.get("special_loco_name"),
+                            "special_loco_color": rec.get("special_loco_color"),
+                            "special_loco_via": rec.get("special_loco_via"),
+                        }
+                        if rec.get("special_loco_key")
+                        else {}
+                    ),
                 })
             return {
                 "id": self.id,

@@ -20,7 +20,7 @@ Built on Pygame with anti-aliased vector rendering, the Creator allows hobbyists
 |  [ GPS-Driven Design ]      --> [ Schematic Vector Grid ]   --> [ Topological Assistant ]          |
 |  - Fullscreen Big Map (B)       - 24px Logical Grid Scale       - Auto-Connection Wiring ('a')     |
 |  - Real-World Satellite Pick    - 1-Cell Gapless Welding        - Interlocking Path Solvers        |
-|  - Grid Position Estimation     - 45-Degree Route Geometry      - Split & Join Tracks ('x')        |
+|  - Grid Position Estimation     - 45-Degree Route Geometry      - Split & Join Tracks ('p')        |
 |                                                                                                    |
 |  [ Relationship Inspector ]                                 [ Simulation & Verification ]          |
 |  - Shift+Hover: Legs, Guards & Blocks                       - All Stop ('S') & Crank Engine ('k')  |
@@ -58,7 +58,7 @@ Built on Pygame with anti-aliased vector rendering, the Creator allows hobbyists
 4. [Schematic Editing & Track Geometry Engine](#schematic-editing--track-geometry-engine)
    - [Placement Tools (Tracks, Turnouts, Signals, Crossings, Base Stations)](#placement-tools-tracks-turnouts-signals-crossings-base-stations)
    - [1-Cell Gapless Track Welding & 45-Degree Geometry](#1-cell-gapless-track-welding--45-degree-geometry)
-   - [Track Splitting (`'x'`) & Handle-Based Reshaping](#track-splitting-x--handle-based-reshaping)
+   - [Track Splitting (`'p'`) & Handle-Based Reshaping](#track-splitting-p--handle-based-reshaping)
    - [Multi-Selection, Box Selection & Bulk Movement](#multi-selection-box-selection--bulk-movement)
 5. [Topology Assistant & Connection Wiring](#topology-assistant--connection-wiring)
    - [Automatic Adjacency Suggestion (`'a'`)](#automatic-adjacency-suggestion-a)
@@ -155,9 +155,9 @@ Below is the visual gallery of the Creator's operational tools:
 
 ![ApexBOS Creator Main Editor Canvas](images/Creator/CreatorMainScreen.png)
 
-- **Toolbar (Top HUD)**: Single-click tools for saving, loading, georeferencing (`+Map(B)`), radius selection, element placement (`+Track`, `+Turnout`, `+Signal`, `+Xing`), verification (`Verify(V)`), and simulation (`Crank(K)`).
-- **Schematic Canvas**: 24-pixel logical grid with minor and major grid subdivisions, element labels, multi-head signal heads, and turnout ties.
-- **Status & Coordinates Bar (Bottom Footer)**: Shows active placement tool, cursor grid position `(X, Y)`, selection counts, undo/redo depth, and operation toasts.
+- **Toolbar (Top HUD)**: Single-click tools for saving, loading, georeferencing (`+Map(B)`), radius selection (`MapRad`), element placement (`+Track`, `+Turnout`, `+Signal`, `+Xing`, `+Base`, `+SpecLocos`, `+PTC-Clock`), verification (`Verify(V)`), and simulation (`Crank(K)`).
+- **Schematic Canvas**: 24-pixel logical grid with minor and major subdivisions, neighbor-aware resize handles (blue handles are hidden on track sides already connected/snapped to neighbors), smooth `Z`/`X` zooming, multi-head signal heads, and turnout ties.
+- **Status & Coordinates Bar (Bottom Footer)**: Shows active placement tool, cursor grid position `(X, Y)`, selection counts, undo/redo depth, `Z/X` zoom state, and operation toasts.
 
 ---
 
@@ -166,8 +166,8 @@ Below is the visual gallery of the Creator's operational tools:
 ![ApexBOS Creator Big Map Modal](images/Creator/CreatorBigMapGPS.png)
 
 - **Fullscreen GIS Navigator**: Opened with `'b'` or the `+Map(B)` button.
-- **Satellite & Street Layers**: Toggle between high-resolution ESRI Aerial Satellite imagery and OpenStreetMap cartography.
-- **Target Pinning**: Left-drag to pan; scroll wheel to zoom. Clicking drops a target locator pin showing `Picked GPS: lat, lon` and automatically calculating `Estimated Grid: (X, Y)`.
+- **Satellite & Street Layers + On-Demand OSM Overpass Overlays**: Toggle between high-resolution ESRI Aerial Satellite imagery and OpenStreetMap cartography, and fetch live OpenStreetMap railway infrastructure (**`Load Signals`**, **`Load Turnouts`**, **`Load Crossings`**, **`Load Tracks`**, **`OSM: ON/OFF`**) directly into the viewport with status feedback at the bottom of the map frame.
+- **Target Pinning & Feature Snapping**: Left-drag to pan; scroll wheel to zoom. Clicking drops a target locator pin (or snaps to a hovered OSM feature with exact coordinates) and updates `Picked GPS: lat, lon`.
 - **Define Action**: Pressing `Enter` or clicking `+ Define Element Here` opens the element selection menu.
 
 ---
@@ -185,8 +185,8 @@ Below is the visual gallery of the Creator's operational tools:
 
 ![ApexBOS Creator In-Place Property Editor](images/Creator/CreatorInplaceEditor.png)
 
-- **Floating Inspector Window**: Double-clicking or selecting an element opens its in-place property table.
-- **Field Editing**: Adjust Element ID, Display Label, Orientation, Length (Miles), WIU Address, Bit Offsets, and Adjacency links without leaving the canvas.
+- **Floating Inspector Window**: Double-clicking or selecting an element opens its in-place property table with full `ui_text_editor.py` cursor editing and key repeat.
+- **Field Editing**: Adjust Element ID, Display Label, Orientation, Length (Miles), WIU Address, **alphanumeric Base Station `Radio ID (Node ID)`**, Bit Offsets, and mutual Signal $\leftrightarrow$ Turnout guards without leaving the canvas.
 - **GPS Verification**: Includes a direct button to inspect or fine-tune GPS coordinates on a localized map inset.
 
 ---
@@ -210,7 +210,7 @@ Below is the visual gallery of the Creator's operational tools:
 - **Sim / Crank Mode**: Interactive simulation mode toggled via `Sim/Crank` HUD button. Clicking elements directly cycles signal aspects, switch points, and track occupancy.
 - **Turn All Signals to Stop (`All Stop(S)` / `'S'`)**: Instantly turns every signal across the layout to Red (Stop), triggering restrictive drop notifications and running engine simulation passes.
 - **Crank Engine (`'k'`)**: Simulates live dispatcher rules directly inside the Creator. Signals transition between Stop, Approach, and Clear; turnouts swing between Normal and Reverse; and authorized green routes light up along cleared blocks.
-- **Verification Audit (`'v'`)**: Evaluates the network for missing connections, unreferenced signals, and orphan tracks, outputting an instant diagnostic report.
+- **Verification Audit (`'v'`) & Interactive Error Highlights**: Evaluates the network for missing connections, unreferenced signals, turnout guard mismatches, and orphan tracks. Hovering any error row in the Verification Report points an arrow straight to the affected layout element, and clicking any error centers the viewport and flashes 3-second concentric highlight rings around it.
 
 ---
 
@@ -317,9 +317,9 @@ Elements can also be placed manually using the top toolbar buttons or numeric ke
 - **Magnetic Snapping**: Dragging a track endpoint within 1 grid cell of another track endpoint automatically welds them into a continuous circuit.
 - **Prototypical Angles**: Diagonal track movements strictly adhere to 45-degree angles (`NE`, `NW`, `SE`, `SW`), preserving authentic railroad board aesthetics.
 
-### Track Splitting (`'x'`) & Handle-Based Reshaping
+### Track Splitting (`'p'`) & Handle-Based Reshaping
 
-- **Splitting Blocks (`'x'`)**: Select any track segment and press `'x'`. The track splits at its midpoint into two connected segments (`T1_A` and `T1_B`), ideal for inserting intermediate signals or crossovers.
+- **Splitting Blocks (`'p'`)**: Select any track segment and press `'p'` (or click **Split(P)**). The track splits at its midpoint into two connected segments (`T1_A` and `T1_B`), ideal for inserting intermediate signals or crossovers.
 - **Endpoint Handles**: Clicking a track segment reveals cyan endpoint handles (`COLOR_HANDLE`). Dragging a handle moves that end while keeping the opposite end pinned.
 
 ### Multi-Selection, Box Selection & Bulk Movement
@@ -418,7 +418,7 @@ Above each layout element, up to five colored dots are rendered in a horizontal 
 |:---:|:---:|:---:|:---:|:---|
 | **0** | **Green** | `(40, 220, 80)` | **WIU ID Defined** | Element has a Wayside Interface Unit address (`wiu_id`) defined (or `radio_id` for base stations). |
 | **1** | **Orange** | `(255, 145, 0)` | **CTC ID Defined** | Element has an assigned Centralized Traffic Control identifier (`ctc_id`, e.g. `UP.0201.20`). |
-| **2** | **Purple** | `(185, 80, 245)` | **CTC Rules Defined** | Element has CTC interlocking rules assigned (`ctc_rules`, e.g. `K:1WG&1EG=1TE`). |
+| **2** | **Purple** | `(185, 80, 245)` | **CTC Rules Defined** | Element has CTC interlocking rules assigned (`ctc_rules`, e.g. `K11` or `!K12`). |
 | **3** | **Cyan** | `(0, 230, 255)` | **GPS Defined** | Element has real-world geographic coordinates (`gps` `[latitude, longitude]`) defined. |
 | **4** | **Red** | `(245, 50, 50)` | **Occupancy Defined** | Element has hardware track occupancy tracking configured (`has_occ_bit` or `occ_bit_offset`). |
 
@@ -439,7 +439,7 @@ The dotted line automatically adjusts its vertical position so it never collides
 #### Contextual Hover Inspection
 In addition to the visual dotted overlay, hovering the mouse cursor over any layout element presents an expanded tooltip containing all configured attributes:
 ```
-ID: T1 | 'Main 1' | WIU: 1001 | CTC: UP.1001.01 | Rules: K:1WG&1EG=1TE | GPS: (34.0522, -118.2437) | OccBit: 3 | RSSI Avg: -72.4 dBm
+ID: T1 | 'Main 1' | WIU: 1001 | CTC: UP.1001.01 | Rules: K11 | GPS: (34.0522, -118.2437) | OccBit: 3 | RSSI Avg: -72.4 dBm
 ```
 
 ---
@@ -593,7 +593,8 @@ python ApexBOSCreator.py --lat 34.1234 --lon -118.6543 --radius 25.0 layouts/my_
 | `1` – `9` | Canvas | **Select Placement Tool**: Activates Track (`1`), Turnout (`2`), Signal (`3`), etc. |
 | `0` | Canvas | **Track Jump Tool**: Activates broken-line track connector placement. |
 | `A` | Selected Elem | **Topology Assistant**: Auto-wires neighbors and route links. |
-| `X` | Selected Track | **Split Track**: Divides selected track segment into two halves. |
+| `Z` / `X` | Canvas / Map | **Zoom In / Zoom Out**: Zooms the schematic canvas (or GPS map) in (`Z`) or out (`X`). |
+| `P` | Selected Track | **Split Track**: Divides selected track segment into two halves. |
 | `T` | Canvas | **Toggle Attribute Indicators**: Toggles visual colored dotted attribute indicators above elements (`Attrs(On)` / `Attrs(Off)`). |
 | `R` / `Shift+R` | Selection | **Rotate 45° CW / CCW**: Rotates a single selected track in place, or rotates **multiple selected layout elements** together around their common center of mass (updating positions, track orientations/neighbor directions, turnout legs, signals, and track jumps). |
 | `Arrow Keys` | Canvas | **Pan Camera**: Scrolls the schematic viewport smoothly. |
@@ -631,6 +632,15 @@ python ApexBOSCreator.py --lat 34.1234 --lon -118.6543 --radius 25.0 layouts/my_
   - Scroll wheel to zoom map tiles.
   - Click to drop target pin at latitude/longitude.
   - Press `Enter` to open Element Type Selector.
+
+---
+
+## What's New in `v26.1220.17` (Since `v26.1210.03`)
+
+- **OpenStreetMap Overpass Infrastructure Overlays (`B` Big Map Picker)**: On-demand **`Load Signals`**, **`Load Turnouts`**, **`Load Crossings`**, and **`Load Tracks`** toolbar buttons query OpenStreetMap railways inside the current map zoom bounds with multi-mirror progress/status messages at the bottom of the map frame and local caching.
+- **Special Locos Panel (`+SpecLocos`) & Watchlist Editor**: Add the global Special Locomotives Panel to any layout and manage entries (CTC IDs, aliases, Radio/DPU/HOT IDs, highlight colors) directly inside Creator.
+- **Mutual Signal $\leftrightarrow$ Turnout Guard Binding**: Assigning a signal to protect a turnout automatically registers it in the turnout's Guarding Signals list; adding a guarding signal on a turnout reciprocally updates that signal's Protected Turnout and rear track.
+- **ATCS `.lay` `K`/`C` Bits, Base Radio IDs, Z-Order & Editing Refinements**: Legacy ATCS converter (`atcs_converter.py`) preserves `K` and `C` bits; Base Station elements support alphanumeric `radio_id` values and background `config/id_names.db` sync; connected track endpoints suppress blue resize boxes; `Z`/`X` zoom cleanly; top UI layers enforce strict Z-order hover/click isolation (Verification Errors rows point on hover and highlight with 3s concentric rings on click); `creator_window_mode` supports `maximized`/`suggested`/`last` launch geometry; and shared `ui_text_editor.py` enables key repeat, click-to-cursor, `Delete`, `Ctrl+A`/`C`/`X`/`V` in element, train, and file prompts.
 
 ---
 

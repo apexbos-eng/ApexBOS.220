@@ -1389,6 +1389,7 @@ def extract_packet_telemetry(packet_type: int, payload: bytes) -> dict:
             lon_raw = struct.unpack(">i", payload[8:12])[0]
             info.update({
                 "radio_id": f"{radio_id:06X}",
+                "radio_id_dec": str(radio_id),
                 "lat": round(lat_raw / 600000.0, 6),
                 "lon": round(lon_raw / 600000.0, 6),
                 "base_ch": payload[12],
@@ -1407,6 +1408,7 @@ def extract_packet_telemetry(packet_type: int, payload: bytes) -> dict:
             second = payload[9] if len(payload) > 9 else 0
             info.update({
                 "tid": f"{tid:06X}",
+                "tid_dec": str(tid),
                 "utc_time": f"{year:04d}-{month:02d}-{day:02d} {hour:02d}:{minute:02d}:{second:02d}",
             })
 
@@ -1415,6 +1417,7 @@ def extract_packet_telemetry(packet_type: int, payload: bytes) -> dict:
             seq = payload[3] if len(payload) > 3 else 0
             info.update({
                 "tid": f"{tid:06X}",
+                "tid_dec": str(tid),
                 "seq": seq,
                 "data_hex": payload[4:20].hex().upper() if len(payload) > 4 else "",
             })
@@ -1422,6 +1425,18 @@ def extract_packet_telemetry(packet_type: int, payload: bytes) -> dict:
         elif packet_type in (0x33, 0x34) and len(payload) >= 3:
             wiu_id = (payload[0] << 16) | (payload[1] << 8) | payload[2]
             info["wiu_id"] = f"{wiu_id:06X}"
+            if len(payload) >= 5:
+                wiu_id_40 = (
+                    (payload[0] << 32)
+                    | (payload[1] << 24)
+                    | (payload[2] << 16)
+                    | (payload[3] << 8)
+                    | payload[4]
+                )
+                info["wiu_id_dec"] = str(wiu_id_40)
+                info["wiu_id_24_dec"] = str(wiu_id)
+            else:
+                info["wiu_id_dec"] = str(wiu_id)
             if len(payload) >= 19:
                 info["indicators"] = payload[3:19].hex().upper()
                 sw_byte = payload[19] if len(payload) > 19 else 0
@@ -1434,6 +1449,7 @@ def extract_packet_telemetry(packet_type: int, payload: bytes) -> dict:
             if len(payload) >= 3:
                 tid = (payload[0] << 16) | (payload[1] << 8) | payload[2]
                 info["tid"] = f"{tid:06X}"
+                info["tid_dec"] = str(tid)
     except Exception:
         pass
 
@@ -2885,7 +2901,11 @@ def native_demod_worker(
     # Setup ZeroMQ Publisher Socket
     zmq_ctx = zmq.Context()
     pub_socket = zmq_ctx.socket(zmq.PUB)
-    pub_socket.setsockopt(zmq.LINGER, 0)
+    try:
+        import config_loader as _cfg_zmq
+        _cfg_zmq.configure_zmq_socket_keepalive(pub_socket, zmq_mod=zmq)
+    except Exception:
+        pub_socket.setsockopt(zmq.LINGER, 0)
     pub_bound = False
     try:
         pub_socket.bind(f"tcp://*:{zmq_bind_port}")
@@ -4387,6 +4407,13 @@ class ApexBOSGrabberApplication:
         self.reader_ctrl_queue = multiprocessing.Queue()
         self.worker_data_queues = [multiprocessing.Queue(maxsize=96) for _ in range(self.worker_count)]
         self.worker_ctrl_queues = [multiprocessing.Queue() for _ in range(self.worker_count)]
+        import weakref as _weakref
+        self._ipc_finalizer = _weakref.finalize(
+            self,
+            self._close_ipc_queues,
+            self.shutdown_flag,
+            [self.metrics_queue, self.reader_ctrl_queue] + list(self.worker_data_queues) + list(self.worker_ctrl_queues),
+        )
 
         # Reader metrics state
         self.reader_samples_read = 0
@@ -5826,7 +5853,39 @@ class ApexBOSGrabberApplication:
             for p in workers:
                 p.terminate()
             self._stop_rtl_tcp_server()
+            self.close()
             print(self.colorize(COLOR_YELLOW, "\nApexBOSGrabber pipeline terminated."))
+
+    @staticmethod
+    def _close_ipc_queues(shutdown_flag, queues):
+        if shutdown_flag is not None:
+            try:
+                shutdown_flag.set()
+            except Exception:
+                pass
+        for q in queues or ():
+            if q is None:
+                continue
+            try:
+                q.close()
+            except Exception:
+                pass
+            try:
+                q.cancel_join_thread()
+            except Exception:
+                pass
+
+    def close(self):
+        """Releases multiprocessing IPC queue pipe FDs and feeder threads."""
+        qs = [
+            getattr(self, "metrics_queue", None),
+            getattr(self, "reader_ctrl_queue", None),
+        ]
+        qs.extend(getattr(self, "worker_data_queues", None) or [])
+        qs.extend(getattr(self, "worker_ctrl_queues", None) or [])
+        self._close_ipc_queues(getattr(self, "shutdown_flag", None), qs)
+
+    shutdown = close
 
     @staticmethod
     def split_status_banner(banner: str, max_len: int = 65) -> Tuple[str, str]:

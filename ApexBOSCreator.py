@@ -36,6 +36,7 @@ try:
 except ImportError:
     raise ImportError("Python 3.6 requires the 'dataclasses' package. Install it via: pip install dataclasses")
 import glob
+import gzip
 import json
 import math
 import re
@@ -50,11 +51,34 @@ except Exception:
     invoke_file_dialog_with_pump = None
     normalize_dropped_file_path = None
     open_native_file_dialog = None
+try:
+    from window_state_utils import WindowStateManager, safe_sysfont
+except Exception:
+    WindowStateManager = None
+    safe_sysfont = None
+try:
+    import id_name_db as _id_name_db
+except Exception:
+    _id_name_db = None
 import threading
 import queue
+import weakref
+import urllib.error
+import urllib.parse
 import urllib.request
 from collections import deque
 from typing import Dict, List, Optional, Tuple, Any, Set, Callable
+
+
+def _safe_sysfont(pygame_mod, name: Optional[str], size: int, bold: bool = False):
+    if safe_sysfont is not None:
+        return safe_sysfont(pygame_mod, name, size, bold=bold)
+    for cand in (name, "monospace", None):
+        try:
+            return pygame_mod.font.SysFont(cand, max(5, int(size)), bold=bool(bold))
+        except Exception:
+            continue
+    return pygame_mod.font.Font(None, max(8, int(size)))
 
 import pygame
 import mosfet_client
@@ -81,6 +105,8 @@ from train_logic import (
     TrainTracker,
     TrainScroller,
     TrainInferenceManager,
+    is_train_visible_on_board,
+    is_train_tagged_on_layout,
     get_signal_gps,
     get_element_gps_any,
     fade_rgb_by_age,
@@ -90,6 +116,19 @@ from train_logic import (
 )
 
 from version import VERSION, __version__
+from ui_text_editor import TextEditController, enable_key_repeat
+from special_locos import (
+    SPECIAL_LOCO_COLOR_PRESETS,
+    SpecialLocoEditorModal,
+    load_special_locos_file,
+    normalize_loco_entry,
+    parse_hex_color_rgb,
+    resolve_global_special_locos_filepath,
+    resolve_special_locos_filepath,
+    save_special_locos_file,
+    split_id_list_field,
+    validate_special_loco_entries,
+)
 CREATOR_VERSION = VERSION
 
 LOGICAL_GRID_SCALE = 16.0
@@ -361,6 +400,8 @@ DIR_SCREEN_VECTORS: Dict[str, Tuple[float, float]] = {
     "SW": (-0.70710678, 0.70710678),
 }
 COLOR_TRACK_RED = (245, 50, 50)
+COLOR_TRACK_HW_OCC_RED = (225, 82, 48)
+COLOR_TRACK_LIGHT_RED = (255, 130, 130)
 COLOR_TRACK_INFERRED = (255, 140, 45)
 COLOR_TRACK_FLASH_DARK_RED = (110, 15, 20)
 COLOR_TURNOUT_TIE = (100, 112, 130)
@@ -429,6 +470,7 @@ ELEMENT_TYPES = [
     "train_scroller",
     "chat",
     "emp_panel",
+    "special_locos_panel",
     "ptc_datetime",
 ]
 
@@ -448,16 +490,18 @@ SHORT_ID_PREFIX = {
     "train_scroller": "TL",
     "chat": "CH",
     "emp_panel": "EM",
+    "special_locos_panel": "SL",
     "ptc_datetime": "DT",
 }
 
-SYSTEM_LIST_TYPES = ("packet_scroller", "address_table", "train_scroller", "chat", "emp_panel")
+SYSTEM_LIST_TYPES = ("packet_scroller", "address_table", "train_scroller", "chat", "emp_panel", "special_locos_panel")
 SYSTEM_LIST_DEFAULT_SIZE = {
     "packet_scroller": (580, 195),
     "address_table": (450, 150),
     "train_scroller": (430, 150),
     "chat": (460, 220),
     "emp_panel": (640, 210),
+    "special_locos_panel": (640, 200),
 }
 COMPASS_DIRS = ["E", "W", "N", "S", "NE", "NW", "SE", "SW"]
 COMPATIBLE_DIRS: Dict[str, Tuple[str, ...]] = {
@@ -593,6 +637,9 @@ class WIUAddressCache:
         self.wiu_records: Dict[str, dict] = {}
         self.last_banc_loaded_ok: bool = False
         self.last_banc_error: str = ""
+        self._save_lock = threading.Lock()
+        self._save_pending: bool = False
+        self._save_thread: Optional[threading.Thread] = None
         if load_existing_cache:
             self.load_cache()
 
@@ -702,16 +749,68 @@ class WIUAddressCache:
         return prioritized + remaining, hint
 
     def save_cache(self):
+        with self._save_lock:
+            records_snap = dict(self.wiu_records)
         data = {
             "version": CREATOR_VERSION,
             "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
-            "wius": self.wiu_records,
+            "wius": records_snap,
         }
+        tmp_path = f"{self.cache_filepath}.{os.getpid()}.tmp"
         try:
-            with open(self.cache_filepath, "w", encoding="utf-8") as f:
+            with open(tmp_path, "w", encoding="utf-8") as f:
                 json.dump(data, f, indent=2)
+            os.replace(tmp_path, self.cache_filepath)
+            self._sync_id_name_db_async(records_snap)
         except Exception as exc:
+            try:
+                if os.path.exists(tmp_path):
+                    os.remove(tmp_path)
+            except OSError:
+                pass
             print(f"[WARN] Could not save WIU cache '{self.cache_filepath}': {exc}")
+
+    def _sync_id_name_db_async(self, records_snap: dict):
+        """Mirrors WIU ID->Name entries into local SQLite ID-name DB in a background thread."""
+        if _id_name_db is None or not records_snap:
+            return
+        cache_dir = os.path.dirname(os.path.abspath(self.cache_filepath or WIU_CACHE_FILE))
+        db_path = os.path.join(cache_dir, "config", "id_names.db")
+
+        def _worker():
+            try:
+                pairs = _id_name_db.extract_pairs_from_wiu_cache_dict({"wius": records_snap}, source="wiu_cache")
+                if pairs:
+                    _id_name_db.IdNameDatabase(db_path).upsert_many(pairs)
+            except Exception:
+                pass
+
+        threading.Thread(target=_worker, daemon=True, name="CreatorIdNameSync").start()
+
+    def _bg_save_worker(self):
+        while True:
+            with self._save_lock:
+                self._save_pending = False
+            self.save_cache()
+            with self._save_lock:
+                if not self._save_pending:
+                    self._save_thread = None
+                    break
+
+    def save_cache_async(self):
+        """Queues non-blocking background persistence of the WIU cache so UI edits never freeze."""
+        save_fn = getattr(self, "save_cache", None)
+        if getattr(save_fn, "__func__", None) is not WIUAddressCache.save_cache:
+            # Respect test mocks overriding save_cache synchronously
+            self.save_cache()
+            return
+        with self._save_lock:
+            self._save_pending = True
+            t = self._save_thread
+            if t is None or not t.is_alive():
+                t = threading.Thread(target=self._bg_save_worker, daemon=True, name="CreatorWiuCacheWriter")
+                self._save_thread = t
+                t.start()
 
     def register_wiu(
         self,
@@ -1541,7 +1640,9 @@ class LayoutTopologyAssistant:
                         if rear_list:
                             target.rear_element = rear_list[0]
                     elif isinstance(prot, Turnout):
-                        target.rear_element = prot.common_neighbor
+                        target.rear_element = LayoutTopologyAssistant.resolve_turnout_rear_track_for_signal(
+                            prot, target, elements
+                        ) or prot.common_neighbor
 
                 if not target.rear_element and len(track_cands) >= 2:
                     for _, _, other in track_cands:
@@ -1584,6 +1685,79 @@ class LayoutTopologyAssistant:
             lst = neighbor.neighbors.setdefault(compass_from_neighbor, [])
             if source.id not in lst:
                 lst.append(source.id)
+
+    @staticmethod
+    def _point_to_segment_dist(px: float, py: float, ax: float, ay: float, bx: float, by: float) -> float:
+        vx, vy = bx - ax, by - ay
+        wx, wy = px - ax, py - ay
+        len_sq = (vx * vx) + (vy * vy)
+        if len_sq <= 1e-9:
+            return math.hypot(px - ax, py - ay)
+        t = max(0.0, min(1.0, ((wx * vx) + (wy * vy)) / len_sq))
+        cx = ax + t * vx
+        cy = ay + t * vy
+        return math.hypot(px - cx, py - cy)
+
+    @classmethod
+    def resolve_turnout_rear_track_for_signal(
+        cls,
+        turnout: Any,
+        sig: Any,
+        elements: Dict[str, Any],
+    ) -> str:
+        """Selects the track behind a guarded turnout relative to the guarding signal's approach side."""
+        if turnout is None or sig is None:
+            return ""
+        dir_vecs = {
+            "N": (0.0, -1.0),
+            "NE": (0.7071, -0.7071),
+            "E": (1.0, 0.0),
+            "SE": (0.7071, 0.7071),
+            "S": (0.0, 1.0),
+            "SW": (-0.7071, 0.7071),
+            "W": (-1.0, 0.0),
+            "NW": (-0.7071, -0.7071),
+        }
+        sig_dir = str(getattr(sig, "direction", "E") or "E").strip().upper()
+        opp_dir = OPPOSITE_DIR.get(sig_dir, "W")
+        ox, oy = dir_vecs.get(opp_dir, (-1.0, 0.0))
+
+        pt_dir = str(getattr(turnout, "orientation", "E") or "E").strip().upper()
+        norm_dir = str(getattr(turnout, "normal_dir", "E") or "E").strip().upper()
+        rev_dir = str(getattr(turnout, "reverse_dir", "NE") or "NE").strip().upper()
+        leg_specs = [
+            ("common_neighbor", str(getattr(turnout, "common_neighbor", "") or "").strip(), OPPOSITE_DIR.get(pt_dir, "W")),
+            ("normal_neighbor", str(getattr(turnout, "normal_neighbor", "") or "").strip(), norm_dir),
+            ("reverse_neighbor", str(getattr(turnout, "reverse_neighbor", "") or "").strip(), rev_dir),
+        ]
+        turnout_id = str(getattr(turnout, "id", "") or "")
+        sig_x = float(getattr(sig, "x", 0.0) or 0.0)
+        sig_y = float(getattr(sig, "y", 0.0) or 0.0)
+
+        scored: List[Tuple[float, str]] = []
+        for _attr, nid, ldir in leg_specs:
+            if not nid or nid == turnout_id:
+                continue
+            nel = elements.get(nid)
+            lx, ly = dir_vecs.get(ldir, (0.0, 0.0))
+            dot = (lx * ox) + (ly * oy)
+            exact_bonus = 0.25 if ldir == opp_dir else 0.0
+            on_approach = 1000.0 if dot > 0.25 else 0.0
+            if nel is not None:
+                if isinstance(nel, TrackSegment):
+                    (ax, ay), (bx, by) = cls.get_track_endpoints_logical(nel)
+                    dist_sig = cls._point_to_segment_dist(sig_x, sig_y, ax, ay, bx, by)
+                else:
+                    dist_sig = math.hypot(float(getattr(nel, "x", sig_x)) - sig_x, float(getattr(nel, "y", sig_y)) - sig_y)
+                score = on_approach - (dist_sig * 2.0) + (dot * 0.5) + exact_bonus
+            else:
+                score = on_approach + (dot * 20.0) + (exact_bonus * 10.0)
+            scored.append((score, nid))
+
+        if scored:
+            scored.sort(key=lambda item: item[0], reverse=True)
+            return scored[0][1]
+        return str(getattr(turnout, "common_neighbor", "") or "").strip()
 
     @staticmethod
     def verify_layout(elements: Dict[str, BaseElement]) -> List[Tuple[str, str]]:
@@ -1750,6 +1924,9 @@ class OSMTileMapManager:
         self.surface_cache: Dict[Tuple[int, int, int], pygame.Surface] = {}
         self.pending: set = set()
         self.lock = threading.Lock()
+        self.osm_overlay_mgr: "OSMOverpassOverlayManager" = OSMOverpassOverlayManager(
+            cache_dir=os.path.join(self.cache_dir, "osm_vectors")
+        )
 
     @staticmethod
     def latlon_to_world_px(lat: float, lon: float, zoom: int) -> Tuple[float, float]:
@@ -1812,6 +1989,579 @@ class OSMTileMapManager:
         return None
 
 
+OSM_CATEGORY_SPECS: Dict[str, Dict[str, Any]] = {
+    "signals": {
+        "button_label": "Load Signals",
+        "title": "Signals",
+        "min_zoom": 13,
+        "query_body": 'node["railway"="signal"]({s},{w},{n},{e});out qt;',
+        "color": (255, 225, 65),
+    },
+    "turnouts": {
+        "button_label": "Load Turnouts",
+        "title": "Turnouts",
+        "min_zoom": 13,
+        "query_body": 'node["railway"="switch"]({s},{w},{n},{e});out qt;',
+        "color": (255, 170, 55),
+    },
+    "crossings": {
+        "button_label": "Load Crossings",
+        "title": "Crossings",
+        "min_zoom": 12,
+        "query_body": '(node["railway"="level_crossing"]({s},{w},{n},{e});node["railway"="crossing"]({s},{w},{n},{e});node["railway"="railway_crossing"]({s},{w},{n},{e}););out qt;',
+        "color": (255, 95, 95),
+    },
+    "tracks": {
+        "button_label": "Load Tracks",
+        "title": "Tracks",
+        "min_zoom": 12,
+        "query_body": '(way["railway"="rail"]({s},{w},{n},{e});way["railway"="light_rail"]({s},{w},{n},{e});way["railway"="subway"]({s},{w},{n},{e});way["railway"="tram"]({s},{w},{n},{e});way["railway"="narrow_gauge"]({s},{w},{n},{e}););out geom;',
+        "color": (65, 225, 235),
+    },
+}
+
+OSM_USEFUL_TAG_KEYS = (
+    "railway",
+    "ref",
+    "name",
+    "operator",
+    "owner",
+    "usage",
+    "service",
+    "tracks",
+    "railway:track_ref",
+    "railway:signal:direction",
+    "railway:signal:main",
+    "railway:signal:position",
+    "railway:switch",
+    "railway:turnout_side",
+    "railway:local_operated",
+    "crossing:barrier",
+    "crossing:bell",
+    "crossing:light",
+)
+
+
+class OSMOverpassOverlayManager:
+    """
+    On-demand OpenStreetMap Overpass API fetcher & spatial-tile cache for
+    railway signals, turnouts (switches), crossings, and tracks.
+    """
+
+    CELL_DEG: float = 0.02
+    CACHE_TTL_SEC: float = 30.0 * 86400.0
+    MAX_CELLS_PER_FETCH: int = 49
+    ENDPOINTS: Tuple[str, ...] = (
+        "https://overpass.openstreetmap.fr/api/interpreter",
+        "https://maps.mail.ru/osm/tools/overpass/api/interpreter",
+        "https://overpass-api.de/api/interpreter",
+    )
+
+    def __init__(self, cache_dir: str):
+        self.cache_dir = cache_dir
+        os.makedirs(self.cache_dir, exist_ok=True)
+        self.lock = threading.Lock()
+        self._http_lock = threading.Lock()
+        self._endpoint_order: List[str] = list(self.ENDPOINTS)
+        self.objects: Dict[str, Dict[int, dict]] = {k: {} for k in OSM_CATEGORY_SPECS}
+        self.loaded_cells: Dict[str, Set[Tuple[int, int]]] = {k: set() for k in OSM_CATEGORY_SPECS}
+        self.pending: Set[str] = set()
+        self.status_message: str = "OSM overlays ready (on-demand per current zoom view; Shift+Click refreshes)"
+        self.last_error: str = ""
+
+    def _cell_filepath(self, category: str, gx: int, gy: int) -> str:
+        return os.path.join(self.cache_dir, f"v2_{category}_{gx}_{gy}.json")
+
+    def _set_status(self, msg: str, err: Optional[str] = None):
+        with self.lock:
+            self.status_message = msg
+            if err is not None:
+                self.last_error = err
+
+    @classmethod
+    def bbox_to_cells(cls, bounds: Tuple[float, float, float, float]) -> List[Tuple[int, int]]:
+        south, west, north, east = bounds
+        if south > north:
+            south, north = north, south
+        if west > east:
+            # Split/fallback cleanly if crossing antimeridian
+            east = 180.0
+        gx0 = int(math.floor(west / cls.CELL_DEG))
+        gx1 = int(math.floor(east / cls.CELL_DEG))
+        gy0 = int(math.floor(south / cls.CELL_DEG))
+        gy1 = int(math.floor(north / cls.CELL_DEG))
+        cells: List[Tuple[int, int]] = []
+        for gx in range(gx0, gx1 + 1):
+            for gy in range(gy0, gy1 + 1):
+                cells.append((gx, gy))
+        return cells
+
+    @classmethod
+    def _cell_bounds(cls, gx: int, gy: int) -> Tuple[float, float, float, float]:
+        w = gx * cls.CELL_DEG
+        s = gy * cls.CELL_DEG
+        return (s, w, s + cls.CELL_DEG, w + cls.CELL_DEG)
+
+    @staticmethod
+    def _compact_tags(raw_tags: Any) -> Dict[str, str]:
+        if not isinstance(raw_tags, dict):
+            return {}
+        out: Dict[str, str] = {}
+        for k in OSM_USEFUL_TAG_KEYS:
+            v = raw_tags.get(k)
+            if v is not None and str(v).strip():
+                out[k] = str(v).strip()
+        return out
+
+    @staticmethod
+    def _extract_element(category: str, raw_el: dict) -> Optional[dict]:
+        if not isinstance(raw_el, dict):
+            return None
+        eid = raw_el.get("id")
+        if eid is None:
+            return None
+        try:
+            eid_int = int(eid)
+        except (ValueError, TypeError):
+            return None
+        tags = OSMOverpassOverlayManager._compact_tags(raw_el.get("tags"))
+        if category == "tracks":
+            geom = raw_el.get("geometry")
+            if not isinstance(geom, list) or len(geom) < 2:
+                return None
+            pts: List[List[float]] = []
+            min_lat, max_lat = 90.0, -90.0
+            min_lon, max_lon = 180.0, -180.0
+            for pt in geom:
+                if isinstance(pt, dict) and "lat" in pt and "lon" in pt:
+                    lat_f = float(pt["lat"])
+                    lon_f = float(pt["lon"])
+                    pts.append([round(lat_f, 7), round(lon_f, 7)])
+                    if lat_f < min_lat: min_lat = lat_f
+                    if lat_f > max_lat: max_lat = lat_f
+                    if lon_f < min_lon: min_lon = lon_f
+                    if lon_f > max_lon: max_lon = lon_f
+            if len(pts) < 2:
+                return None
+            return {
+                "id": eid_int,
+                "kind": "way",
+                "pts": pts,
+                "bbox": [round(min_lat, 7), round(min_lon, 7), round(max_lat, 7), round(max_lon, 7)],
+                "tags": tags,
+            }
+        else:
+            lat = raw_el.get("lat")
+            lon = raw_el.get("lon")
+            if lat is None or lon is None:
+                c = raw_el.get("center") or {}
+                lat, lon = c.get("lat"), c.get("lon")
+            if lat is None or lon is None:
+                return None
+            return {
+                "id": eid_int,
+                "kind": "node",
+                "lat": round(float(lat), 7),
+                "lon": round(float(lon), 7),
+                "tags": tags,
+            }
+
+    def _load_cell_from_disk(self, category: str, gx: int, gy: int) -> bool:
+        """Loads a cached spatial cell JSON from disk if present and unexpired. Returns True if loaded."""
+        path = self._cell_filepath(category, gx, gy)
+        if not os.path.isfile(path):
+            return False
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                payload = json.load(f)
+            ts = float(payload.get("ts", 0.0) or 0.0)
+            if ts > 0.0 and (time.time() - ts) > self.CACHE_TTL_SEC:
+                return False
+            items = payload.get("items") or []
+            with self.lock:
+                cat_map = self.objects[category]
+                for item in items:
+                    if isinstance(item, dict) and "id" in item:
+                        cat_map[int(item["id"])] = item
+                self.loaded_cells[category].add((gx, gy))
+            return True
+        except Exception:
+            return False
+
+    def _save_cell_to_disk(self, category: str, gx: int, gy: int, items: List[dict], fetched_ts: float):
+        path = self._cell_filepath(category, gx, gy)
+        tmp_path = f"{path}.tmp_{threading.get_ident()}"
+        payload = {"ts": fetched_ts, "gx": gx, "gy": gy, "items": items}
+        try:
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                json.dump(payload, f, separators=(",", ":"))
+            os.replace(tmp_path, path)
+        except Exception:
+            try:
+                if os.path.exists(tmp_path):
+                    os.remove(tmp_path)
+            except Exception:
+                pass
+
+    def ensure_cached_cells_loaded_in_memory(
+        self, bounds: Tuple[float, float, float, float], categories: Optional[List[str]] = None
+    ):
+        """Lazily loads any already-cached spatial cells intersecting bounds without network I/O."""
+        cells = self.bbox_to_cells(bounds)
+        if len(cells) > 120:
+            return
+        cats = categories or list(OSM_CATEGORY_SPECS.keys())
+        for cat in cats:
+            if cat not in OSM_CATEGORY_SPECS:
+                continue
+            for gx, gy in cells:
+                if (gx, gy) not in self.loaded_cells[cat]:
+                    if os.path.isfile(self._cell_filepath(cat, gx, gy)):
+                        self._load_cell_from_disk(cat, gx, gy)
+
+    @staticmethod
+    def _decode_http_response(resp: Any) -> str:
+        raw_bytes = resp.read()
+        try:
+            hdrs = getattr(resp, "headers", None)
+            if hdrs is None and hasattr(resp, "info"):
+                hdrs = resp.info()
+            ce = str(hdrs.get("Content-Encoding", "") if hdrs else "").lower()
+            if "gzip" in ce or raw_bytes[:2] == b"\x1f\x8b":
+                raw_bytes = gzip.decompress(raw_bytes)
+        except Exception:
+            pass
+        return raw_bytes.decode("utf-8", errors="replace")
+
+    def _fallback_osm_map_api(
+        self, req_category: str, missing_cells: List[Tuple[int, int]], s: float, w: float, n: float, e: float
+    ) -> Optional[int]:
+        """Fallback to OpenStreetMap official /api/0.6/map.json for small bboxes when Overpass is unavailable."""
+        if (e - w) * (n - s) > 0.20 or len(missing_cells) > 12:
+            return None
+        url = f"https://api.openstreetmap.org/api/0.6/map.json?bbox={w:.5f},{s:.5f},{e:.5f},{n:.5f}"
+        self._set_status("Overpass busy — falling back to api.openstreetmap.org map API...", err="")
+        req = urllib.request.Request(
+            url,
+            headers={
+                "User-Agent": f"ApexBOSCreator/{CREATOR_VERSION} (MIT License)",
+                "Accept": "application/json",
+                "Accept-Encoding": "gzip",
+            },
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=22.0) as resp:
+                self._set_status("Connected to api.openstreetmap.org — reading map data...")
+                resp_txt = self._decode_http_response(resp)
+            if not resp_txt.lstrip().startswith("{"):
+                return None
+            self._set_status(f"Parsing api.openstreetmap.org response ({len(resp_txt) // 1024 or 1} KB)...")
+            payload = json.loads(resp_txt)
+        except Exception:
+            return None
+
+        node_coords: Dict[int, Tuple[float, float]] = {}
+        cat_items: Dict[str, List[dict]] = {k: [] for k in OSM_CATEGORY_SPECS}
+        track_types = {"rail", "light_rail", "subway", "tram", "narrow_gauge"}
+        crossing_types = {"level_crossing", "crossing", "railway_crossing"}
+
+        for raw_el in payload.get("elements") or []:
+            etype = raw_el.get("type")
+            if etype == "node" and "id" in raw_el and "lat" in raw_el and "lon" in raw_el:
+                nid = int(raw_el["id"])
+                lat_f = float(raw_el["lat"])
+                lon_f = float(raw_el["lon"])
+                node_coords[nid] = (lat_f, lon_f)
+                tags = raw_el.get("tags") or {}
+                rw = tags.get("railway")
+                if rw == "signal":
+                    item = self._extract_element("signals", raw_el)
+                    if item:
+                        cat_items["signals"].append(item)
+                elif rw == "switch":
+                    item = self._extract_element("turnouts", raw_el)
+                    if item:
+                        cat_items["turnouts"].append(item)
+                elif rw in crossing_types:
+                    item = self._extract_element("crossings", raw_el)
+                    if item:
+                        cat_items["crossings"].append(item)
+
+        for raw_el in payload.get("elements") or []:
+            if raw_el.get("type") != "way":
+                continue
+            tags = raw_el.get("tags") or {}
+            if tags.get("railway") not in track_types:
+                continue
+            geom = []
+            for nid in raw_el.get("nodes") or []:
+                pt = node_coords.get(int(nid))
+                if pt is not None:
+                    geom.append({"lat": pt[0], "lon": pt[1]})
+            if len(geom) >= 2:
+                way_copy = dict(raw_el)
+                way_copy["geometry"] = geom
+                item = self._extract_element("tracks", way_copy)
+                if item:
+                    cat_items["tracks"].append(item)
+
+        now_ts = time.time()
+        for cat, items in cat_items.items():
+            per_cell: Dict[Tuple[int, int], List[dict]] = {c: [] for c in missing_cells}
+            for item in items:
+                if cat == "tracks":
+                    sb, wb, nb, eb = item["bbox"]
+                    for c in self.bbox_to_cells((sb, wb, nb, eb)):
+                        if c in per_cell:
+                            per_cell[c].append(item)
+                else:
+                    gx = int(math.floor(item["lon"] / self.CELL_DEG))
+                    gy = int(math.floor(item["lat"] / self.CELL_DEG))
+                    if (gx, gy) in per_cell:
+                        per_cell[(gx, gy)].append(item)
+            with self.lock:
+                cmap = self.objects[cat]
+                for item in items:
+                    cmap[item["id"]] = item
+                for c in missing_cells:
+                    self.loaded_cells[cat].add(c)
+            for (gx, gy), cell_list in per_cell.items():
+                self._save_cell_to_disk(cat, gx, gy, cell_list, now_ts)
+
+        return len(cat_items.get(req_category, []))
+
+    def _fetch_overpass_worker(self, category: str, missing_cells: List[Tuple[int, int]]):
+        spec = OSM_CATEGORY_SPECS[category]
+        title_low = spec["title"].lower()
+        min_gx = min(c[0] for c in missing_cells)
+        max_gx = max(c[0] for c in missing_cells)
+        min_gy = min(c[1] for c in missing_cells)
+        max_gy = max(c[1] for c in missing_cells)
+        s = min_gy * self.CELL_DEG
+        w = min_gx * self.CELL_DEG
+        n = (max_gy + 1) * self.CELL_DEG
+        e = (max_gx + 1) * self.CELL_DEG
+
+        body = spec["query_body"].format(s=f"{s:.5f}", w=f"{w:.5f}", n=f"{n:.5f}", e=f"{e:.5f}")
+        ql = f"[out:json][timeout:12];{body}"
+        encoded = urllib.parse.urlencode({"data": ql}).encode("utf-8")
+
+        raw_json = None
+        used_host = ""
+        attempt_errs: List[str] = []
+        if self._http_lock.locked():
+            self._set_status(f"Waiting for active OSM request to finish before fetching {title_low}...")
+        with self._http_lock:
+            ep_list = list(self._endpoint_order)
+            total_ep = len(ep_list)
+            for idx_ep, ep in enumerate(ep_list, 1):
+                host = ep.split("/")[2]
+                self._set_status(
+                    f"[{idx_ep}/{total_ep}] Sending {title_low} request to {host} — waiting for reply...",
+                    err="",
+                )
+                req = urllib.request.Request(
+                    ep,
+                    data=encoded,
+                    headers={
+                        "User-Agent": f"ApexBOSCreator/{CREATOR_VERSION} (MIT License)",
+                        "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+                        "Accept": "application/json",
+                        "Accept-Encoding": "gzip",
+                    },
+                )
+                try:
+                    with urllib.request.urlopen(req, timeout=14.0) as resp:
+                        self._set_status(f"Connected to {host} — receiving {title_low} response...")
+                        resp_txt = self._decode_http_response(resp)
+                    if not resp_txt.lstrip().startswith("{"):
+                        m_err = re.search(r"Error\s*</strong>\s*:\s*([^<\n]+)", resp_txt, re.IGNORECASE)
+                        err_detail = m_err.group(1).strip() if m_err else "non-JSON XML/HTML response"
+                        if "Unix_Socket" in err_detail or "no such file" in err_detail.lower():
+                            err_detail = "backend offline"
+                        attempt_errs.append(f"{host}: {err_detail}")
+                        if idx_ep < total_ep:
+                            self._set_status(f"{host} ({err_detail}) — trying next mirror...")
+                        continue
+                    self._set_status(f"Parsing JSON response from {host} ({len(resp_txt) // 1024 or 1} KB)...")
+                    raw_json = json.loads(resp_txt)
+                    used_host = host
+                    if ep in self._endpoint_order and self._endpoint_order[0] != ep:
+                        self._endpoint_order.remove(ep)
+                        self._endpoint_order.insert(0, ep)
+                    break
+                except urllib.error.HTTPError as exc:
+                    if exc.code == 429:
+                        reason = "HTTP 429 rate limit"
+                    elif exc.code in (502, 503, 504):
+                        reason = f"HTTP {exc.code} busy/timeout"
+                    else:
+                        reason = f"HTTP {exc.code}"
+                    attempt_errs.append(f"{host}: {reason}")
+                    if idx_ep < total_ep:
+                        self._set_status(f"{host} returned {reason} — trying next mirror...")
+                except Exception as exc:
+                    reason = "timeout" if "timed out" in str(exc).lower() else str(exc)
+                    attempt_errs.append(f"{host}: {reason}")
+                    if idx_ep < total_ep:
+                        self._set_status(f"{host} ({reason}) — trying next mirror...")
+
+        if attempt_errs:
+            last_err = "Overpass unavailable (" + "; ".join(attempt_errs[:3]) + ") — retry in a few seconds"
+        else:
+            last_err = ""
+
+        if raw_json is not None:
+            now_ts = time.time()
+            raw_els = raw_json.get("elements") or []
+            self._set_status(
+                f"Processing {len(raw_els)} OSM {title_low} element(s) across {len(missing_cells)} tile(s)..."
+            )
+            per_cell: Dict[Tuple[int, int], List[dict]] = {c: [] for c in missing_cells}
+            parsed_items: List[dict] = []
+            for raw_el in raw_els:
+                item = self._extract_element(category, raw_el)
+                if item is None:
+                    continue
+                parsed_items.append(item)
+                if category == "tracks":
+                    sb, wb, nb, eb = item["bbox"]
+                    for c in self.bbox_to_cells((sb, wb, nb, eb)):
+                        if c in per_cell:
+                            per_cell[c].append(item)
+                else:
+                    gx = int(math.floor(item["lon"] / self.CELL_DEG))
+                    gy = int(math.floor(item["lat"] / self.CELL_DEG))
+                    if (gx, gy) in per_cell:
+                        per_cell[(gx, gy)].append(item)
+
+            with self.lock:
+                cat_map = self.objects[category]
+                for item in parsed_items:
+                    cat_map[item["id"]] = item
+                for c in missing_cells:
+                    self.loaded_cells[category].add(c)
+                self.status_message = (
+                    f"Saving {len(missing_cells)} OSM {title_low} tile(s) to cache..."
+                )
+                self.last_error = ""
+
+            for (gx, gy), cell_items in per_cell.items():
+                self._save_cell_to_disk(category, gx, gy, cell_items, now_ts)
+
+            self._set_status(
+                f"Loaded {len(parsed_items)} OSM {title_low} from {used_host or 'Overpass'} "
+                f"across {len(missing_cells)} tile(s) (cached).",
+                err="",
+            )
+        else:
+            fb_count = self._fallback_osm_map_api(category, missing_cells, s, w, n, e)
+            if fb_count is not None:
+                self._set_status(
+                    f"Loaded {fb_count} OSM {title_low} (+ all rail layers) via api.openstreetmap.org ({len(missing_cells)} tile(s) cached).",
+                    err="",
+                )
+            else:
+                self._set_status(last_err or "Overpass fetch failed", err=last_err or "Overpass fetch failed")
+
+        with self.lock:
+            self.pending.discard(category)
+
+    def request_load(
+        self,
+        category: str,
+        bounds: Tuple[float, float, float, float],
+        zoom: int,
+        force_refresh: bool = False,
+    ) -> str:
+        """
+        Loads cached cells for `bounds` immediately and dispatches an Overpass query
+        for any missing cells. Returns a concise status message.
+        """
+        if category not in OSM_CATEGORY_SPECS:
+            return "Unknown OSM layer"
+        spec = OSM_CATEGORY_SPECS[category]
+        min_z = int(spec["min_zoom"])
+        if int(zoom) < min_z:
+            msg = f"Zoom in to level >= {min_z} to load OSM {spec['title'].lower()} (currently {zoom})."
+            self._set_status(msg, err="")
+            return msg
+
+        cells = self.bbox_to_cells(bounds)
+        if len(cells) > self.MAX_CELLS_PER_FETCH:
+            msg = f"View area too large ({len(cells)} tiles) — zoom in closer to load OSM {spec['title'].lower()}."
+            self._set_status(msg, err="")
+            return msg
+
+        with self.lock:
+            if category in self.pending:
+                return f"Already fetching OSM {spec['title'].lower()}..."
+            self.status_message = f"Checking cached OSM {spec['title'].lower()} across {len(cells)} tile(s)..."
+            self.last_error = ""
+
+        missing: List[Tuple[int, int]] = []
+        for gx, gy in cells:
+            if force_refresh:
+                missing.append((gx, gy))
+                continue
+            if (gx, gy) in self.loaded_cells[category]:
+                continue
+            if not self._load_cell_from_disk(category, gx, gy):
+                missing.append((gx, gy))
+
+        if not missing:
+            cnt = self.count_in_bounds(category, bounds)
+            msg = f"OSM {spec['title']}: {cnt} cached in view (Shift+Click refreshes)."
+            self._set_status(msg, err="")
+            return msg
+
+        with self.lock:
+            self.pending.add(category)
+            msg = f"Queuing OSM {spec['title'].lower()} request ({len(missing)} uncached tile(s))..."
+            self.status_message = msg
+            self.last_error = ""
+
+        t = threading.Thread(
+            target=self._fetch_overpass_worker,
+            args=(category, missing),
+            daemon=True,
+        )
+        t.start()
+        return msg
+
+    def count_in_bounds(self, category: str, bounds: Tuple[float, float, float, float]) -> int:
+        south, west, north, east = bounds
+        with self.lock:
+            items = list(self.objects.get(category, {}).values())
+        count = 0
+        for item in items:
+            if category == "tracks":
+                sb, wb, nb, eb = item["bbox"]
+                if not (eb < west or wb > east or nb < south or sb > north):
+                    count += 1
+            else:
+                if south <= item["lat"] <= north and west <= item["lon"] <= east:
+                    count += 1
+        return count
+
+    def clear_cache(self):
+        with self.lock:
+            for cat in OSM_CATEGORY_SPECS:
+                self.objects[cat].clear()
+                self.loaded_cells[cat].clear()
+            self.status_message = "Cleared OSM overlay cache."
+            self.last_error = ""
+        try:
+            for fn in os.listdir(self.cache_dir):
+                if fn.endswith(".json"):
+                    try:
+                        os.remove(os.path.join(self.cache_dir, fn))
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+
+
 class InteractiveGPSMapModal:
     RADIUS_PRESETS: List[float] = [0.1, 0.25, 0.5, 0.75, 1.0, 2.0, 5.0, 10.0, 15.0, 20.0, 25.0, 30.0, 50.0, 75.0, 100.0]
 
@@ -1828,8 +2578,10 @@ class InteractiveGPSMapModal:
         zoom: int = 16,
         view_radius_miles: float = 0.5,
         on_radius_change_cb: Optional[Callable[[float], None]] = None,
+        osm_overlay_mgr: Optional[OSMOverpassOverlayManager] = None,
     ):
         self.tile_mgr = tile_mgr
+        self.osm_overlay_mgr = osm_overlay_mgr or getattr(tile_mgr, "osm_overlay_mgr", None)
         self.center_lat = float(start_lat)
         self.center_lon = float(start_lon)
         self.picked_lat = float(start_lat)
@@ -1849,10 +2601,15 @@ class InteractiveGPSMapModal:
         self.pan_start_world_px = (0.0, 0.0)
         self.modal_rect = pygame.Rect(0, 0, 0, 0)
         self.map_rect = pygame.Rect(0, 0, 0, 0)
+        self.osm_status_rect = pygame.Rect(0, 0, 0, 0)
         self.btn_rects: Dict[str, pygame.Rect] = {}
         self.show_element_selector: bool = False
         self.selector_btn_rects: Dict[str, pygame.Rect] = {}
         self.selector_box_rect: pygame.Rect = pygame.Rect(0, 0, 0, 0)
+        self.osm_show_overlays: bool = True
+        self.osm_visible_cats: Dict[str, bool] = {k: True for k in OSM_CATEGORY_SPECS}
+        self.hover_pos: Tuple[int, int] = (-1, -1)
+        self.hovered_osm_feature: Optional[Tuple[str, dict, float, float, int, int]] = None
 
     def step_view_radius(self, step: int):
         cur = self.view_radius_miles
@@ -1891,6 +2648,204 @@ class InteractiveGPSMapModal:
         dy = my - self.map_rect.centery
         return self.tile_mgr.world_px_to_latlon(cx_px + dx, cy_px + dy, self.zoom)
 
+    def get_visible_latlon_bounds(self) -> Tuple[float, float, float, float]:
+        """Returns (south, west, north, east) bounding box for the current zoom view."""
+        mw_map = self.map_rect.width if self.map_rect.width > 0 else 800
+        mh_map = self.map_rect.height if self.map_rect.height > 0 else 500
+        cx_px, cy_px = self.tile_mgr.latlon_to_world_px(self.center_lat, self.center_lon, self.zoom)
+        north, west = self.tile_mgr.world_px_to_latlon(cx_px - mw_map / 2.0, cy_px - mh_map / 2.0, self.zoom)
+        south, east = self.tile_mgr.world_px_to_latlon(cx_px + mw_map / 2.0, cy_px + mh_map / 2.0, self.zoom)
+        if south > north:
+            south, north = north, south
+        return (south, west, north, east)
+
+    def trigger_osm_load(self, category: str, force_refresh: bool = False) -> str:
+        """Triggers on-demand Overpass loading (or cached load) for `category` in the current view."""
+        if not self.osm_overlay_mgr:
+            return "OSM overlay manager unavailable"
+        self.osm_show_overlays = True
+        self.osm_visible_cats[category] = True
+        bounds = self.get_visible_latlon_bounds()
+        return self.osm_overlay_mgr.request_load(category, bounds, self.zoom, force_refresh=force_refresh)
+
+    def _format_osm_feature_summary(self, category: str, item: dict) -> str:
+        tags = item.get("tags") or {}
+        rw = tags.get("railway") or category.rstrip("s")
+        parts = [f"OSM {rw}"]
+        if tags.get("ref"):
+            parts.append(f"#{tags['ref']}")
+        if tags.get("name"):
+            parts.append(tags["name"])
+        if tags.get("service"):
+            parts.append(f"[{tags['service']}]")
+        elif tags.get("usage"):
+            parts.append(f"[{tags['usage']}]")
+        if tags.get("railway:signal:direction"):
+            parts.append(f"dir:{tags['railway:signal:direction']}")
+        if tags.get("railway:turnout_side"):
+            parts.append(f"side:{tags['railway:turnout_side']}")
+        if tags.get("operator"):
+            parts.append(f"({tags['operator']})")
+        return " ".join(parts)
+
+    def _find_nearest_osm_feature(
+        self, mx: int, my: int, max_dist_px: float = 12.0
+    ) -> Optional[Tuple[str, dict, float, float, int, int]]:
+        """Finds the nearest visible OSM feature near screen coordinate (mx, my)."""
+        if not self.osm_overlay_mgr or not self.osm_show_overlays:
+            return None
+        if self.map_rect.width <= 0 or not self.map_rect.collidepoint(mx, my):
+            return None
+        bounds = self.get_visible_latlon_bounds()
+        south, west, north, east = bounds
+        mw_map, mh_map = self.map_rect.width, self.map_rect.height
+        cx_px, cy_px = self.tile_mgr.latlon_to_world_px(self.center_lat, self.center_lon, self.zoom)
+        rel_mx = mx - self.map_rect.left
+        rel_my = my - self.map_rect.top
+
+        best_node: Optional[Tuple[float, str, dict, float, float, int, int]] = None
+        for cat in ("turnouts", "signals", "crossings"):
+            if not self.osm_visible_cats.get(cat, True):
+                continue
+            with self.osm_overlay_mgr.lock:
+                items = list(self.osm_overlay_mgr.objects.get(cat, {}).values())
+            for item in items:
+                ilat, ilon = item["lat"], item["lon"]
+                if not (south <= ilat <= north and west <= ilon <= east):
+                    continue
+                wx, wy = self.tile_mgr.latlon_to_world_px(ilat, ilon, self.zoom)
+                px = int(mw_map / 2.0 + (wx - cx_px))
+                py = int(mh_map / 2.0 + (wy - cy_px))
+                d = math.hypot(px - rel_mx, py - rel_my)
+                if d <= max_dist_px and (best_node is None or d < best_node[0]):
+                    best_node = (d, cat, item, ilat, ilon, px, py)
+
+        if best_node is not None:
+            return best_node[1:]
+
+        if self.osm_visible_cats.get("tracks", True):
+            with self.osm_overlay_mgr.lock:
+                ways = list(self.osm_overlay_mgr.objects.get("tracks", {}).values())
+            best_trk: Optional[Tuple[float, str, dict, float, float, int, int]] = None
+            trk_lim = min(10.0, max_dist_px)
+            for way in ways:
+                sb, wb, nb, eb = way["bbox"]
+                if eb < west or wb > east or nb < south or sb > north:
+                    continue
+                for pt in way["pts"]:
+                    ilat, ilon = pt[0], pt[1]
+                    wx, wy = self.tile_mgr.latlon_to_world_px(ilat, ilon, self.zoom)
+                    px = int(mw_map / 2.0 + (wx - cx_px))
+                    py = int(mh_map / 2.0 + (wy - cy_px))
+                    d = math.hypot(px - rel_mx, py - rel_my)
+                    if d <= trk_lim and (best_trk is None or d < best_trk[0]):
+                        best_trk = (d, "tracks", way, ilat, ilon, px, py)
+            if best_trk is not None:
+                return best_trk[1:]
+        return None
+
+    def get_pick_coords_at_screen(self, mx: int, my: int) -> Tuple[float, float, str]:
+        """Returns (lat, lon, snap_description); snaps to hovered OSM node/vertex when within 12px."""
+        hit = self._find_nearest_osm_feature(mx, my, max_dist_px=12.0)
+        if hit is not None:
+            cat, item, hlat, hlon, _, _ = hit
+            desc = self._format_osm_feature_summary(cat, item)
+            return float(hlat), float(hlon), desc
+        lat_v, lon_v = self.screen_to_latlon(mx, my)
+        return float(lat_v), float(lon_v), ""
+
+    def _draw_osm_overlays(
+        self,
+        map_surf: pygame.Surface,
+        font_sm: pygame.font.Font,
+        cx_px: float,
+        cy_px: float,
+        bounds: Tuple[float, float, float, float],
+    ) -> int:
+        if not self.osm_overlay_mgr or not self.osm_show_overlays:
+            return 0
+        mw_map, mh_map = map_surf.get_size()
+        south, west, north, east = bounds
+        active_cats = [k for k in OSM_CATEGORY_SPECS if self.osm_visible_cats.get(k, True)]
+        self.osm_overlay_mgr.ensure_cached_cells_loaded_in_memory(bounds, categories=active_cats)
+
+        drawn_count = 0
+        # 1. Tracks (ways) drawn first under point symbols
+        if self.osm_visible_cats.get("tracks", True):
+            with self.osm_overlay_mgr.lock:
+                ways = list(self.osm_overlay_mgr.objects.get("tracks", {}).values())
+            for way in ways:
+                sb, wb, nb, eb = way["bbox"]
+                if eb < west or wb > east or nb < south or sb > north:
+                    continue
+                screen_pts: List[Tuple[int, int]] = []
+                for pt in way["pts"]:
+                    wx, wy = self.tile_mgr.latlon_to_world_px(pt[0], pt[1], self.zoom)
+                    px = int(mw_map / 2.0 + (wx - cx_px))
+                    py = int(mh_map / 2.0 + (wy - cy_px))
+                    screen_pts.append((px, py))
+                if len(screen_pts) >= 2:
+                    tags = way.get("tags") or {}
+                    is_minor = bool(tags.get("service")) or tags.get("usage") in ("industrial", "military", "tourism")
+                    col = (85, 165, 190) if is_minor else (60, 225, 240)
+                    lw = 1 if is_minor else 2
+                    pygame.draw.lines(map_surf, col, False, screen_pts, lw)
+                    drawn_count += 1
+
+        # 2. Point features (Signals, Turnouts, Crossings)
+        for cat in ("turnouts", "signals", "crossings"):
+            if not self.osm_visible_cats.get(cat, True):
+                continue
+            with self.osm_overlay_mgr.lock:
+                items = list(self.osm_overlay_mgr.objects.get(cat, {}).values())
+            for item in items:
+                ilat, ilon = item["lat"], item["lon"]
+                if not (south <= ilat <= north and west <= ilon <= east):
+                    continue
+                wx, wy = self.tile_mgr.latlon_to_world_px(ilat, ilon, self.zoom)
+                px = int(mw_map / 2.0 + (wx - cx_px))
+                py = int(mh_map / 2.0 + (wy - cy_px))
+                if not (-12 <= px < mw_map + 12 and -12 <= py < mh_map + 12):
+                    continue
+                tags = item.get("tags") or {}
+                if cat == "turnouts":
+                    r = 6
+                    pts = [(px, py - r), (px + r, py), (px, py + r), (px - r, py)]
+                    pygame.draw.polygon(map_surf, (15, 18, 24), pts, 3)
+                    pygame.draw.polygon(map_surf, (255, 175, 55), pts, 2)
+                elif cat == "signals":
+                    pygame.draw.circle(map_surf, (15, 18, 24), (px, py), 6, 3)
+                    pygame.draw.circle(map_surf, (255, 225, 65), (px, py), 5, 2)
+                elif cat == "crossings":
+                    rw = tags.get("railway", "")
+                    if rw == "railway_crossing":
+                        r = 5
+                        pts = [(px, py - r), (px + r, py), (px, py + r), (px - r, py)]
+                        pygame.draw.polygon(map_surf, (15, 18, 24), pts, 3)
+                        pygame.draw.polygon(map_surf, (175, 220, 255), pts, 2)
+                    else:
+                        r = 5
+                        pygame.draw.line(map_surf, (15, 18, 24), (px - r, py - r), (px + r, py + r), 4)
+                        pygame.draw.line(map_surf, (15, 18, 24), (px - r, py + r), (px + r, py - r), 4)
+                        pygame.draw.line(map_surf, (255, 95, 95), (px - r, py - r), (px + r, py + r), 2)
+                        pygame.draw.line(map_surf, (255, 95, 95), (px - r, py + r), (px + r, py - r), 2)
+                drawn_count += 1
+
+        # Highlight hovered feature + render ODbL attribution if anything is visible
+        if self.hovered_osm_feature is not None:
+            _, _, _, _, hpx, hpy = self.hovered_osm_feature
+            pygame.draw.circle(map_surf, (255, 255, 255), (hpx, hpy), 9, 2)
+
+        if drawn_count > 0:
+            attr_s = font_sm.render("OSM Overlay (c) OpenStreetMap contributors (ODbL)", True, (210, 225, 240))
+            aw, ah = attr_s.get_width() + 8, attr_s.get_height() + 4
+            abox = pygame.Surface((aw, ah), pygame.SRCALPHA)
+            abox.fill((12, 16, 24, 185))
+            abox.blit(attr_s, (4, 2))
+            map_surf.blit(abox, (mw_map - aw - 6, mh_map - ah - 6))
+
+        return drawn_count
+
     def draw(self, screen: pygame.Surface, font_sm: pygame.font.Font, font_md: pygame.font.Font, font_sm_bold: Optional[pygame.font.Font] = None):
         if font_sm_bold is None:
             font_sm_bold = font_md
@@ -1905,7 +2860,7 @@ class InteractiveGPSMapModal:
         mx = (sw - mw) // 2
         my = (sh - mh) // 2
         self.modal_rect = pygame.Rect(mx, my, mw, mh)
-        self.map_rect = pygame.Rect(mx + 14, my + 42, mw - 28, mh - 94)
+        self.map_rect = pygame.Rect(mx + 14, my + 42, mw - 28, mh - 148)
 
         panel = pygame.Surface((mw, mh), pygame.SRCALPHA)
         panel.fill((16, 22, 32, 248))
@@ -1945,6 +2900,16 @@ class InteractiveGPSMapModal:
                     map_surf.blit(tile_s, (dx, dy))
                 else:
                     pygame.draw.rect(map_surf, (38, 48, 64), (dx, dy, 256, 256), 1)
+
+        cur_mpos = pygame.mouse.get_pos()
+        if self.hover_pos[0] >= 0 and self.hover_pos[1] >= 0:
+            cur_mpos = self.hover_pos
+        vis_bounds = self.get_visible_latlon_bounds()
+        if not self.show_element_selector:
+            self.hovered_osm_feature = self._find_nearest_osm_feature(cur_mpos[0], cur_mpos[1], max_dist_px=12.0)
+        else:
+            self.hovered_osm_feature = None
+        osm_drawn_cnt = self._draw_osm_overlays(map_surf, font_sm, cx_px, cy_px, vis_bounds)
 
         type_colors = {
             "track": (50, 230, 110),
@@ -1999,11 +2964,84 @@ class InteractiveGPSMapModal:
             pbox.blit(pin_s, (4, 2))
             map_surf.blit(pbox, (ppx - pw // 2, ppy - 22 - ph))
 
+        if self.hovered_osm_feature is not None and not self.show_element_selector:
+            hcat, hitem, hlat, hlon, hpx, hpy = self.hovered_osm_feature
+            htxt = f"{self._format_osm_feature_summary(hcat, hitem)}  ({hlat:.6f}, {hlon:.6f}) [Click to snap]"
+            hs = font_sm.render(htxt, True, (240, 250, 255))
+            hw, hh = hs.get_width() + 10, hs.get_height() + 6
+            hx = max(6, min(mw_map - hw - 6, hpx + 12))
+            hy = max(6, min(mh_map - hh - 6, hpy - hh - 8))
+            hbox = pygame.Surface((hw, hh), pygame.SRCALPHA)
+            hbox.fill((14, 20, 30, 235))
+            pygame.draw.rect(hbox, OSM_CATEGORY_SPECS[hcat]["color"], (0, 0, hw, hh), 1, border_radius=3)
+            hbox.blit(hs, (5, 3))
+            map_surf.blit(hbox, (hx, hy))
+
         pygame.draw.rect(map_surf, COLOR_HUD_BORDER, (0, 0, mw_map, mh_map), 2)
         screen.blit(map_surf, self.map_rect.topleft)
 
-        fy = self.map_rect.bottom + 10
         self.btn_rects.clear()
+
+        # Full-width OSM Status / Error Strip directly at the bottom of the map frame
+        status_y = self.map_rect.bottom + 4
+        self.osm_status_rect = pygame.Rect(self.map_rect.x, status_y, self.map_rect.width, 22)
+        osm_status_txt = "OSM Overpass overlays ready (on-demand per current zoom view; Shift+Click refreshes)"
+        osm_status_col = (155, 195, 225)
+        has_err = False
+        if self.osm_overlay_mgr:
+            with self.osm_overlay_mgr.lock:
+                osm_status_txt = self.osm_overlay_mgr.status_message
+                has_err = bool(self.osm_overlay_mgr.last_error)
+                has_pend = bool(self.osm_overlay_mgr.pending)
+            if has_err:
+                osm_status_col = (255, 145, 115)
+            elif has_pend:
+                osm_status_col = (120, 225, 255)
+        status_bg_col = (42, 22, 24) if has_err else (18, 26, 38)
+        status_border_col = (185, 85, 75) if has_err else COLOR_HUD_BORDER
+        pygame.draw.rect(screen, status_bg_col, self.osm_status_rect, border_radius=3)
+        pygame.draw.rect(screen, status_border_col, self.osm_status_rect, 1, border_radius=3)
+        osm_max_w = max(80, self.osm_status_rect.width - 14)
+        if font_sm.size(osm_status_txt)[0] > osm_max_w:
+            while len(osm_status_txt) > 16 and font_sm.size(osm_status_txt + "...")[0] > osm_max_w:
+                osm_status_txt = osm_status_txt[:-1]
+            osm_status_txt = osm_status_txt.rstrip() + "..."
+        st_surf = font_sm.render(osm_status_txt, True, osm_status_col)
+        screen.blit(st_surf, (self.osm_status_rect.x + 7, status_y + (22 - st_surf.get_height()) // 2))
+
+        # OSM Overpass On-Demand Overlay Buttons Row (unobstructed beneath status bar)
+        oy = status_y + 26
+        osm_btns = []
+        for cat_key in ("signals", "turnouts", "crossings", "tracks"):
+            spec = OSM_CATEGORY_SPECS[cat_key]
+            base_lbl = spec["button_label"]
+            if self.osm_overlay_mgr:
+                with self.osm_overlay_mgr.lock:
+                    is_pend = cat_key in self.osm_overlay_mgr.pending
+                cnt = self.osm_overlay_mgr.count_in_bounds(cat_key, vis_bounds)
+                lbl = f"{base_lbl} ..." if is_pend else (f"{base_lbl} ({cnt})" if cnt > 0 else base_lbl)
+                bcol = (40, 95, 125) if is_pend else ((45, 90, 75) if cnt > 0 else (50, 68, 95))
+            else:
+                lbl = base_lbl
+                bcol = (50, 68, 95)
+            tw, _ = font_sm.size(lbl)
+            osm_btns.append((f"osm_load_{cat_key}", lbl, max(82, tw + 16), bcol))
+        vis_lbl = f"OSM: ON ({osm_drawn_cnt})" if self.osm_show_overlays else "OSM: OFF"
+        vis_tw, _ = font_sm.size(vis_lbl)
+        vis_col = (45, 105, 85) if self.osm_show_overlays else (75, 55, 65)
+        osm_btns.append(("osm_toggle_vis", vis_lbl, max(78, vis_tw + 16), vis_col))
+
+        bx_cur = self.map_rect.x
+        for bkey, btxt, bw, bcol in osm_btns:
+            r = pygame.Rect(bx_cur, oy, bw, 26)
+            self.btn_rects[bkey] = r
+            pygame.draw.rect(screen, bcol, r, border_radius=4)
+            pygame.draw.rect(screen, COLOR_HUD_BORDER, r, 1, border_radius=4)
+            ts = font_sm.render(btxt, True, (255, 255, 255))
+            screen.blit(ts, (bx_cur + (bw - ts.get_width()) // 2, oy + (26 - ts.get_height()) // 2))
+            bx_cur += bw + 8
+
+        fy = oy + 32
         if self.mode == "create":
             rad_val = getattr(self, "view_radius_miles", 0.5)
             rad_disp = f"{int(rad_val)}mi" if float(rad_val).is_integer() else f"{rad_val:g}mi"
@@ -2178,6 +3216,7 @@ class InPlaceElementEditor:
         self.active_field_idx: int = 0
         self._explicit_pick_field_idx: Optional[int] = None
         self.select_all_active: bool = True
+        self.text_editor = TextEditController()
         self.validation_error: str = ""
         self.field_rects: List[pygame.Rect] = []
         self.btn_rects: Dict[str, pygame.Rect] = {}
@@ -2399,7 +3438,7 @@ class InPlaceElementEditor:
             rad_val = str(getattr(el, "radio_id", "") if getattr(el, "radio_id", None) is not None else "")
             self.fields.extend([
                 {"key": "channel", "label": "Radio Channel (Wheel)*", "val": str(el.channel), "req": True, "choices": [str(i) for i in range(1, 10)], "tooltip": "RF Channel (1-9) this base station operates on."},
-                {"key": "radio_id", "label": "Radio ID (Node ID)", "val": rad_val, "req": False, "choices": wiu_choices, "tooltip": "Radio / Node ID number for this base station."},
+                {"key": "radio_id", "label": "Radio ID (Node ID)", "val": rad_val, "req": False, "choices": wiu_choices, "tooltip": "Radio / Node ID (numeric or alphanumeric) for this base station."},
             ])
 
         elif isinstance(el, TrackJump):
@@ -2445,12 +3484,26 @@ class InPlaceElementEditor:
         self._sync_ctc_for_wiu(force_auto_fill=bool(self.is_newly_created and not self._ctc_auto_populated and not (getattr(el, "ctc_id", "") or "").strip()))
         self._sync_bit_offsets_for_wiu()
 
-    def select_field(self, idx: int):
+    def select_field(self, idx: int, mouse_x: Optional[int] = None):
+        te = getattr(self, "text_editor", None)
+        if te is None:
+            te = TextEditController()
+            self.text_editor = te
         if idx == self.active_field_idx:
             self.select_all_active = False
+            if 0 <= idx < len(self.fields):
+                fd = self.fields[idx]
+                if mouse_x is not None:
+                    box_r = self.field_rects[idx] if idx < len(self.field_rects) else None
+                    te.click_in_box(fd["key"], fd["val"], mouse_x, box_rect=box_r)
+                else:
+                    te.set_select_all(fd["key"], False, fd["val"])
         else:
             self.active_field_idx = idx
             self.select_all_active = True
+            if 0 <= idx < len(self.fields):
+                fd = self.fields[idx]
+                te.activate(fd["key"], fd["val"], select_all=True)
         if 0 <= idx < len(self.fields) and self.fields[idx].get("pick_mod") is not None:
             self._explicit_pick_field_idx = idx
         else:
@@ -2626,6 +3679,8 @@ class InPlaceElementEditor:
 
         el = self.element
         old_parallel_id = getattr(el, "parallel_track_id", None) if isinstance(el, TrackSegment) else None
+        old_protects_id = (getattr(el, "protects_element", "") or "").strip() if isinstance(el, Signal) else ""
+        old_guarded_signals = list(getattr(el, "guarded_by_signals", []) or ()) if isinstance(el, Turnout) else []
         try:
             x_raw = vals.get("x", str(el.x)).strip()
             y_raw = vals.get("y", str(el.y)).strip()
@@ -2814,7 +3869,12 @@ class InPlaceElementEditor:
             ch_raw = vals.get("channel", "1")
             el.channel = int(ch_raw) if ch_raw.isdigit() else 1
             rad_raw = str(vals.get("radio_id", "")).strip()
-            el.radio_id = int(rad_raw) if (rad_raw and rad_raw.isdigit()) else None
+            if not rad_raw:
+                el.radio_id = None
+            elif rad_raw.isdigit() or (rad_raw.startswith("-") and rad_raw[1:].isdigit()):
+                el.radio_id = int(rad_raw)
+            else:
+                el.radio_id = rad_raw
 
         elif isinstance(el, TrackJump):
             el.letter = (vals.get("letter", "A").strip().upper() or "A")
@@ -2851,7 +3911,12 @@ class InPlaceElementEditor:
             el.id = new_id
             self.orig_id = new_id
 
-        self._sync_reciprocal_links(el, old_parallel_id=old_parallel_id)
+        self._sync_reciprocal_links(
+            el,
+            old_parallel_id=old_parallel_id,
+            old_protects_id=old_protects_id,
+            old_guarded_signals=old_guarded_signals,
+        )
 
         if el.wiu_id is not None:
             self.wiu_cache.register_wiu(
@@ -2860,7 +3925,10 @@ class InPlaceElementEditor:
                 gps=getattr(el, "gps", None),
                 ctc_addresses=getattr(el, "ctc_id", ""),
             )
-            self.wiu_cache.save_cache()
+            if hasattr(self.wiu_cache, "save_cache_async"):
+                self.wiu_cache.save_cache_async()
+            else:
+                self.wiu_cache.save_cache()
 
         if self.on_applied_cb and self.is_newly_created:
             try:
@@ -2894,7 +3962,13 @@ class InPlaceElementEditor:
         self.select_all_active = False
         return (p_fd["val"], r_fd["val"])
 
-    def _sync_reciprocal_links(self, el: BaseElement, old_parallel_id: Optional[str] = None):
+    def _sync_reciprocal_links(
+        self,
+        el: BaseElement,
+        old_parallel_id: Optional[str] = None,
+        old_protects_id: str = "",
+        old_guarded_signals: Optional[List[str]] = None,
+    ):
         """
         Ensures reciprocal topology links on counterpart elements whenever neighbors,
         parallel tracks, turnout legs, or jump connections are specified.
@@ -2977,6 +4051,45 @@ class InPlaceElementEditor:
                             nbr.normal_neighbor = cur_id
                         elif rec_dir == (nbr.reverse_dir or "").upper() and not nbr.reverse_neighbor:
                             nbr.reverse_neighbor = cur_id
+
+            # Reciprocal Signal updates for Turnout guarded_by_signals
+            new_guarded = [str(s).strip() for s in (getattr(el, "guarded_by_signals", []) or ()) if str(s).strip()]
+            new_guarded_set = set(new_guarded)
+            for old_sid in (old_guarded_signals or ()):
+                osid = str(old_sid).strip()
+                if osid and osid not in new_guarded_set:
+                    prev_sig = self.all_elements.get(osid)
+                    if isinstance(prev_sig, Signal) and (prev_sig.protects_element or "").strip() == cur_id:
+                        prev_sig.protects_element = ""
+            for gsid in new_guarded:
+                gsig = self.all_elements.get(gsid)
+                if isinstance(gsig, Signal):
+                    gsig.protects_element = cur_id
+                    rear_id = LayoutTopologyAssistant.resolve_turnout_rear_track_for_signal(
+                        el, gsig, self.all_elements
+                    )
+                    if rear_id:
+                        gsig.rear_element = rear_id
+
+        elif isinstance(el, Signal):
+            new_prot = (getattr(el, "protects_element", "") or "").strip()
+            if old_protects_id and old_protects_id != new_prot:
+                prev_prot = self.all_elements.get(old_protects_id)
+                if isinstance(prev_prot, Turnout) and cur_id in (prev_prot.guarded_by_signals or []):
+                    prev_prot.guarded_by_signals = [s for s in prev_prot.guarded_by_signals if s != cur_id]
+            if new_prot:
+                prot_el = self.all_elements.get(new_prot)
+                if isinstance(prot_el, Turnout):
+                    if not isinstance(prot_el.guarded_by_signals, list):
+                        prot_el.guarded_by_signals = []
+                    if cur_id not in prot_el.guarded_by_signals:
+                        prot_el.guarded_by_signals.append(cur_id)
+                    if not (getattr(el, "rear_element", "") or "").strip():
+                        rear_id = LayoutTopologyAssistant.resolve_turnout_rear_track_for_signal(
+                            prot_el, el, self.all_elements
+                        )
+                        if rear_id:
+                            el.rear_element = rear_id
 
         elif isinstance(el, TrackJump):
             if el.connected_element:
@@ -3107,20 +4220,17 @@ class InPlaceElementEditor:
             pygame.draw.rect(screen, bg_c, box_rect, border_radius=4)
             pygame.draw.rect(screen, bd_c, box_rect, 2 if is_pick_held else 1, border_radius=4)
 
+            te_ip = getattr(self, "text_editor", None)
+            if te_ip is None:
+                te_ip = TextEditController()
+                self.text_editor = te_ip
             val_str = fd["val"]
-            if is_act and self.select_all_active and val_str:
-                txt_surf = font_sm.render(val_str, True, (255, 255, 255))
-                sel_rect = pygame.Rect(
-                    box_rect.x + 5,
-                    box_rect.y + 3,
-                    min(box_rect.width - 10, txt_surf.get_width() + 4),
-                    row_h - 9,
-                )
-                pygame.draw.rect(screen, COLOR_TEXT_SEL_BG, sel_rect, border_radius=2)
-                screen.blit(txt_surf, (box_rect.x + 6, box_rect.y + 4))
-            else:
-                val_txt = val_str + ("|" if is_act else "")
-                screen.blit(font_sm.render(val_txt, True, (255, 255, 255)), (box_rect.x + 6, box_rect.y + 4))
+            te_ip.draw_text_in_box(
+                screen, box_rect, font_sm, val_str, fd["key"],
+                is_active=is_act, text_color=(255, 255, 255),
+                sel_bg=COLOR_TEXT_SEL_BG, pad_x=6, text_y=box_rect.y + 4,
+                select_all_override=(bool(self.select_all_active) if is_act else False),
+            )
 
         # Draw Last Raw Packet Hex section with [Copy Hex]
         hex_y = self.py + 36 + len(self.fields) * row_h
@@ -3188,6 +4298,8 @@ class InPlaceElementEditor:
                 btn_specs.append(("use_last_gps", "Last GPS(L)", 92, last_gps_col, last_gps_txt_col))
             else:
                 btn_specs.append(("gps", "Pick GPS(G)", 105, (120, 75, 165), (255, 255, 255)))
+            if getattr(self.element, "elem_type", "") == "special_locos_panel":
+                btn_specs.append(("edit_special_locos", "Edit Locos...", 104, (145, 95, 28), (255, 255, 255)))
             btn_specs.append(("cancel", "Cancel(Esc)", 92, (135, 45, 45), (255, 255, 255)))
             gap_b = 8
         cur_bx = self.px + 12
@@ -3936,6 +5048,204 @@ class BancCoverageMapModal:
         dy = my - self.map_rect.centery
         return self.tile_mgr.world_px_to_latlon(cx_px + dx, cy_px + dy, self.zoom)
 
+    def get_visible_latlon_bounds(self) -> Tuple[float, float, float, float]:
+        """Returns (south, west, north, east) bounding box for the current zoom view."""
+        mw_map = self.map_rect.width if self.map_rect.width > 0 else 800
+        mh_map = self.map_rect.height if self.map_rect.height > 0 else 500
+        cx_px, cy_px = self.tile_mgr.latlon_to_world_px(self.center_lat, self.center_lon, self.zoom)
+        north, west = self.tile_mgr.world_px_to_latlon(cx_px - mw_map / 2.0, cy_px - mh_map / 2.0, self.zoom)
+        south, east = self.tile_mgr.world_px_to_latlon(cx_px + mw_map / 2.0, cy_px + mh_map / 2.0, self.zoom)
+        if south > north:
+            south, north = north, south
+        return (south, west, north, east)
+
+    def trigger_osm_load(self, category: str, force_refresh: bool = False) -> str:
+        """Triggers on-demand Overpass loading (or cached load) for `category` in the current view."""
+        if not self.osm_overlay_mgr:
+            return "OSM overlay manager unavailable"
+        self.osm_show_overlays = True
+        self.osm_visible_cats[category] = True
+        bounds = self.get_visible_latlon_bounds()
+        return self.osm_overlay_mgr.request_load(category, bounds, self.zoom, force_refresh=force_refresh)
+
+    def _format_osm_feature_summary(self, category: str, item: dict) -> str:
+        tags = item.get("tags") or {}
+        rw = tags.get("railway") or category.rstrip("s")
+        parts = [f"OSM {rw}"]
+        if tags.get("ref"):
+            parts.append(f"#{tags['ref']}")
+        if tags.get("name"):
+            parts.append(tags["name"])
+        if tags.get("service"):
+            parts.append(f"[{tags['service']}]")
+        elif tags.get("usage"):
+            parts.append(f"[{tags['usage']}]")
+        if tags.get("railway:signal:direction"):
+            parts.append(f"dir:{tags['railway:signal:direction']}")
+        if tags.get("railway:turnout_side"):
+            parts.append(f"side:{tags['railway:turnout_side']}")
+        if tags.get("operator"):
+            parts.append(f"({tags['operator']})")
+        return " ".join(parts)
+
+    def _find_nearest_osm_feature(
+        self, mx: int, my: int, max_dist_px: float = 12.0
+    ) -> Optional[Tuple[str, dict, float, float, int, int]]:
+        """Finds the nearest visible OSM feature near screen coordinate (mx, my)."""
+        if not self.osm_overlay_mgr or not self.osm_show_overlays:
+            return None
+        if self.map_rect.width <= 0 or not self.map_rect.collidepoint(mx, my):
+            return None
+        bounds = self.get_visible_latlon_bounds()
+        south, west, north, east = bounds
+        mw_map, mh_map = self.map_rect.width, self.map_rect.height
+        cx_px, cy_px = self.tile_mgr.latlon_to_world_px(self.center_lat, self.center_lon, self.zoom)
+        rel_mx = mx - self.map_rect.left
+        rel_my = my - self.map_rect.top
+
+        best_node: Optional[Tuple[float, str, dict, float, float, int, int]] = None
+        for cat in ("turnouts", "signals", "crossings"):
+            if not self.osm_visible_cats.get(cat, True):
+                continue
+            with self.osm_overlay_mgr.lock:
+                items = list(self.osm_overlay_mgr.objects.get(cat, {}).values())
+            for item in items:
+                ilat, ilon = item["lat"], item["lon"]
+                if not (south <= ilat <= north and west <= ilon <= east):
+                    continue
+                wx, wy = self.tile_mgr.latlon_to_world_px(ilat, ilon, self.zoom)
+                px = int(mw_map / 2.0 + (wx - cx_px))
+                py = int(mh_map / 2.0 + (wy - cy_px))
+                d = math.hypot(px - rel_mx, py - rel_my)
+                if d <= max_dist_px and (best_node is None or d < best_node[0]):
+                    best_node = (d, cat, item, ilat, ilon, px, py)
+
+        if best_node is not None:
+            return best_node[1:]
+
+        if self.osm_visible_cats.get("tracks", True):
+            with self.osm_overlay_mgr.lock:
+                ways = list(self.osm_overlay_mgr.objects.get("tracks", {}).values())
+            best_trk: Optional[Tuple[float, str, dict, float, float, int, int]] = None
+            trk_lim = min(10.0, max_dist_px)
+            for way in ways:
+                sb, wb, nb, eb = way["bbox"]
+                if eb < west or wb > east or nb < south or sb > north:
+                    continue
+                for pt in way["pts"]:
+                    ilat, ilon = pt[0], pt[1]
+                    wx, wy = self.tile_mgr.latlon_to_world_px(ilat, ilon, self.zoom)
+                    px = int(mw_map / 2.0 + (wx - cx_px))
+                    py = int(mh_map / 2.0 + (wy - cy_px))
+                    d = math.hypot(px - rel_mx, py - rel_my)
+                    if d <= trk_lim and (best_trk is None or d < best_trk[0]):
+                        best_trk = (d, "tracks", way, ilat, ilon, px, py)
+            if best_trk is not None:
+                return best_trk[1:]
+        return None
+
+    def get_pick_coords_at_screen(self, mx: int, my: int) -> Tuple[float, float, str]:
+        """Returns (lat, lon, snap_description); snaps to hovered OSM node/vertex when within 12px."""
+        hit = self._find_nearest_osm_feature(mx, my, max_dist_px=12.0)
+        if hit is not None:
+            cat, item, hlat, hlon, _, _ = hit
+            desc = self._format_osm_feature_summary(cat, item)
+            return float(hlat), float(hlon), desc
+        lat_v, lon_v = self.screen_to_latlon(mx, my)
+        return float(lat_v), float(lon_v), ""
+
+    def _draw_osm_overlays(
+        self,
+        map_surf: pygame.Surface,
+        font_sm: pygame.font.Font,
+        cx_px: float,
+        cy_px: float,
+        bounds: Tuple[float, float, float, float],
+    ) -> int:
+        if not self.osm_overlay_mgr or not self.osm_show_overlays:
+            return 0
+        mw_map, mh_map = map_surf.get_size()
+        south, west, north, east = bounds
+        active_cats = [k for k in OSM_CATEGORY_SPECS if self.osm_visible_cats.get(k, True)]
+        self.osm_overlay_mgr.ensure_cached_cells_loaded_in_memory(bounds, categories=active_cats)
+
+        drawn_count = 0
+        # 1. Tracks (ways) drawn first under point symbols
+        if self.osm_visible_cats.get("tracks", True):
+            with self.osm_overlay_mgr.lock:
+                ways = list(self.osm_overlay_mgr.objects.get("tracks", {}).values())
+            for way in ways:
+                sb, wb, nb, eb = way["bbox"]
+                if eb < west or wb > east or nb < south or sb > north:
+                    continue
+                screen_pts: List[Tuple[int, int]] = []
+                for pt in way["pts"]:
+                    wx, wy = self.tile_mgr.latlon_to_world_px(pt[0], pt[1], self.zoom)
+                    px = int(mw_map / 2.0 + (wx - cx_px))
+                    py = int(mh_map / 2.0 + (wy - cy_px))
+                    screen_pts.append((px, py))
+                if len(screen_pts) >= 2:
+                    tags = way.get("tags") or {}
+                    is_minor = bool(tags.get("service")) or tags.get("usage") in ("industrial", "military", "tourism")
+                    col = (85, 165, 190) if is_minor else (60, 225, 240)
+                    lw = 1 if is_minor else 2
+                    pygame.draw.lines(map_surf, col, False, screen_pts, lw)
+                    drawn_count += 1
+
+        # 2. Point features (Signals, Turnouts, Crossings)
+        for cat in ("turnouts", "signals", "crossings"):
+            if not self.osm_visible_cats.get(cat, True):
+                continue
+            with self.osm_overlay_mgr.lock:
+                items = list(self.osm_overlay_mgr.objects.get(cat, {}).values())
+            for item in items:
+                ilat, ilon = item["lat"], item["lon"]
+                if not (south <= ilat <= north and west <= ilon <= east):
+                    continue
+                wx, wy = self.tile_mgr.latlon_to_world_px(ilat, ilon, self.zoom)
+                px = int(mw_map / 2.0 + (wx - cx_px))
+                py = int(mh_map / 2.0 + (wy - cy_px))
+                if not (-12 <= px < mw_map + 12 and -12 <= py < mh_map + 12):
+                    continue
+                tags = item.get("tags") or {}
+                if cat == "turnouts":
+                    r = 6
+                    pts = [(px, py - r), (px + r, py), (px, py + r), (px - r, py)]
+                    pygame.draw.polygon(map_surf, (15, 18, 24), pts, 3)
+                    pygame.draw.polygon(map_surf, (255, 175, 55), pts, 2)
+                elif cat == "signals":
+                    pygame.draw.circle(map_surf, (15, 18, 24), (px, py), 6, 3)
+                    pygame.draw.circle(map_surf, (255, 225, 65), (px, py), 5, 2)
+                elif cat == "crossings":
+                    rw = tags.get("railway", "")
+                    if rw == "railway_crossing":
+                        r = 5
+                        pts = [(px, py - r), (px + r, py), (px, py + r), (px - r, py)]
+                        pygame.draw.polygon(map_surf, (15, 18, 24), pts, 3)
+                        pygame.draw.polygon(map_surf, (175, 220, 255), pts, 2)
+                    else:
+                        r = 5
+                        pygame.draw.line(map_surf, (15, 18, 24), (px - r, py - r), (px + r, py + r), 4)
+                        pygame.draw.line(map_surf, (15, 18, 24), (px - r, py + r), (px + r, py - r), 4)
+                        pygame.draw.line(map_surf, (255, 95, 95), (px - r, py - r), (px + r, py + r), 2)
+                        pygame.draw.line(map_surf, (255, 95, 95), (px - r, py + r), (px + r, py - r), 2)
+                drawn_count += 1
+
+        # Highlight hovered feature + render ODbL attribution if anything is visible
+        if self.hovered_osm_feature is not None:
+            _, _, _, _, hpx, hpy = self.hovered_osm_feature
+            pygame.draw.circle(map_surf, (255, 255, 255), (hpx, hpy), 9, 2)
+
+        if drawn_count > 0:
+            attr_s = font_sm.render("OSM Overlay (c) OpenStreetMap contributors (ODbL)", True, (210, 225, 240))
+            aw, ah = attr_s.get_width() + 8, attr_s.get_height() + 4
+            abox = pygame.Surface((aw, ah), pygame.SRCALPHA)
+            abox.fill((12, 16, 24, 185))
+            abox.blit(attr_s, (4, 2))
+            map_surf.blit(abox, (mw_map - aw - 6, mh_map - ah - 6))
+
+        return drawn_count
+
     def download_selected(self):
         if not self.client:
             self.set_toast("Banc Cloud error: Banc client not configured.")
@@ -4429,6 +5739,8 @@ class ApexBOSCreatorApp:
         default_layout: str = DEFAULT_LAYOUT_FILE,
         start_splash: bool = True,
         load_packet_cache: bool = True,
+        window_mode: Optional[str] = None,
+        window_geometry_path: Optional[str] = None,
     ):
         self._start_splash = bool(start_splash)
         self.creator_state_filepath: str = creator_state_filepath
@@ -4440,18 +5752,41 @@ class ApexBOSCreatorApp:
         )
         pygame.init()
         pygame.display.set_caption(f"ApexBOSCreator {CREATOR_VERSION} - Railroad Layout Studio (Copyright by AB - MIT License)")
-        self.width = 1600
-        self.height = 950
+        self.window_state = (
+            WindowStateManager(
+                "creator",
+                default_width=1600,
+                default_height=950,
+                min_width=640,
+                min_height=420,
+                config_path=banc_config,
+                geometry_path=window_geometry_path,
+                window_mode=window_mode,
+            )
+            if WindowStateManager is not None
+            else None
+        )
+        if self.window_state is not None:
+            self.width, self.height = self.window_state.prepare_before_set_mode(pygame)
+        else:
+            self.width = 1600
+            self.height = 950
         self.screen = pygame.display.set_mode((self.width, self.height), pygame.RESIZABLE)
+        if self.window_state is not None:
+            self.width, self.height = self.window_state.apply_after_set_mode(pygame, self.screen)
+            self.screen = pygame.display.get_surface() or self.screen
+        enable_key_repeat(pygame_mod=pygame)
+        self.text_editor = TextEditController(clipboard_get_fn=self._clip_get, clipboard_set_fn=self._clip_set)
         self.clock = pygame.time.Clock()
 
-        self.font_sm_thin = _CachedFont(pygame.font.SysFont("Consolas,DejaVu Sans Mono,monospace", 11))
-        self.font_sm = _CachedFont(pygame.font.SysFont("Consolas,DejaVu Sans Mono,monospace", 12))
-        self.font_sm_bold = _CachedFont(pygame.font.SysFont("Consolas,DejaVu Sans Mono,monospace", 12, bold=True))
-        self.font_md = _CachedFont(pygame.font.SysFont("Consolas,DejaVu Sans Mono,monospace", 14, bold=True))
-        self.font_lg = _CachedFont(pygame.font.SysFont("Consolas,DejaVu Sans Mono,monospace", 18, bold=True))
-        self.font_xl = _CachedFont(pygame.font.SysFont("Consolas,DejaVu Sans Mono,monospace", 24, bold=True))
-        self.font_splash_thanks = _CachedFont(pygame.font.SysFont("Consolas,DejaVu Sans Mono,monospace", 15, bold=False))
+        self.font_xs = _CachedFont(_safe_sysfont(pygame, "Consolas,DejaVu Sans Mono,monospace", 10, bold=False))
+        self.font_sm_thin = _CachedFont(_safe_sysfont(pygame, "Consolas,DejaVu Sans Mono,monospace", 11))
+        self.font_sm = _CachedFont(_safe_sysfont(pygame, "Consolas,DejaVu Sans Mono,monospace", 12))
+        self.font_sm_bold = _CachedFont(_safe_sysfont(pygame, "Consolas,DejaVu Sans Mono,monospace", 12, bold=True))
+        self.font_md = _CachedFont(_safe_sysfont(pygame, "Consolas,DejaVu Sans Mono,monospace", 14, bold=True))
+        self.font_lg = _CachedFont(_safe_sysfont(pygame, "Consolas,DejaVu Sans Mono,monospace", 18, bold=True))
+        self.font_xl = _CachedFont(_safe_sysfont(pygame, "Consolas,DejaVu Sans Mono,monospace", 24, bold=True))
+        self.font_splash_thanks = _CachedFont(_safe_sysfont(pygame, "Consolas,DejaVu Sans Mono,monospace", 15, bold=False))
         self._elem_label_font_cache: Dict[Tuple[int, bool], Any] = {}
         self._grid_cache_key: Optional[tuple] = None
         self._grid_cache_surf: Optional[pygame.Surface] = None
@@ -4482,6 +5817,7 @@ class ApexBOSCreatorApp:
         self.playback_filepath: str = ""
         self.playback_last_tick: float = 0.0
         self.playback_delay_sec: float = 0.12
+        self.playback_bar_rect: pygame.Rect = pygame.Rect(0, 0, 0, 0)
         self.playback_btn_rects: Dict[str, pygame.Rect] = {}
 
         self.show_labels: bool = True
@@ -4495,6 +5831,7 @@ class ApexBOSCreatorApp:
         self.gps_picker_modal: Optional[InteractiveGPSMapModal] = None
         self.frag_picker_modal: Optional[FragmentPickerModal] = None
         self.banc_coverage_modal: Optional[BancCoverageMapModal] = None
+        self.special_loco_modal: Optional[SpecialLocoEditorModal] = None
         if banc_config is None:
             if os.path.exists("config.json"):
                 banc_config = "config.json"
@@ -4516,10 +5853,13 @@ class ApexBOSCreatorApp:
             "load_packet_cache": bool(load_packet_cache),
             "save_packet_cache": bool(load_packet_cache),
         }
-        self.engine = DispatcherEngine(config=cfg, layout_filepath=layout_filepath)
+        self.engine = DispatcherEngine(config=cfg, layout_filepath=layout_filepath, mcast_port=0)
         self.layout_filepath = layout_filepath
         if os.path.exists(layout_filepath):
-            self.engine.load_layout(layout_filepath)
+            abs_target = os.path.abspath(layout_filepath)
+            abs_loaded = os.path.abspath(self.engine.layout_filepath) if getattr(self.engine, "layout_filepath", None) else ""
+            if not self.engine.elements or abs_loaded != abs_target:
+                self.engine.load_layout(layout_filepath)
             self._sync_monotonic_counters()
             for el in self.engine.elements.values():
                 if el.gps:
@@ -4633,6 +5973,16 @@ class ApexBOSCreatorApp:
         self.dirty: bool = False
         self._broadcast_queue: queue.Queue = queue.Queue(maxsize=2)
         self._broadcast_worker_started: bool = False
+        self._broadcast_thread: Optional[threading.Thread] = None
+        self._broadcast_running_box: List[bool] = [True]
+        self._creator_finalizer = weakref.finalize(
+            self,
+            self._finalize_creator_resources,
+            self.engine.sock,
+            getattr(self.engine, "_server_state_box", None),
+            self._broadcast_queue,
+            self._broadcast_running_box,
+        )
         self.confirm_exit_modal: bool = False
         self.exit_modal_buttons: Dict[str, pygame.Rect] = {}
         self.confirm_new_modal: bool = False
@@ -4685,6 +6035,12 @@ class ApexBOSCreatorApp:
 
         self.verification_issues: List[Tuple[str, str]] = []
         self.show_verification_panel: bool = False
+        self.verification_panel_rect: pygame.Rect = pygame.Rect(0, 0, 0, 0)
+        self.verification_issue_rects: List[Tuple[pygame.Rect, str, str, List[str]]] = []
+        self.hovered_verification_issue: Optional[Tuple[pygame.Rect, str, str, List[str]]] = None
+        self.verification_highlight_elems: List[str] = []
+        self.verification_highlight_until: float = 0.0
+        self.verification_highlight_sev: str = "ERROR"
 
         self.hud_buttons: Dict[str, pygame.Rect] = {}
         self.hud_bar_height: int = 50
@@ -4865,7 +6221,7 @@ class ApexBOSCreatorApp:
             "track": TrackSegment, "turnout": Turnout, "signal": Signal, "crossing": Crossing,
             "base": BaseRadio, "track_jump": TrackJump, "ptc_datetime": PTCDateTime,
             "date_time": PTCDateTime, "datetime": PTCDateTime, "packet_scroller": DisplayElement,
-            "address_table": DisplayElement, "train_scroller": DisplayElement, "chat": DisplayElement, "emp_panel": DisplayElement,
+            "address_table": DisplayElement, "train_scroller": DisplayElement, "chat": DisplayElement, "emp_panel": DisplayElement, "special_locos_panel": DisplayElement,
             "station": DisplayElement, "bridge": DisplayElement, "diamond": DisplayElement, "label": DisplayElement,
         }
         for item in copy.deepcopy(elements_list):
@@ -4936,7 +6292,7 @@ class ApexBOSCreatorApp:
             self._elem_label_font_cache = {}
         if key not in self._elem_label_font_cache:
             self._elem_label_font_cache[key] = _CachedFont(
-                pygame.font.SysFont("Consolas,DejaVu Sans Mono,monospace", sz, bold=bold)
+                _safe_sysfont(pygame, "Consolas,DejaVu Sans Mono,monospace", sz, bold=bold)
             )
         return self._elem_label_font_cache[key]
 
@@ -5721,6 +7077,58 @@ class ApexBOSCreatorApp:
     def close_banc_coverage_modal(self):
         self.banc_coverage_modal = None
 
+    def open_special_loco_modal(self, panel_el: Optional[BaseElement] = None):
+        target_fp = resolve_global_special_locos_filepath()
+
+        def _on_saved(saved_path: str, entries: List[dict]):
+            if hasattr(self.engine, "special_loco_tracker"):
+                self.engine.special_loco_tracker.reload(saved_path)
+                self.engine.special_loco_tracker.index_layout_elements(self.engine.elements)
+            self._notify_running_engine_special_locos_reload(saved_path)
+            self.status_toast = f"Saved {len(entries)} special loco(s) -> '{os.path.basename(saved_path)}' (Global)."
+
+        def _on_bound(bound_path: str):
+            if hasattr(self.engine, "special_loco_tracker"):
+                self.engine.special_loco_tracker.reload(bound_path)
+                self.engine.special_loco_tracker.index_layout_elements(self.engine.elements)
+            self._notify_running_engine_special_locos_reload(bound_path)
+
+        self.special_loco_modal = SpecialLocoEditorModal(
+            filepath=target_fp,
+            on_saved_cb=_on_saved,
+            on_file_bound_cb=_on_bound,
+            on_close_cb=self.close_special_loco_modal,
+        )
+
+    def close_special_loco_modal(self):
+        self.special_loco_modal = None
+
+    def _notify_running_engine_special_locos_reload(self, filepath: str):
+        """Best-effort async notification to a live DispatcherEngine on TCP 5008 to reload Special Locos."""
+        host = "127.0.0.1"
+        port = 5008
+        for cfg_cand in ("config.json", os.path.join("config", "config.json")):
+            if os.path.isfile(cfg_cand):
+                try:
+                    with open(cfg_cand, "r", encoding="utf-8") as cf:
+                        cd = json.load(cf)
+                    eng_s = cd.get("engine", {}) if isinstance(cd.get("engine"), dict) else {}
+                    port = int(eng_s.get("layout_server_port", eng_s.get("layout_port", 5008)) or 5008)
+                except Exception:
+                    pass
+                break
+
+        def _ping():
+            try:
+                import socket as _sock
+                with _sock.create_connection((host, port), timeout=0.6) as s:
+                    s.sendall(f"RELOAD_SPECIAL_LOCOS {filepath}\n".encode("utf-8"))
+                    s.recv(4096)
+            except Exception:
+                pass
+
+        threading.Thread(target=_ping, daemon=True).start()
+
     def request_open_layout_from_banc(self, layout_dict: dict, layout_name: str):
         if getattr(self, "dirty", False):
             self.confirm_load_modal = True
@@ -5804,7 +7212,7 @@ class ApexBOSCreatorApp:
                 "date_time": PTCDateTime, "datetime": PTCDateTime,
                 "station": DisplayElement, "label": DisplayElement, "bridge": DisplayElement,
                 "diamond": DisplayElement, "packet_scroller": DisplayElement,
-                "address_table": DisplayElement, "train_scroller": DisplayElement, "chat": DisplayElement, "emp_panel": DisplayElement,
+                "address_table": DisplayElement, "train_scroller": DisplayElement, "chat": DisplayElement, "emp_panel": DisplayElement, "special_locos_panel": DisplayElement,
             }
 
             new_ids = []
@@ -6452,6 +7860,22 @@ class ApexBOSCreatorApp:
         self.engine.save_layout(target)
         self.dirty = False
         self._record_last_edited_layout(target)
+        if _id_name_db is not None:
+            try:
+                layout_data = self.engine.export_layout_dict() if hasattr(self.engine, "export_layout_dict") else None
+                base_dir = getattr(self.engine, "_base_config_dir", None) or os.getcwd()
+                db_path = getattr(self.engine, "_id_name_db_path", None) or os.path.join(base_dir, "config", "id_names.db")
+                if isinstance(layout_data, dict):
+                    def _sync_layout_names():
+                        try:
+                            pairs = _id_name_db.extract_pairs_from_layout_dict(layout_data)
+                            if pairs:
+                                _id_name_db.IdNameDatabase(db_path).upsert_many(pairs)
+                        except Exception:
+                            pass
+                    threading.Thread(target=_sync_layout_names, daemon=True, name="LayoutIdNameSync").start()
+            except Exception:
+                pass
         self.status_toast = f"Saved layout to '{target}'."
 
     def toggle_physical_state_on_element(self, el: BaseElement):
@@ -6537,25 +7961,67 @@ class ApexBOSCreatorApp:
         self.crank_engine()
         self.status_toast = f"Turned {count} signal(s) to STOP (Red)."
 
-    def _dispatch_broadcast(self, state: dict):
-        """Asynchronously dispatches state broadcast to prevent freezing the Pygame GUI event loop."""
-        if not hasattr(self, "_broadcast_queue"):
-            self._broadcast_queue = queue.Queue(maxsize=2)
-        if not getattr(self, "_broadcast_worker_started", False):
-            self._broadcast_worker_started = True
-            def _worker():
+    @staticmethod
+    def _finalize_creator_resources(udp_sock, srv_box, bq, running_box):
+        if isinstance(running_box, list) and running_box:
+            running_box[0] = False
+        if bq is not None:
+            try:
                 while True:
-                    got = False
                     try:
-                        st = self._broadcast_queue.get()
-                        got = True
-                        self.engine.broadcast_state(st)
+                        bq.get_nowait()
+                        bq.task_done()
+                    except queue.Empty:
+                        break
+                bq.put_nowait(None)
+            except Exception:
+                pass
+        DispatcherEngine._finalize_engine_resources(udp_sock, srv_box)
+
+    @staticmethod
+    def _broadcast_worker(bq, engine_ref, running_box):
+        while running_box[0]:
+            got = False
+            try:
+                st = bq.get()
+                got = True
+                if st is None or not running_box[0]:
+                    break
+                eng = engine_ref()
+                if eng is None:
+                    break
+                eng.broadcast_state(st)
+                del eng
+            except Exception:
+                pass
+            finally:
+                if got:
+                    try:
+                        bq.task_done()
                     except Exception:
                         pass
-                    finally:
-                        if got:
-                            self._broadcast_queue.task_done()
-            t = threading.Thread(target=_worker, daemon=True, name="CreatorBroadcastWorker")
+
+    def _dispatch_broadcast(self, state: dict):
+        """Asynchronously dispatches state broadcast when multicast/TCP streaming is enabled on the engine."""
+        eng = getattr(self, "engine", None)
+        if eng is None:
+            return
+        if int(getattr(eng, "mcast_port", 0) or 0) <= 0 and not getattr(eng, "_tcp_stream_clients", None):
+            return
+        if not hasattr(self, "_broadcast_queue"):
+            self._broadcast_queue = queue.Queue(maxsize=2)
+        if not hasattr(self, "_broadcast_running_box"):
+            self._broadcast_running_box = [True]
+        if not getattr(self, "_broadcast_worker_started", False):
+            self._broadcast_worker_started = True
+            self._broadcast_running_box[0] = True
+            t = threading.Thread(
+                target=self._broadcast_worker,
+                args=(self._broadcast_queue, weakref.ref(self.engine), self._broadcast_running_box),
+                daemon=True,
+                name="CreatorBroadcastWorker",
+            )
+            self._broadcast_thread = t
             t.start()
 
         try:
@@ -6618,16 +8084,15 @@ class ApexBOSCreatorApp:
             self.status_toast = "Train assignment cancelled"
         elif event.key == pygame.K_TAB:
             self.train_assign_active_field = "assigned_name" if self.train_assign_active_field == "assigned_id" else "assigned_id"
-        elif event.key == pygame.K_BACKSPACE:
             fld = self.train_assign_active_field
-            if event.mod & pygame.KMOD_CTRL:
-                self.train_assign_buffers[fld] = ""
-            else:
-                self.train_assign_buffers[fld] = self.train_assign_buffers.get(fld, "")[:-1]
+            self._get_text_editor().activate(f"train_assign:{fld}", self.train_assign_buffers.get(fld, ""), select_all=True)
         else:
-            if event.unicode and event.unicode.isprintable():
-                fld = self.train_assign_active_field
-                self.train_assign_buffers[fld] = self.train_assign_buffers.get(fld, "") + event.unicode
+            fld = self.train_assign_active_field
+            new_v, handled, changed = self._get_text_editor().handle_key(
+                event, self.train_assign_buffers.get(fld, ""), f"train_assign:{fld}"
+            )
+            if handled and changed:
+                self.train_assign_buffers[fld] = new_v
 
     def _handle_train_assign_mouse_down(self, event: pygame.event.Event):
         mx, my = event.pos
@@ -6644,9 +8109,11 @@ class ApexBOSCreatorApp:
             return
         if hasattr(self, "_train_assign_id_rect") and self._train_assign_id_rect.collidepoint(mx, my):
             self.train_assign_active_field = "assigned_id"
+            self._get_text_editor().click_in_box("train_assign:assigned_id", self.train_assign_buffers.get("assigned_id", ""), mx, font=self.font_sm, box_rect=self._train_assign_id_rect)
             return
         if hasattr(self, "_train_assign_name_rect") and self._train_assign_name_rect.collidepoint(mx, my):
             self.train_assign_active_field = "assigned_name"
+            self._get_text_editor().click_in_box("train_assign:assigned_name", self.train_assign_buffers.get("assigned_name", ""), mx, font=self.font_sm, box_rect=self._train_assign_name_rect)
             return
         if hasattr(self, "_train_assign_modal_rect") and not self._train_assign_modal_rect.collidepoint(mx, my):
             self.train_assign_active = False
@@ -6673,9 +8140,13 @@ class ApexBOSCreatorApp:
         id_border = (80, 220, 255) if self.train_assign_active_field == "assigned_id" else (65, 80, 105)
         pygame.draw.rect(self.screen, (12, 16, 24), self._train_assign_id_rect, border_radius=4)
         pygame.draw.rect(self.screen, id_border, self._train_assign_id_rect, 1 if self.train_assign_active_field != "assigned_id" else 2, border_radius=4)
+        te_ta = self._get_text_editor()
         id_text = self.train_assign_buffers.get("assigned_id", "")
-        cursor_id = "|" if (self.train_assign_active_field == "assigned_id" and (int(time.time() * 2) % 2 == 0)) else ""
-        self.screen.blit(self.font_sm.render(id_text + cursor_id, True, (240, 245, 255)), (box_x + 24, box_y + 70))
+        te_ta.draw_text_in_box(
+            self.screen, self._train_assign_id_rect, self.font_sm, id_text,
+            "train_assign:assigned_id", is_active=(self.train_assign_active_field == "assigned_id"),
+            text_color=(240, 245, 255), text_y=box_y + 70,
+        )
 
         lbl_name = "Train Name / Symbol (e.g. BNSF 7842):"
         self.screen.blit(self.font_sm_bold.render(lbl_name, True, (170, 195, 225)), (box_x + 18, box_y + 100))
@@ -6684,8 +8155,11 @@ class ApexBOSCreatorApp:
         pygame.draw.rect(self.screen, (12, 16, 24), self._train_assign_name_rect, border_radius=4)
         pygame.draw.rect(self.screen, name_border, self._train_assign_name_rect, 1 if self.train_assign_active_field != "assigned_name" else 2, border_radius=4)
         name_text = self.train_assign_buffers.get("assigned_name", "")
-        cursor_name = "|" if (self.train_assign_active_field == "assigned_name" and (int(time.time() * 2) % 2 == 0)) else ""
-        self.screen.blit(self.font_sm.render(name_text + cursor_name, True, (240, 245, 255)), (box_x + 24, box_y + 124))
+        te_ta.draw_text_in_box(
+            self.screen, self._train_assign_name_rect, self.font_sm, name_text,
+            "train_assign:assigned_name", is_active=(self.train_assign_active_field == "assigned_name"),
+            text_color=(240, 245, 255), text_y=box_y + 124,
+        )
 
         hint_txt = "Tab: Switch Field   |   Enter: Save   |   Esc: Cancel"
         font_thin = getattr(self, "font_sm_thin", self.font_sm)
@@ -6715,12 +8189,136 @@ class ApexBOSCreatorApp:
         cnl_lbl = self.font_sm_bold.render("Cancel", True, (200, 210, 225))
         self.screen.blit(cnl_lbl, (self._train_assign_cancel_rect.x + (75 - cnl_lbl.get_width()) // 2, btn_y + 6))
 
+    def _extract_verification_issue_elements(self, msg: str) -> List[str]:
+        """Extracts referenced layout element ID(s) from a verification report issue message."""
+        elements = self.engine.elements
+        if not msg or not elements:
+            return []
+        found: List[str] = []
+        seen: Set[str] = set()
+
+        def _add(eid_cand: str):
+            c = str(eid_cand or "").strip().strip("'\"")
+            if c and c in elements and c not in seen:
+                seen.add(c)
+                found.append(c)
+
+        # 1. Leading element type reference: Signal 'S1' / Turnout 'W1' / Track 'T1' / Element 'E1'
+        m_lead = re.match(r"^(?:Signal|Turnout|Track|Element)\s+'([^']+)'", msg)
+        if m_lead:
+            _add(m_lead.group(1))
+
+        # 2. Duplicate WIU Bit Controller: ... claimed by multiple entities: SIG:S1(top), TO_CMD:W2, TK_OCC:T3
+        m_dup_wiu = re.search(r"claimed by multiple entities:\s*(.+)$", msg)
+        if m_dup_wiu:
+            for raw_tok in m_dup_wiu.group(1).split(","):
+                tok = raw_tok.strip()
+                if ":" in tok:
+                    tok = tok.split(":", 1)[1].strip()
+                tok = re.sub(r"\([^)]*\)$", "", tok).strip()
+                _add(tok)
+
+        # 3. Duplicate Controlling Signals: ['S1', 'S2'] both control transition ...
+        m_dup_sig = re.search(r"Duplicate Controlling Signals:\s*\[([^\]]+)\]", msg)
+        if m_dup_sig:
+            for raw_tok in m_dup_sig.group(1).split(","):
+                _add(raw_tok)
+
+        # 4. Unreachable Tracks/Turnouts (...): T1, T2
+        if msg.startswith("Unreachable Tracks/Turnouts") and ":" in msg:
+            for raw_tok in msg.split(":", 1)[1].split(","):
+                _add(raw_tok)
+
+        # 5. Generic fallback for any quoted element IDs in the message
+        if not found:
+            for q_tok in re.findall(r"'([^']+)'", msg):
+                _add(q_tok)
+        return found
+
+    def _get_element_center_logical(self, el: BaseElement) -> Tuple[float, float]:
+        """Returns the logical center (x, y) for any element (midpoint for tracks)."""
+        if getattr(el, "elem_type", "") == "track":
+            try:
+                p0, p1 = LayoutTopologyAssistant.get_track_endpoints_logical(el)
+                return ((p0[0] + p1[0]) * 0.5, (p0[1] + p1[1]) * 0.5)
+            except Exception:
+                pass
+        return (float(el.x), float(el.y))
+
+    def center_and_highlight_verification_elements(self, elem_ids: List[str], sev: str = "ERROR", msg: str = "", duration_sec: float = 3.0):
+        """Centers the camera on the primary referenced element and triggers 3-second concentric highlight circles."""
+        valid_ids = [eid for eid in (elem_ids or []) if eid in self.engine.elements]
+        if not valid_ids:
+            return False
+        primary_el = self.engine.elements[valid_ids[0]]
+        cx, cy = self._get_element_center_logical(primary_el)
+        wx = cx * LOGICAL_GRID_SCALE
+        wy = cy * LOGICAL_GRID_SCALE
+        self.cam_x = (self.width / 2.0) - wx * self.zoom
+        self.cam_y = (self.height / 2.0) - wy * self.zoom
+        self.selected_ids = set(valid_ids)
+        self.verification_highlight_elems = list(valid_ids)
+        self.verification_highlight_until = time.time() + max(0.1, float(duration_sec))
+        self.verification_highlight_sev = str(sev or "ERROR")
+        self._cached_render_state = None
+        if len(valid_ids) == 1:
+            self.status_toast = f"Centered on {valid_ids[0]}: {msg[:80]}" if msg else f"Centered on {valid_ids[0]}"
+        else:
+            self.status_toast = f"Centered on {valid_ids[0]} (+{len(valid_ids) - 1}): {msg[:70]}"
+        return True
+
     def run_verification(self):
         self.verification_issues = LayoutTopologyAssistant.verify_layout(self.engine.elements)
         self.show_verification_panel = True
         err_cnt = sum(1 for s, _ in self.verification_issues if s == "ERROR")
         if err_cnt == 0: self.status_toast = "Verification PASSED: All tracks/turnouts signaled, no conflicts, 100% reachable!"
         else: self.status_toast = f"Verification found {err_cnt} error(s) — see report panel."
+
+    _TRACK_DIR_VECTORS = {
+        "E": (1.0, 0.0),
+        "W": (-1.0, 0.0),
+        "N": (0.0, -1.0),
+        "S": (0.0, 1.0),
+        "NE": (0.70710678, -0.70710678),
+        "NW": (-0.70710678, -0.70710678),
+        "SE": (0.70710678, 0.70710678),
+        "SW": (-0.70710678, 0.70710678),
+    }
+    _TRACK_ORIENT_END_DIRS = {
+        "E-W": ("W", "E"),
+        "N-S": ("N", "S"),
+        "NE-SW": ("SW", "NE"),
+        "NW-SE": ("NW", "SE"),
+    }
+
+    @classmethod
+    def _track_endpoint_has_neighbor(cls, el_dict_or_obj: Any, end_idx: int) -> bool:
+        """Returns True if track endpoint `end_idx` (0 or 1) has any specified/snapped neighbor."""
+        if isinstance(el_dict_or_obj, dict):
+            orient = el_dict_or_obj.get("orientation", "E-W") or "E-W"
+            nbrs = el_dict_or_obj.get("neighbors")
+        else:
+            orient = getattr(el_dict_or_obj, "orientation", "E-W") or "E-W"
+            nbrs = getattr(el_dict_or_obj, "neighbors", None)
+        if not isinstance(nbrs, dict) or not nbrs:
+            return False
+        end_dirs = cls._TRACK_ORIENT_END_DIRS.get(orient, ("W", "E"))
+        end_dir = end_dirs[0 if end_idx == 0 else 1]
+        ex, ey = cls._TRACK_DIR_VECTORS[end_dir]
+        for raw_dir, raw_val in nbrs.items():
+            if isinstance(raw_val, (list, tuple, set)):
+                has_val = any(str(x).strip() for x in raw_val if x is not None)
+            else:
+                has_val = bool(raw_val is not None and str(raw_val).strip())
+            if not has_val:
+                continue
+            kd = str(raw_dir or "").strip().upper()
+            if kd == end_dir:
+                return True
+            vec = cls._TRACK_DIR_VECTORS.get(kd)
+            if vec is not None and (ex * vec[0] + ey * vec[1]) > 0.1:
+                return True
+        return False
 
     def pick_track_endpoint_handle_at_screen(self, sx: int, sy: int) -> Optional[Tuple[str, int, Tuple[float, float]]]:
         hit_radius = max(9.0, 11.0 * self.zoom)
@@ -6732,10 +8330,12 @@ class ApexBOSCreatorApp:
             if abs(el.x - mlx) > half_span or abs(el.y - mly) > half_span:
                 continue
             p0, p1 = LayoutTopologyAssistant.get_track_endpoints_logical(el)
-            s0 = self.logical_to_screen(p0[0], p0[1])
-            s1 = self.logical_to_screen(p1[0], p1[1])
-            if math.hypot(sx - s0[0], sy - s0[1]) <= hit_radius: return (eid, 0, p1)
-            if math.hypot(sx - s1[0], sy - s1[1]) <= hit_radius: return (eid, 1, p0)
+            if not self._track_endpoint_has_neighbor(el, 0):
+                s0 = self.logical_to_screen(p0[0], p0[1])
+                if math.hypot(sx - s0[0], sy - s0[1]) <= hit_radius: return (eid, 0, p1)
+            if not self._track_endpoint_has_neighbor(el, 1):
+                s1 = self.logical_to_screen(p1[0], p1[1])
+                if math.hypot(sx - s1[0], sy - s1[1]) <= hit_radius: return (eid, 1, p0)
         return None
 
     @staticmethod
@@ -6968,6 +8568,18 @@ class ApexBOSCreatorApp:
         lx, ly, _ = self.estimate_position_from_gps(lat, lon)
         return lx, ly
 
+    def _apply_gps_modal_pick(self, gm: InteractiveGPSMapModal, mx: int, my: int):
+        """Picks (or snaps to nearest OSM node) at screen position (mx, my) inside the GPS modal."""
+        lat_v, lon_v, snap_desc = gm.get_pick_coords_at_screen(mx, my)
+        gm.picked_lat, gm.picked_lon = lat_v, lon_v
+        self._record_last_gps_pick(lat_v, lon_v, zoom=gm.zoom)
+        if gm.mode == "pick" and gm.on_pick_cb:
+            gm.on_pick_cb(lat_v, lon_v)
+        if snap_desc:
+            self.status_toast = f"Snapped GPS to {snap_desc} ({lat_v:.6f}, {lon_v:.6f})."
+        else:
+            self.status_toast = f"Picked GPS ({lat_v:.6f}, {lon_v:.6f})."
+
     def _close_gps_modal(self):
         if self.gps_picker_modal:
             gm = self.gps_picker_modal
@@ -7054,20 +8666,77 @@ class ApexBOSCreatorApp:
             zoom=start_zoom,
         )
 
+    def _get_topmost_ui_layer_at(self, mx: int, my: int, ignore_hud: bool = False) -> Optional[str]:
+        """Return topmost interactive Creator UI layer at (mx, my), or None if cursor is over empty/layout canvas."""
+        if (
+            getattr(self, "confirm_exit_modal", False)
+            or getattr(self, "confirm_new_modal", False)
+            or getattr(self, "confirm_load_modal", False)
+            or getattr(self, "confirm_discovery_modal", False)
+            or getattr(self, "special_loco_modal", None)
+            or getattr(self, "banc_coverage_modal", None)
+            or getattr(self, "frag_picker_modal", None)
+            or getattr(self, "gps_picker_modal", None)
+        ):
+            return "modal"
+        if getattr(self, "file_prompt_mode", False):
+            return "file_prompt"
+        if not ignore_hud and my < getattr(self, "hud_bar_height", 50):
+            return "hud"
+        vp_r = getattr(self, "verification_panel_rect", None)
+        if (
+            getattr(self, "show_verification_panel", False)
+            and vp_r is not None
+            and vp_r.width > 0
+            and vp_r.collidepoint(mx, my)
+        ):
+            return "verification_panel"
+        ied = getattr(self, "inplace_editor", None)
+        if (
+            ied
+            and getattr(ied, "panel_rect", None)
+            and ied.panel_rect.width > 0
+            and ied.panel_rect.collidepoint(mx, my)
+        ):
+            return "inplace_editor"
+        pb_r = getattr(self, "playback_bar_rect", None)
+        if (
+            getattr(self, "playback_packets", None)
+            and pb_r is not None
+            and pb_r.width > 0
+            and pb_r.collidepoint(mx, my)
+        ):
+            return "playback_bar"
+        tb_r = getattr(self, "_train_board_panel_rect", None)
+        if tb_r is not None and tb_r.width > 0 and tb_r.collidepoint(mx, my):
+            return "train_board"
+        return None
+
     def handle_events(self) -> bool:
+        win_mgr = getattr(self, "window_state", None)
         for event in pygame.event.get():
+            if win_mgr is not None:
+                win_res = win_mgr.handle_event(pygame, event)
+                if win_res is not None:
+                    self.width, self.height = win_res
+                    self.screen = pygame.display.get_surface() or self.screen
+                    self._cached_render_state = None
+                    continue
             if event.type in (pygame.MOUSEBUTTONDOWN, pygame.MOUSEBUTTONUP, pygame.KEYDOWN):
                 self._cached_render_state = None
             if event.type == pygame.QUIT:
                 if not self.request_exit(): return False
             elif event.type == pygame.VIDEORESIZE:
-                self.width, self.height = event.w, event.h
-                self.screen = pygame.display.set_mode((self.width, self.height), pygame.RESIZABLE)
+                self.width, self.height = max(640, int(event.w)), max(420, int(event.h))
+                self.screen = pygame.display.get_surface() or self.screen
             elif event.type == getattr(pygame, "DROPFILE", -1):
                 self.handle_dropped_file(getattr(event, "file", None))
             elif event.type == pygame.MOUSEWHEEL:
                 mx, my = pygame.mouse.get_pos()
                 if self.confirm_exit_modal or self.confirm_new_modal or self.confirm_load_modal or getattr(self, "confirm_discovery_modal", False): continue
+                if getattr(self, "special_loco_modal", None):
+                    self.special_loco_modal.handle_scroll(event.y)
+                    continue
                 if self.banc_coverage_modal:
                     if hasattr(self.banc_coverage_modal, "handle_scroll"):
                         self.banc_coverage_modal.handle_scroll(event.y, mx, my)
@@ -7081,6 +8750,12 @@ class ApexBOSCreatorApp:
                     self.gps_picker_modal.zoom_at_point(mx, my, 1 if event.y > 0 else -1)
                     continue
 
+                mods = pygame.key.get_mods()
+                is_shift_wheel = bool((mods & pygame.KMOD_SHIFT) or (mods & pygame.KMOD_LSHIFT) or (mods & pygame.KMOD_RSHIFT))
+                top_layer = self._get_topmost_ui_layer_at(mx, my)
+                if top_layer in ("verification_panel", "playback_bar") or (top_layer == "hud" and not is_shift_wheel):
+                    continue
+
                 if self.inplace_editor:
                     for idx, r in enumerate(self.inplace_editor.field_rects):
                         if r.collidepoint(mx, my):
@@ -7088,21 +8763,21 @@ class ApexBOSCreatorApp:
                             break
                     continue
 
-                mods = pygame.key.get_mods()
-                if (mods & pygame.KMOD_SHIFT) or (mods & pygame.KMOD_LSHIFT) or (mods & pygame.KMOD_RSHIFT):
+                if top_layer == "train_board":
+                    page_step = max(1, self._train_board_avail_rows)
+                    delta = -2 if event.y > 0 else 2
+                    max_scroll = max(0, self._train_board_total_items - page_step)
+                    self._train_board_scroll_offset = max(0, min(max_scroll, self._train_board_scroll_offset + delta))
+                    continue
+
+                if is_shift_wheel:
                     direction = 1 if event.y > 0 else -1
                     if not self.rotate_selected_track(direction, mx, my):
                         self.status_toast = "Select a track or multiple elements to rotate in 45° increments (Shift + Scroll)."
                     continue
 
-                if self._train_board_panel_rect.width > 0 and self._train_board_panel_rect.collidepoint(mx, my):
-                    page_step = max(1, self._train_board_avail_rows)
-                    delta = -2 if event.y > 0 else 2
-                    max_scroll = max(0, self._train_board_total_items - page_step)
-                    self._train_board_scroll_offset = max(0, min(max_scroll, self._train_board_scroll_offset + delta))
-                else:
-                    factor = 1.14 if event.y > 0 else (1.0 / 1.14)
-                    self.zoom_at_cursor((mx, my), factor)
+                factor = 1.14 if event.y > 0 else (1.0 / 1.14)
+                self.zoom_at_cursor((mx, my), factor)
             elif event.type == pygame.KEYDOWN:
                 if self.confirm_exit_modal:
                     if event.key == pygame.K_s:
@@ -7131,6 +8806,8 @@ class ApexBOSCreatorApp:
                         self.confirm_incorporate_discovery()
                     elif event.key in (pygame.K_ESCAPE, pygame.K_n):
                         self.dismiss_discovery_offer()
+                elif getattr(self, "special_loco_modal", None):
+                    self.special_loco_modal.handle_key_down(event)
                 elif self.banc_coverage_modal:
                     self.banc_coverage_modal.handle_key_down(event)
                 elif self.frag_picker_modal:
@@ -7160,6 +8837,12 @@ class ApexBOSCreatorApp:
                             self.gps_picker_modal.step_view_radius(+1)
                         elif event.key == pygame.K_r:
                             self.gps_picker_modal.cycle_view_radius(+1)
+                        elif event.key == pygame.K_z and not (event.mod & (pygame.KMOD_CTRL | pygame.KMOD_ALT)):
+                            mr = self.gps_picker_modal.map_rect
+                            self.gps_picker_modal.zoom_at_point(mr.centerx, mr.centery, 1)
+                        elif event.key == pygame.K_x and not (event.mod & (pygame.KMOD_CTRL | pygame.KMOD_ALT)):
+                            mr = self.gps_picker_modal.map_rect
+                            self.gps_picker_modal.zoom_at_point(mr.centerx, mr.centery, -1)
                     elif self.gps_picker_modal.show_element_selector:
                         sel_keys = {
                             pygame.K_1: "track",
@@ -7258,6 +8941,7 @@ class ApexBOSCreatorApp:
                 and not self.confirm_new_modal and not self.confirm_load_modal
                 and not getattr(self, "confirm_discovery_modal", False)
                 and not self.frag_picker_modal and not self.banc_coverage_modal
+                and not getattr(self, "special_loco_modal", None)
                 and not self.gps_picker_modal and not self.train_assign_active):
             keys = pygame.key.get_pressed()
             shift_held = bool(keys[pygame.K_LSHIFT] or keys[pygame.K_RSHIFT])
@@ -7670,6 +9354,10 @@ class ApexBOSCreatorApp:
             if br.width > 0 and br.collidepoint(mx, my):
                 self._browse_active_file_prompt()
                 return True
+        ir = getattr(self, "file_prompt_input_rect", pygame.Rect(0, 0, 0, 0))
+        if ir.width > 0 and ir.collidepoint(mx, my):
+            self._get_text_editor().click_in_box("file_prompt", self.file_prompt_buffer, mx)
+            return True
         for r, cand in getattr(self, "file_prompt_suggestion_rects", []):
             if r.collidepoint(mx, my):
                 now = time.time()
@@ -7736,15 +9424,14 @@ class ApexBOSCreatorApp:
             self._file_prompt_last_click_ts = 0.0
             self.pending_post_save_action = None
             self.status_toast = "File operation cancelled."
-        elif event.key == pygame.K_BACKSPACE:
-            if event.mod & pygame.KMOD_CTRL: self.file_prompt_buffer = ""
-            else: self.file_prompt_buffer = self.file_prompt_buffer[:-1]
-            self.file_prompt_selected_idx = -1
-            self._update_file_prompt_suggestions()
-        elif event.unicode and event.unicode.isprintable():
-            self.file_prompt_buffer += event.unicode
-            self.file_prompt_selected_idx = -1
-            self._update_file_prompt_suggestions()
+        else:
+            new_fb, handled, changed = self._get_text_editor().handle_key(event, self.file_prompt_buffer, "file_prompt")
+            if handled:
+                if changed:
+                    self.file_prompt_buffer = new_fb
+                    self.file_prompt_selected_idx = -1
+                    self._update_file_prompt_suggestions()
+                return
 
     # -----------------------------------------------------------------
     # Clipboard helpers (WIU address copy / paste)
@@ -7846,11 +9533,14 @@ class ApexBOSCreatorApp:
     def draw_playback_bar(self):
         """Draws a floating playback controller bar at bottom of window."""
         if not self.playback_packets:
+            self.playback_bar_rect = pygame.Rect(0, 0, 0, 0)
+            self.playback_btn_rects.clear()
             return
         bar_w = 640
         bar_h = 32
         bx = (self.width - bar_w) // 2
         by = self.height - bar_h - 28
+        self.playback_bar_rect = pygame.Rect(bx, by, bar_w, bar_h)
         p_surf = pygame.Surface((bar_w, bar_h), pygame.SRCALPHA)
         p_surf.fill((16, 22, 32, 235))
         pygame.draw.rect(p_surf, COLOR_SELECT_RING, (0, 0, bar_w, bar_h), 1, border_radius=5)
@@ -8374,7 +10064,24 @@ class ApexBOSCreatorApp:
         # 3. Single-element reference fields (parallel_track_id, Turnout legs, Signal protects/rear, TrackJump links)
         cur_field["val"] = hit_id
         ed.select_all_active = False
+        if isinstance(edited_el, Signal) and fld_key == "protects_element" and isinstance(pointed_el, Turnout):
+            rear_fd = next((f for f in ed.fields if f.get("key") == "rear_element"), None)
+            if rear_fd is not None and not (rear_fd.get("val") or "").strip():
+                rear_id = LayoutTopologyAssistant.resolve_turnout_rear_track_for_signal(
+                    pointed_el, edited_el, self.engine.elements
+                )
+                if rear_id:
+                    rear_fd["val"] = rear_id
+                    self.status_toast = f"Set {cur_field['label']} = '{hit_id}', Rear Track = '{rear_id}'."
+                    return
         self.status_toast = f"Set {cur_field['label']} = '{hit_id}'."
+    def _get_text_editor(self) -> TextEditController:
+        te = getattr(self, "text_editor", None)
+        if te is None:
+            te = TextEditController(clipboard_get_fn=self._clip_get, clipboard_set_fn=self._clip_set)
+            self.text_editor = te
+        return te
+
     def _clip_set(self, text: str):
         self.wiu_clipboard = text
         try:
@@ -8464,29 +10171,37 @@ class ApexBOSCreatorApp:
                 self.status_toast = f"Updated '{ed.element.id}' and cranked engine."
             return
 
-        if event.key in (pygame.K_LEFT, pygame.K_RIGHT, pygame.K_END):
-            ed.select_all_active = False
-            return
-
         if event.key == pygame.K_TAB:
             suggs = ed.get_filtered_suggestions(ed.current_field())
             if suggs and not (event.mod & pygame.KMOD_SHIFT):
                 ed.accept_suggestion(suggs[0])
+                fd_s = ed.current_field()
+                if getattr(ed, "text_editor", None):
+                    ed.text_editor.activate(fd_s["key"], fd_s["val"], select_all=False)
             else:
                 delta = -1 if (event.mod & pygame.KMOD_SHIFT) else 1
                 ed.active_field_idx = (ed.active_field_idx + delta) % len(ed.fields)
                 ed.select_all_active = True
-                ed._explicit_pick_field_idx = ed.active_field_idx if ed.current_field().get("pick_mod") is not None else None
+                fd_n = ed.current_field()
+                if getattr(ed, "text_editor", None):
+                    ed.text_editor.activate(fd_n["key"], fd_n["val"], select_all=True)
+                ed._explicit_pick_field_idx = ed.active_field_idx if fd_n.get("pick_mod") is not None else None
             return
         if event.key == pygame.K_DOWN:
             ed.active_field_idx = (ed.active_field_idx + 1) % len(ed.fields)
             ed.select_all_active = True
-            ed._explicit_pick_field_idx = ed.active_field_idx if ed.current_field().get("pick_mod") is not None else None
+            fd_n = ed.current_field()
+            if getattr(ed, "text_editor", None):
+                ed.text_editor.activate(fd_n["key"], fd_n["val"], select_all=True)
+            ed._explicit_pick_field_idx = ed.active_field_idx if fd_n.get("pick_mod") is not None else None
             return
         if event.key == pygame.K_UP:
             ed.active_field_idx = (ed.active_field_idx - 1) % len(ed.fields)
             ed.select_all_active = True
-            ed._explicit_pick_field_idx = ed.active_field_idx if ed.current_field().get("pick_mod") is not None else None
+            fd_n = ed.current_field()
+            if getattr(ed, "text_editor", None):
+                ed.text_editor.activate(fd_n["key"], fd_n["val"], select_all=True)
+            ed._explicit_pick_field_idx = ed.active_field_idx if fd_n.get("pick_mod") is not None else None
             return
 
         if (event.mod & pygame.KMOD_CTRL) and event.key == pygame.K_g:
@@ -8508,41 +10223,31 @@ class ApexBOSCreatorApp:
                 self.status_toast = f"Copied '{val}' to clipboard."
             return
 
-        if (event.mod & pygame.KMOD_CTRL) and event.key == pygame.K_v:
-            txt = self._clip_get().replace("\r", "").split("\n")[0].strip()
-            if txt:
-                fd = ed.current_field()
-                if ed.select_all_active or not fd["val"]:
-                    fd["val"] = txt
-                else:
-                    fd["val"] += txt
-                ed.select_all_active = False
+        fd = ed.current_field()
+        te_ed = getattr(ed, "text_editor", None)
+        if te_ed is None:
+            te_ed = TextEditController(clipboard_get_fn=self._clip_get, clipboard_set_fn=self._clip_set)
+            ed.text_editor = te_ed
+        else:
+            te_ed._clipboard_get_fn = self._clip_get
+            te_ed._clipboard_set_fn = self._clip_set
+        is_paste = bool((event.mod & pygame.KMOD_CTRL) and event.key == pygame.K_v)
+        new_val, handled, changed = te_ed.handle_key(
+            event, fd["val"], fd["key"], select_all=ed.select_all_active
+        )
+        if handled:
+            ed.select_all_active = te_ed.get_select_all(fd["key"])
+            if changed:
+                fd["val"] = new_val
                 ed.on_field_changed(fd["key"])
-                self.status_toast = f"Pasted '{txt}' into {fd['label']}."
+                if is_paste:
+                    self.status_toast = f"Pasted '{new_val}' into {fd['label']}."
             return
-
-        if event.key == pygame.K_BACKSPACE:
-            fd = ed.current_field()
-            if (event.mod & pygame.KMOD_CTRL) or ed.select_all_active:
-                fd["val"] = ""
-                ed.select_all_active = False
-            else:
-                fd["val"] = fd["val"][:-1]
-            ed.on_field_changed(fd["key"])
-            return
-
-        if event.unicode and event.unicode.isprintable():
-            fd = ed.current_field()
-            if ed.select_all_active:
-                fd["val"] = event.unicode
-                ed.select_all_active = False
-            else:
-                fd["val"] += event.unicode
-            ed.on_field_changed(fd["key"])
 
     def _handle_canvas_keydown(self, event: pygame.event.Event) -> bool:
         ctrl = bool(event.mod & pygame.KMOD_CTRL)
         shift = bool(event.mod & pygame.KMOD_SHIFT)
+        alt = bool(event.mod & pygame.KMOD_ALT)
 
         if event.key == pygame.K_q and ctrl: return self.request_exit()
         elif ctrl and event.key == pygame.K_z and not shift: self.undo()
@@ -8638,7 +10343,15 @@ class ApexBOSCreatorApp:
         elif event.key == pygame.K_0:
             self.active_tool = "track_jump"
             self.status_toast = "Placement Tool: TRACK_JUMP Line-Break Connector (Click anywhere on field to place)"
-        elif event.key == pygame.K_x and not ctrl:
+        elif event.key == pygame.K_z and not ctrl and not alt:
+            mx, my = pygame.mouse.get_pos()
+            anchor = (mx, my) if (0 < mx < self.width and 0 < my < self.height) else (self.width // 2, self.height // 2)
+            self.zoom_at_cursor(anchor, 1.14)
+        elif event.key == pygame.K_x and not ctrl and not alt:
+            mx, my = pygame.mouse.get_pos()
+            anchor = (mx, my) if (0 < mx < self.width and 0 < my < self.height) else (self.width // 2, self.height // 2)
+            self.zoom_at_cursor(anchor, 1.0 / 1.14)
+        elif event.key == pygame.K_p and not ctrl and not alt:
             self.split_selected_track()
         elif event.key == pygame.K_HOME:
             self.center_view_on_layout()
@@ -8653,6 +10366,9 @@ class ApexBOSCreatorApp:
                 return
             return
 
+        if getattr(self, "special_loco_modal", None):
+            self.special_loco_modal.handle_mouse_down(event.pos, event.button)
+            return
         if self.banc_coverage_modal:
             self.banc_coverage_modal.handle_mouse_down(event.pos, event.button)
             return
@@ -8708,6 +10424,15 @@ class ApexBOSCreatorApp:
                             self.gps_picker_modal = None
                         elif bkey == "cancel":
                             self._close_gps_modal()
+                        elif bkey.startswith("osm_load_"):
+                            cat_key = bkey[len("osm_load_"):]
+                            mods = pygame.key.get_mods()
+                            force_ref = bool(mods & (pygame.KMOD_SHIFT | pygame.KMOD_LSHIFT | pygame.KMOD_RSHIFT))
+                            self.status_toast = gm.trigger_osm_load(cat_key, force_refresh=force_ref)
+                        elif bkey == "osm_toggle_vis":
+                            gm.osm_show_overlays = not gm.osm_show_overlays
+                            state_lbl = "visible" if gm.osm_show_overlays else "hidden"
+                            self.status_toast = f"OSM overlays {state_lbl}."
                         return
 
                 if gm.map_rect.collidepoint(mx, my):
@@ -8722,13 +10447,25 @@ class ApexBOSCreatorApp:
                 return
 
             elif event.button == 3 and gm.map_rect.collidepoint(mx, my):
-                lat_v, lon_v = gm.screen_to_latlon(mx, my)
-                gm.picked_lat, gm.picked_lon = lat_v, lon_v
-                self._record_last_gps_pick(lat_v, lon_v, zoom=gm.zoom)
-                if gm.mode == "pick" and gm.on_pick_cb:
-                    gm.on_pick_cb(lat_v, lon_v)
-                self.status_toast = f"Picked GPS ({lat_v:.6f}, {lon_v:.6f})."
+                self._apply_gps_modal_pick(gm, mx, my)
                 return
+            return
+
+        vp_rect = getattr(self, "verification_panel_rect", None)
+        if (
+            getattr(self, "show_verification_panel", False)
+            and vp_rect is not None
+            and vp_rect.width > 0
+            and vp_rect.collidepoint(mx, my)
+        ):
+            if event.button == 1:
+                for row_r, sev, msg, rel_eids in self.verification_issue_rects:
+                    if row_r.collidepoint(mx, my):
+                        if rel_eids:
+                            self.center_and_highlight_verification_elements(rel_eids, sev=sev, msg=msg, duration_sec=3.0)
+                        else:
+                            self.status_toast = f"[{sev}] {msg[:90]} (no single element referenced)"
+                        return
             return
 
         if self.inplace_editor:
@@ -8738,7 +10475,7 @@ class ApexBOSCreatorApp:
                     return
             for idx, r in enumerate(self.inplace_editor.field_rects):
                 if r.collidepoint(mx, my):
-                    self.inplace_editor.select_field(idx)
+                    self.inplace_editor.select_field(idx, mouse_x=mx)
                     return
             for bkey, r in self.inplace_editor.btn_rects.items():
                 if r.collidepoint(mx, my):
@@ -8764,6 +10501,13 @@ class ApexBOSCreatorApp:
                         if swapped is not None:
                             new_p, new_r = swapped
                             self.status_toast = f"Swapped Signal '{self.inplace_editor.element.id}': Protects='{new_p or '-'}', Rear='{new_r or '-'}'."
+                    elif bkey == "edit_special_locos":
+                        el_ref = self.inplace_editor.element
+                        if self.inplace_editor.validate_and_apply():
+                            self.dirty = True
+                            self.crank_engine()
+                        self.open_special_loco_modal(el_ref)
+                        return
                     elif bkey == "cancel":
                         self._cancel_inplace_editor()
                     elif bkey == "split":
@@ -8802,8 +10546,9 @@ class ApexBOSCreatorApp:
                     return
             return
 
-        if event.button == 1:
-            if self.playback_packets:
+        pb_rect = getattr(self, "playback_bar_rect", None)
+        if getattr(self, "playback_packets", None) and pb_rect is not None and pb_rect.width > 0 and pb_rect.collidepoint(mx, my):
+            if event.button == 1:
                 for pb_key, pb_rect in self.playback_btn_rects.items():
                     if pb_rect.collidepoint(mx, my):
                         if pb_key == "reset":
@@ -8821,8 +10566,12 @@ class ApexBOSCreatorApp:
                         elif pb_key == "close":
                             self.playback_packets.clear()
                             self.playback_active = False
+                            self.playback_bar_rect = pygame.Rect(0, 0, 0, 0)
                             self.status_toast = "Closed raw log playback."
                         return
+            return
+
+        if event.button == 1:
 
             for bkey, rect in self.hud_buttons.items():
                 if rect.collidepoint(mx, my):
@@ -8969,6 +10718,8 @@ class ApexBOSCreatorApp:
                 self.box_curr_screen = (mx, my)
 
     def _handle_mouse_up(self, event: pygame.event.Event):
+        if getattr(self, "special_loco_modal", None):
+            return
         if self.banc_coverage_modal:
             self.banc_coverage_modal.handle_mouse_up(event.pos, event.button)
             return
@@ -8980,12 +10731,7 @@ class ApexBOSCreatorApp:
             gm.is_panning = False
             if was_panning and not getattr(gm, "pan_has_moved", False) and not gm.show_element_selector:
                 if gm.map_rect.collidepoint(event.pos):
-                    lat_v, lon_v = gm.screen_to_latlon(event.pos[0], event.pos[1])
-                    gm.picked_lat, gm.picked_lon = lat_v, lon_v
-                    self._record_last_gps_pick(lat_v, lon_v, zoom=gm.zoom)
-                    if gm.mode == "pick" and gm.on_pick_cb:
-                        gm.on_pick_cb(lat_v, lon_v)
-                    self.status_toast = f"Picked GPS ({lat_v:.6f}, {lon_v:.6f})."
+                    self._apply_gps_modal_pick(gm, event.pos[0], event.pos[1])
             return
         if event.button == 1:
             if self.inplace_editor:
@@ -9031,6 +10777,8 @@ class ApexBOSCreatorApp:
             self.is_panning = False
 
     def _handle_mouse_motion(self, event: pygame.event.Event):
+        if getattr(self, "special_loco_modal", None):
+            return
         if self.banc_coverage_modal:
             self.banc_coverage_modal.handle_mouse_move(event.pos)
             return
@@ -9039,6 +10787,7 @@ class ApexBOSCreatorApp:
             return
         if self.gps_picker_modal:
             gm = self.gps_picker_modal
+            gm.hover_pos = event.pos
             if gm.is_panning:
                 mx, my = event.pos
                 dx = mx - gm.pan_start_mouse[0]
@@ -9240,9 +10989,13 @@ class ApexBOSCreatorApp:
         if el_dict.get("collision_warning"): return COLOR_TRACK_RED if flash_on else COLOR_TRACK_FLASH_DARK_RED
         if el_dict.get("out_of_service"):
             return COLOR_TRACK_RED if (el_dict.get("occupied") or el_dict.get("hw_occupied") or el_dict.get("inferred_occupied")) else COLOR_TRACK_WHITE
-        if el_dict.get("hw_occupied"): return COLOR_TRACK_RED
+        if el_dict.get("inferred_occupied") and el_dict.get("inferred_confirmed", False):
+            return (140, 32, 32) if el_dict.get("is_dimmed") else COLOR_TRACK_RED
+        if el_dict.get("hw_occupied") or (el_dict.get("occupied") and not el_dict.get("inferred_occupied")):
+            return (130, 46, 26) if el_dict.get("is_dimmed") else COLOR_TRACK_HW_OCC_RED
+        if el_dict.get("inferred_occupied"):
+            return (185, 75, 75) if el_dict.get("is_dimmed") else COLOR_TRACK_LIGHT_RED
         if el_dict.get("is_dimmed"): return (110, 115, 125)
-        if el_dict.get("inferred_occupied"): return COLOR_TRACK_INFERRED
         if el_dict.get("green_path"): return COLOR_TRACK_GREEN
         return COLOR_TRACK_WHITE
 
@@ -9455,6 +11208,12 @@ class ApexBOSCreatorApp:
                         self._draw_dotted_line(col1, s0, s1, line_w)
                     else:
                         pygame.draw.line(self.screen, col1, s0, s1, line_w)
+                        if (
+                            line_w >= 4
+                            and el.get("hw_occupied")
+                            and not (el.get("inferred_occupied") and el.get("inferred_confirmed", False))
+                        ):
+                            pygame.draw.line(self.screen, COLOR_BG, s0, s1, max(1, line_w - 4))
                         if col1 == COLOR_TRACK_GREEN and el.get("green_path_dir"):
                             self._draw_track_bar_arrows(s0, s1, el["green_path_dir"])
 
@@ -9628,13 +11387,15 @@ class ApexBOSCreatorApp:
                 if draw_handles_all or is_sel or (self.dragging_track_end is not None and self.dragging_track_end[0] == eid):
                     s0, s1 = track_screen_pts[eid]
                     for end_idx, (esx, esy) in enumerate((s0, s1)):
-                        if not is_sel and not self._is_point_visible(esx, esy, 20, 20):
-                            continue
                         is_dragging_this = (
                             self.dragging_track_end is not None
                             and self.dragging_track_end[0] == eid
                             and self.dragging_track_end[1] == end_idx
                         )
+                        if not is_dragging_this and self._track_endpoint_has_neighbor(el, end_idx):
+                            continue
+                        if not is_sel and not self._is_point_visible(esx, esy, 20, 20):
+                            continue
                         h_col = COLOR_HANDLE_ACTIVE if (is_dragging_this or is_sel) else COLOR_HANDLE
                         pygame.draw.rect(
                             self.screen, h_col,
@@ -9660,24 +11421,76 @@ class ApexBOSCreatorApp:
                         spd = el.get("estimated_speed_mph")
                         tdir = el.get("train_direction") or ""
                         is_dimmed = el.get("is_dimmed", False)
-                        dim_tag = " (DIMMED)" if is_dimmed else ""
-                        spd_txt = f"{spd:.1f}MPH" if spd is not None else ("Unk." if is_inferred else "")
-                        badge_txt = f"{tname} {tdir} {spd_txt}{dim_tag}".strip()
-                        b_col = (175, 185, 195) if is_dimmed else (240, 248, 255)
-                        b_surf = self._render_cached_text(self.font_sm_bold, badge_txt, b_col)
-                        pad_w, pad_h = b_surf.get_width() + 12, b_surf.get_height() + 6
-                        badge_box = pygame.Surface((pad_w, pad_h), pygame.SRCALPHA)
-                        bg_rgba = (35, 45, 60, 130) if is_dimmed else (25, 95, 215, 165)
-                        border_rgba = (95, 105, 120, 160) if is_dimmed else (90, 175, 255, 210)
-                        pygame.draw.rect(badge_box, bg_rgba, (0, 0, pad_w, pad_h), border_radius=5)
-                        pygame.draw.rect(badge_box, border_rgba, (0, 0, pad_w, pad_h), 1, border_radius=5)
-                        badge_box.blit(b_surf, (6, 3))
 
+                        matched_trn = None
+                        eng_obj = getattr(self, "engine", None)
+                        ts_tracker = getattr(eng_obj, "train_scroller", None) if eng_obj is not None else None
+                        if ts_tracker is not None and hasattr(ts_tracker, "trains"):
+                            for trn in ts_tracker.trains.values():
+                                occ_els = trn.get("occupied_elements") or []
+                                if (
+                                    trn.get("current_element_id") == eid
+                                    or trn.get("last_element_id") == eid
+                                    or eid in occ_els
+                                    or trn.get("train_name") == tname
+                                    or trn.get("assigned_name") == tname
+                                ):
+                                    matched_trn = trn
+                                    if trn.get("assigned_name"):
+                                        tname = trn["assigned_name"]
+                                    if spd is None and trn.get("speed_mph") is not None:
+                                        spd = trn.get("speed_mph")
+                                    break
+                        if matched_trn is not None:
+                            if not is_train_tagged_on_layout(matched_trn):
+                                continue
+                        elif is_inferred or not (el.get("inferred_occupied") and el.get("inferred_confirmed", False)):
+                            continue
+
+                        occ_span = list(matched_trn.get("occupied_elements") or matched_trn.get("_inferred_span_elements") or []) if matched_trn else []
+                        lead_id = matched_trn.get("current_element_id") if matched_trn else None
+                        if len(occ_span) > 1 and lead_id and lead_id != eid and lead_id in elements:
+                            continue
+
+                        dim_tag = " (DIM)" if is_dimmed else ""
+                        spd_txt = f"{spd:.1f}MPH" if spd is not None else "-.-MPH"
+                        tag_parts = [p for p in (tname, tdir, spd_txt) if p]
+                        badge_txt = f"{' '.join(tag_parts)}{dim_tag}".strip()
+                        tag_font = getattr(self, "font_xs", self.font_sm_thin)
+                        b_col = (175, 185, 195) if is_dimmed else (225, 240, 255)
+                        b_surf = self._render_cached_text(tag_font, badge_txt, b_col)
+                        pad_w, pad_h = b_surf.get_width() + 6, b_surf.get_height() + 2
                         badge_pos = "bottom" if lpos == "top" else ("top" if lpos == "bottom" else ("right" if lpos == "left" else "left"))
-                        bx, by = self._get_label_rect(sx, sy, pad_w, pad_h, badge_pos, int(12 * self.zoom))
-                        self.screen.blit(badge_box, (bx, by))
-                        if badge_pos == "top":
-                            top_y = min(top_y, by) if top_y is not None else by
+                        bx, by = self._get_label_rect(sx, sy, pad_w, pad_h, badge_pos, max(6, int(8 * self.zoom)))
+                        m_pos_c = pygame.mouse.get_pos()
+                        c_hov_ok = (
+                            self._get_topmost_ui_layer_at(m_pos_c[0], m_pos_c[1]) is None
+                            and 46 <= m_pos_c[1] <= (self.height - 26)
+                            and pygame.Rect(bx, by, pad_w, pad_h).collidepoint(m_pos_c)
+                        )
+                        if c_hov_ok:
+                            big_f = getattr(self, "font_lg", getattr(self, "font_md", self.font_sm_bold))
+                            big_s = self._render_cached_text(big_f, badge_txt, (230, 236, 245) if is_dimmed else (255, 255, 255))
+                            bw_b, bh_b = big_s.get_width() + 14, big_s.get_height() + 8
+                            bx_b = max(6, min(self.width - bw_b - 6, (bx + pad_w // 2) - bw_b // 2))
+                            by_b = max(48, min(self.height - bh_b - 28, (by + pad_h // 2) - bh_b // 2))
+                            badge_box = pygame.Surface((bw_b, bh_b), pygame.SRCALPHA)
+                            pygame.draw.rect(badge_box, (42, 50, 65, 255) if is_dimmed else (16, 68, 165, 255), (0, 0, bw_b, bh_b), border_radius=5)
+                            pygame.draw.rect(badge_box, (155, 168, 185, 255) if is_dimmed else (140, 215, 255, 255), (0, 0, bw_b, bh_b), 2, border_radius=5)
+                            badge_box.blit(big_s, (7, 4))
+                            self.screen.blit(badge_box, (bx_b, by_b))
+                            if badge_pos == "top":
+                                top_y = min(top_y, by_b) if top_y is not None else by_b
+                        else:
+                            badge_box = pygame.Surface((pad_w, pad_h), pygame.SRCALPHA)
+                            bg_rgba = (30, 40, 55, 70) if is_dimmed else (24, 88, 195, 85)
+                            border_rgba = (95, 105, 120, 95) if is_dimmed else (95, 170, 245, 125)
+                            pygame.draw.rect(badge_box, bg_rgba, (0, 0, pad_w, pad_h), border_radius=3)
+                            pygame.draw.rect(badge_box, border_rgba, (0, 0, pad_w, pad_h), 1, border_radius=3)
+                            badge_box.blit(b_surf, (3, 1))
+                            self.screen.blit(badge_box, (bx, by))
+                            if badge_pos == "top":
+                                top_y = min(top_y, by) if top_y is not None else by
 
                 if top_y is None:
                     top_y = sy - max(4, int(6 * self.zoom))
@@ -9863,7 +11676,7 @@ class ApexBOSCreatorApp:
 
                     self.engine.train_scroller.prune_rf_trains()
                     trains = sort_train_board_rows(
-                        list(self.engine.train_scroller.trains.values()),
+                        [t for t in self.engine.train_scroller.trains.values() if is_train_visible_on_board(t)],
                         sort_col=self._train_board_sort_col,
                         sort_desc=self._train_board_sort_desc,
                     )
@@ -9878,6 +11691,7 @@ class ApexBOSCreatorApp:
 
                     # Recent Activity sort toggle button in header
                     m_pos_hdr = pygame.mouse.get_pos()
+                    tb_can_hover = (self._get_topmost_ui_layer_at(m_pos_hdr[0], m_pos_hdr[1]) == "train_board")
                     rec_active = (self._train_board_sort_col == "recent")
                     rec_lbl = ("Recent v" if self._train_board_sort_desc else "Recent ^") if rec_active else "Recent"
                     ts_rec = self.font_sm_bold.render(rec_lbl, True, (255, 235, 130) if rec_active else (235, 245, 255))
@@ -9886,7 +11700,7 @@ class ApexBOSCreatorApp:
                     if bx_rec > 185:
                         rec_local = pygame.Rect(bx_rec, 5, bw_rec, 19)
                         rec_scr = pygame.Rect(sx + bx_rec, sy + 5, bw_rec, 19)
-                        rec_hov = rec_scr.collidepoint(m_pos_hdr)
+                        rec_hov = tb_can_hover and rec_scr.collidepoint(m_pos_hdr)
                         pygame.draw.rect(panel, (42, 92, 132) if rec_active else ((20, 85, 125) if rec_hov else (32, 42, 58)), rec_local, border_radius=4)
                         pygame.draw.rect(panel, (255, 210, 75) if rec_active else ((0, 210, 255) if rec_hov else COLOR_HUD_BORDER), rec_local, 1, border_radius=4)
                         panel.blit(ts_rec, (bx_rec + 5, 7))
@@ -9911,7 +11725,7 @@ class ApexBOSCreatorApp:
                             disp_hdr = f"{clbl}{arrow}"
                             hit_w = min(cw, max(24, (w - 26) - cx))
                             hdr_scr = pygame.Rect(sx + cx - 2, sy + 26, hit_w, 16)
-                            is_hdr_hov = (sort_k is not None and hdr_scr.collidepoint(m_pos_hdr))
+                            is_hdr_hov = (tb_can_hover and sort_k is not None and hdr_scr.collidepoint(m_pos_hdr))
                             if sort_k is not None:
                                 self._train_board_sort_rects.append((hdr_scr, sort_k))
                             if is_sorted:
@@ -9946,7 +11760,9 @@ class ApexBOSCreatorApp:
                             disp_name = trn.get("assigned_name") or trn.get("train_name", "TRN")
                             if trn.get("assigned_id"):
                                 disp_name = f"{disp_name} (#{trn['assigned_id']})"
-                            spd_txt = trn.get("speed_str") or (f"{trn.get('speed_mph', 0.0):.1f}MPH" if trn.get("speed_mph") is not None else "Unk.")
+                            spd_txt = trn.get("speed_str") or (f"{trn.get('speed_mph', 0.0):.1f}MPH" if trn.get("speed_mph") is not None else "-.-MPH")
+                            if str(spd_txt).strip().upper() in ("", "UNK.", "UNK", "---"):
+                                spd_txt = "-.-MPH"
                             spd_txt = spd_txt.replace(" MPH", "MPH")
                             dir_txt = str(trn.get("direction") or "---")
                             rssi_avg = trn.get("rssi_avg")
@@ -9968,13 +11784,13 @@ class ApexBOSCreatorApp:
                             tkey = trn.get("train_key") or trn.get("train_name")
                             self._train_scroller_del_rects.append((del_rect, tkey))
                             m_pos = pygame.mouse.get_pos()
-                            is_del_h = del_rect.collidepoint(m_pos)
+                            is_del_h = tb_can_hover and del_rect.collidepoint(m_pos)
                             del_c = (255, 75, 75) if is_del_h else (160, 80, 80)
                             del_surf = self.font_sm_bold.render("x", True, del_c)
                             panel.blit(del_surf, (w - 22, row_y + 1))
 
                             # Highlight if row hovered
-                            if row_screen_rect.collidepoint(m_pos) and not is_del_h:
+                            if tb_can_hover and row_screen_rect.collidepoint(m_pos) and not is_del_h:
                                 row_hl = pygame.Surface((w - 38, 18), pygame.SRCALPHA)
                                 row_hl.fill((35, 75, 125, 160))
                                 panel.blit(row_hl, (10, row_y))
@@ -10058,6 +11874,22 @@ class ApexBOSCreatorApp:
                     panel.blit(self.font_sm.render("Type message or @<identity>... (B/I/U/Color)", True, (110, 130, 155)), (16, inp_y + 4))
                     pygame.draw.rect(panel, (35, 110, 85), (w - 56, inp_y, 46, inp_h), border_radius=4)
                     panel.blit(self.font_sm_bold.render("Send", True, (255, 255, 255)), (w - 48, inp_y + 4))
+                    self.screen.blit(panel, (sx, sy))
+                elif etype == "special_locos_panel":
+                    def_w = el.get("width") or 640
+                    def_h = el.get("height") or 200
+                    w, h = max(360, int(def_w * self.zoom)), max(120, int(def_h * self.zoom))
+                    panel = pygame.Surface((w, h), pygame.SRCALPHA)
+                    panel.fill(COLOR_HUD_BG)
+                    bd_col = COLOR_SELECT_RING if eid in self.selected_ids else (255, 209, 102)
+                    pygame.draw.rect(panel, bd_col, (0, 0, w, h), 2, border_radius=6)
+                    wf_lbl = os.path.basename(resolve_global_special_locos_filepath() or "") or "special_locos.json"
+                    hdr = f"[SPECIAL LOCOS] {disp_tag} (Global: {wf_lbl} | Rows: {el.get('extra_info') or 10} | {def_w}x{def_h}px)"
+                    panel.blit(self.font_md.render(hdr, True, (255, 215, 110)), (10, 8))
+                    panel.blit(self.font_sm.render("UNIT        VIA        DIR/SPD     BEST EST. LOCATION             RSSI   AGE", True, (150, 175, 210)), (10, 30))
+                    pygame.draw.line(panel, (55, 75, 105), (10, 46), (w - 10, 46), 1)
+                    panel.blit(self.font_sm.render("★ UP 9324    PTC Loco   E  42MPH    34.0512,-117.1820 (GPS ±0.05mi)  -67dB  2s", True, (255, 215, 110)), (10, 52))
+                    panel.blit(self.font_sm.render("Click [Edit Locos...] in properties to configure watchlist IDs", True, (130, 160, 195)), (10, 72))
                     self.screen.blit(panel, (sx, sy))
                 elif etype == "emp_panel":
                     def_w = el.get("width") or 640
@@ -10248,6 +12080,7 @@ class ApexBOSCreatorApp:
                 ("tool_train_scroller", "+TrnBoard"),
                 ("tool_chat", "+Chat"),
                 ("tool_emp_panel", "+EMP"),
+                ("tool_special_locos_panel", "+SpecLocos"),
                 ("tool_ptc_datetime", "+PTC-Clock"),
             ],
             # Group 4: Edit & Clipboard
@@ -10256,7 +12089,7 @@ class ApexBOSCreatorApp:
                 ("redo", "Redo"),
                 ("copy", "Copy"),
                 ("paste", "Paste"),
-                ("split", "Split(X)"),
+                ("split", "Split(P)"),
                 ("rotate", "Rot(R)"),
                 ("delete", "Del"),
             ],
@@ -10348,7 +12181,7 @@ class ApexBOSCreatorApp:
                     is_log_on = getattr(self.engine, "raw_packet_logging", False)
                     flash_log = (int(time.time() * 2) % 2) == 0
                     bg = (195, 35, 35) if (is_log_on and flash_log) else ((120, 25, 25) if is_log_on else (45, 52, 68))
-                elif bkey in ("tool_packet_scroller", "tool_address_table", "tool_train_scroller", "tool_chat", "tool_emp_panel"):
+                elif bkey in ("tool_packet_scroller", "tool_address_table", "tool_train_scroller", "tool_chat", "tool_emp_panel", "tool_special_locos_panel"):
                     bg = (70, 52, 115)
                 elif bkey in ("toggle_labels", "toggle_elem_attrs", "toggle_inferred", "toggle_infer_logic"):
                     bg = (45, 105, 155) if (
@@ -10408,11 +12241,14 @@ class ApexBOSCreatorApp:
             ts = self.font_sm_bold.render(label, True, (255, 255, 255))
             self.screen.blit(ts, (rect.x + 2, rect.y + (btn_h - th) // 2))
 
+        self.verification_panel_rect = pygame.Rect(0, 0, 0, 0)
+        self.verification_issue_rects = []
+        self.hovered_verification_issue = None
         if self.show_verification_panel:
             hdr_txt = (
                 f"AUTOMATIC LAYOUT VERIFICATION REPORT ({CREATOR_VERSION}) — "
                 f"{'0 ERRORS (ALL REACHABLE & SIGNALED)' if not self.verification_issues else f'{len(self.verification_issues)} ISSUE(S) FOUND'} "
-                f"[Press Esc to Close, Ctrl+S to Save Anyway]"
+                f"[Hover=Point, Click=Center & Highlight, Esc=Close]"
             )
             ok_msg = "Every Track & Turnout has a controlling Signal, no duplicate controllers exist, and 100% of tracks are reachable."
             max_msg_w = self.font_md.size(hdr_txt)[0] + 32
@@ -10426,6 +12262,7 @@ class ApexBOSCreatorApp:
             vy = self.hud_bar_height + 10
             vh = min(self.height - vy - 20, 75 + max(1, min(18, len(self.verification_issues))) * 22)
             vx = max(12, (self.width - vw) // 2)
+            self.verification_panel_rect = pygame.Rect(vx, vy, vw, vh)
 
             vsurf = pygame.Surface((vw, vh), pygame.SRCALPHA)
             vsurf.fill((16, 22, 32, 248))
@@ -10437,9 +12274,23 @@ class ApexBOSCreatorApp:
             if not self.verification_issues:
                 self.screen.blit(self.font_sm.render(ok_msg, True, COLOR_OK_GREEN), (vx + 14, vy + 40))
             else:
+                mx_hov, my_hov = pygame.mouse.get_pos()
+                vp_can_hover = (self._get_topmost_ui_layer_at(mx_hov, my_hov) == "verification_panel")
                 for idx, (sev, msg) in enumerate(self.verification_issues[:18]):
+                    ry = vy + 36 + idx * 22
+                    if ry + 18 > vy + vh - 6:
+                        break
+                    row_r = pygame.Rect(vx + 8, ry, vw - 16, 20)
+                    rel_eids = self._extract_verification_issue_elements(msg)
+                    self.verification_issue_rects.append((row_r, sev, msg, rel_eids))
+                    is_hov = vp_can_hover and row_r.collidepoint(mx_hov, my_hov)
                     c = COLOR_ERROR_RED if sev == "ERROR" else COLOR_EDIT_ACCENT
-                    self.screen.blit(self.font_sm.render(f"[{sev}] {msg}", True, c), (vx + 14, vy + 38 + idx * 22))
+                    if is_hov:
+                        hov_bg = (58, 26, 32) if sev == "ERROR" else (52, 42, 20)
+                        pygame.draw.rect(self.screen, hov_bg, row_r, border_radius=4)
+                        pygame.draw.rect(self.screen, c, row_r, 1, border_radius=4)
+                        self.hovered_verification_issue = (row_r, sev, msg, rel_eids)
+                    self.screen.blit(self.font_sm.render(f"[{sev}] {msg}", True, (255, 235, 235) if (is_hov and sev == "ERROR") else c), (vx + 14, ry + 2))
 
         if self.confirm_exit_modal:
             mw, mh = 540, 150
@@ -10665,8 +12516,13 @@ class ApexBOSCreatorApp:
         if self.file_prompt_mode:
             if self.file_prompt_mode == "set_map_radius":
                 self.file_prompt_browse_rect = pygame.Rect(0, 0, 0, 0)
-                prompt = f"ENTER 1X LAYOUT VIEW RADIUS (MILES) > {self.file_prompt_buffer}_   (Enter=Confirm, Esc=Cancel)"
-                self.screen.blit(self.font_md.render(prompt, True, COLOR_EDIT_ACCENT), (14, self.height - 25))
+                fp_r = pygame.Rect(14, self.height - footer_h + 2, max(80, self.width - 28), footer_h - 4)
+                self.file_prompt_input_rect = fp_r
+                self._get_text_editor().draw_text_in_box(
+                    self.screen, fp_r, self.font_md, self.file_prompt_buffer, "file_prompt",
+                    is_active=True, text_color=COLOR_EDIT_ACCENT, pad_x=2, text_y=self.height - 25,
+                    prefix="ENTER 1X LAYOUT VIEW RADIUS (MILES) > ", prefix_color=COLOR_EDIT_ACCENT,
+                )
             else:
                 btn_w = 104
                 btn_h = 24
@@ -10682,19 +12538,24 @@ class ApexBOSCreatorApp:
                 self.screen.blit(br_lbl, (browse_rect.centerx - br_lbl.get_width() // 2, browse_rect.centery - br_lbl.get_height() // 2))
 
                 if self.file_prompt_mode == "save_frag":
-                    prompt = f"SAVE FRAGMENT NAME > {self.file_prompt_buffer}_   (Saved to frags/, Enter=Confirm, Esc=Cancel, Ctrl+BS=Clear)"
+                    fp_prefix = "SAVE FRAGMENT NAME > "
                 elif self.file_prompt_mode == "import_atcs":
-                    prompt = f"IMPORT ATCS (.lay) FILEPATH > {self.file_prompt_buffer}_   (Enter=Import, Esc=Cancel, Ctrl+BS=Clear)"
+                    fp_prefix = "IMPORT ATCS (.lay) FILEPATH > "
                 else:
-                    prompt = f"{self.file_prompt_mode.upper()} FILEPATH > {self.file_prompt_buffer}_   (Enter=Confirm, Esc=Cancel, Ctrl+BS=Clear)"
+                    fp_prefix = f"{self.file_prompt_mode.upper()} FILEPATH > "
 
                 clip_w = max(40, btn_x - 24)
-                prev_clip = self.screen.get_clip()
-                self.screen.set_clip(pygame.Rect(14, self.height - footer_h, clip_w, footer_h))
-                self.screen.blit(self.font_md.render(prompt, True, COLOR_EDIT_ACCENT), (14, self.height - 25))
-                self.screen.set_clip(prev_clip)
+                fp_r = pygame.Rect(14, self.height - footer_h + 2, clip_w, footer_h - 4)
+                self.file_prompt_input_rect = fp_r
+                self._get_text_editor().draw_text_in_box(
+                    self.screen, fp_r, self.font_md, self.file_prompt_buffer, "file_prompt",
+                    is_active=True, text_color=COLOR_EDIT_ACCENT, pad_x=2, text_y=self.height - 25,
+                    prefix=fp_prefix, prefix_color=COLOR_EDIT_ACCENT,
+                    clip_rect=pygame.Rect(14, self.height - footer_h, clip_w, footer_h),
+                )
         else:
             self.file_prompt_browse_rect = pygame.Rect(0, 0, 0, 0)
+            self.file_prompt_input_rect = pygame.Rect(0, 0, 0, 0)
             mx, my = pygame.mouse.get_pos()
             mlx, mly = self.screen_to_logical(mx, my)
             dirty_tag = " [UNSAVED]" if self.dirty else ""
@@ -10782,7 +12643,8 @@ class ApexBOSCreatorApp:
         if (self.frag_picker_modal or self.gps_picker_modal or self.inplace_editor or 
             self.confirm_exit_modal or self.confirm_new_modal or self.confirm_load_modal or
             getattr(self, "confirm_discovery_modal", False) or
-            self.file_prompt_mode or getattr(self, "banc_coverage_modal", None)):
+            self.file_prompt_mode or getattr(self, "banc_coverage_modal", None)
+            or getattr(self, "special_loco_modal", None)):
             return
         if (getattr(self, 'box_selecting', False) or 
             getattr(self, 'dragging_selection', False) or 
@@ -10791,6 +12653,8 @@ class ApexBOSCreatorApp:
             return
 
         mx, my = pygame.mouse.get_pos()
+        if self._get_topmost_ui_layer_at(mx, my) is not None:
+            return
         hud_h = getattr(self, "hud_bar_height", 50)
         footer_h = 34
         if my < hud_h or my > self.height - footer_h:
@@ -11014,6 +12878,130 @@ class ApexBOSCreatorApp:
 
         self.screen.blit(overlay_surf, (0, 0))
 
+    def _draw_verification_issue_overlays(self):
+        """
+        Draws two overlays for Creator's Verification Errors box:
+          1) Hover pointer line/reticle/badge from hovered error row to referenced layout element(s).
+          2) 3-second expanding concentric circles highlighting clicked error element(s).
+        """
+        now = time.time()
+        hud_h = getattr(self, "hud_bar_height", 50)
+        footer_h = 34
+
+        # 1) 3-second concentric circle highlight after clicking an error
+        hl_until = float(getattr(self, "verification_highlight_until", 0.0) or 0.0)
+        hl_eids = list(getattr(self, "verification_highlight_elems", None) or [])
+        if hl_eids and now < hl_until:
+            rem = hl_until - now
+            fade = min(1.0, rem / 0.45)
+            sev = str(getattr(self, "verification_highlight_sev", "ERROR") or "ERROR")
+            ring_rgb = COLOR_ERROR_RED if sev == "ERROR" else (255, 200, 55)
+            ov = pygame.Surface((self.width, self.height), pygame.SRCALPHA)
+            phase = (now * 1.6) % 1.0
+            base_r = max(12, int(15 * self.zoom))
+            for eid in hl_eids:
+                el = self.engine.elements.get(eid)
+                if el is None:
+                    continue
+                cx_l, cy_l = self._get_element_center_logical(el)
+                sx, sy = self.logical_to_screen(cx_l, cy_l)
+                if getattr(el, "elem_type", "") == "track":
+                    try:
+                        tp0, tp1 = LayoutTopologyAssistant.get_track_endpoints_logical(el)
+                        ts0 = self.logical_to_screen(tp0[0], tp0[1])
+                        ts1 = self.logical_to_screen(tp1[0], tp1[1])
+                        bw = max(4, int(5 * self.zoom))
+                        pygame.draw.line(ov, (*ring_rgb, int(90 * fade)), ts0, ts1, bw + 10)
+                        pygame.draw.line(ov, (255, 255, 255, int(200 * fade)), ts0, ts1, bw + 1)
+                    except Exception:
+                        pass
+                # Draw 3 distinct concentric expanding rings + steady inner lock ring
+                for k_idx in range(3):
+                    p_k = (phase + k_idx / 3.0) % 1.0
+                    rk = base_r + int(round(36 * p_k * max(0.8, self.zoom)))
+                    ak = int(max(30, min(245, 235 * (1.0 - p_k * 0.72) * fade)))
+                    pygame.draw.circle(ov, (*ring_rgb, ak), (sx, sy), rk, 2)
+                pygame.draw.circle(ov, (*ring_rgb, int(240 * fade)), (sx, sy), base_r, 2)
+                pygame.draw.circle(ov, (255, 255, 255, int(230 * fade)), (sx, sy), max(3, int(4 * self.zoom)), 1)
+            self.screen.blit(ov, (0, 0))
+        elif hl_eids and now >= hl_until:
+            self.verification_highlight_elems = []
+            self.verification_highlight_until = 0.0
+
+        # 2) Hover pointer from hovered Verification error row to its layout element(s)
+        hov = getattr(self, "hovered_verification_issue", None) if self.show_verification_panel else None
+        if not hov:
+            return
+        row_r, sev, _msg, rel_eids = hov
+        if not rel_eids:
+            return
+        theme_rgb = COLOR_ERROR_RED if sev == "ERROR" else (255, 200, 55)
+        ov_ptr = pygame.Surface((self.width, self.height), pygame.SRCALPHA)
+        pulse = (now * 2.5) % 1.0
+        for idx, eid in enumerate(rel_eids):
+            el = self.engine.elements.get(eid)
+            if el is None:
+                continue
+            cx_l, cy_l = self._get_element_center_logical(el)
+            tgt_sx, tgt_sy = self.logical_to_screen(cx_l, cy_l)
+            is_offscreen = (tgt_sx < 25 or tgt_sx > self.width - 25 or tgt_sy < hud_h + 20 or tgt_sy > self.height - footer_h - 20)
+            if tgt_sx < row_r.left:
+                ax, ay = row_r.left, row_r.centery
+            elif tgt_sx > row_r.right:
+                ax, ay = row_r.right, row_r.centery
+            else:
+                ax, ay = row_r.centerx, (row_r.top if tgt_sy < row_r.top else row_r.bottom)
+
+            if is_offscreen:
+                csx = max(35, min(self.width - 35, tgt_sx))
+                csy = max(hud_h + 25, min(self.height - footer_h - 25, tgt_sy))
+                pygame.draw.line(ov_ptr, (*theme_rgb, 75), (ax, ay), (csx, csy), 3)
+                pygame.draw.line(ov_ptr, (255, 255, 255, 185), (ax, ay), (csx, csy), 1)
+                pygame.draw.circle(ov_ptr, (*theme_rgb, 235), (ax, ay), 4)
+                angle = math.atan2(tgt_sy - csy, tgt_sx - csx)
+                arr_len = 14
+                tip_x = csx + math.cos(angle) * arr_len
+                tip_y = csy + math.sin(angle) * arr_len
+                p1_x = csx + math.cos(angle + 2.5) * (arr_len * 0.7)
+                p1_y = csy + math.sin(angle + 2.5) * (arr_len * 0.7)
+                p2_x = csx + math.cos(angle - 2.5) * (arr_len * 0.7)
+                p2_y = csy + math.sin(angle - 2.5) * (arr_len * 0.7)
+                pygame.draw.polygon(ov_ptr, (*theme_rgb, 240), [(tip_x, tip_y), (p1_x, p1_y), (p2_x, p2_y)])
+                tag_surf = self.font_sm_bold.render(f"{eid} (OFF-SCREEN)", True, (245, 250, 255))
+                tw, th = tag_surf.get_width() + 12, tag_surf.get_height() + 6
+                tx = max(10, min(self.width - tw - 10, csx - tw // 2))
+                ty = max(hud_h + 4, min(self.height - footer_h - th - 4, csy - th - 12))
+                pygame.draw.rect(ov_ptr, (18, 24, 34, 235), (tx, ty, tw, th), border_radius=4)
+                pygame.draw.rect(ov_ptr, (*theme_rgb, 225), (tx, ty, tw, th), 1, border_radius=4)
+                ov_ptr.blit(tag_surf, (tx + 6, ty + 3))
+            else:
+                if getattr(el, "elem_type", "") == "track":
+                    try:
+                        tp0, tp1 = LayoutTopologyAssistant.get_track_endpoints_logical(el)
+                        ts0 = self.logical_to_screen(tp0[0], tp0[1])
+                        ts1 = self.logical_to_screen(tp1[0], tp1[1])
+                        bw = max(4, int(5 * self.zoom))
+                        pygame.draw.line(ov_ptr, (*theme_rgb, 80), ts0, ts1, bw + 8)
+                        pygame.draw.line(ov_ptr, (255, 255, 255, 200), ts0, ts1, bw)
+                    except Exception:
+                        pass
+                pygame.draw.line(ov_ptr, (*theme_rgb, 80), (ax, ay), (tgt_sx, tgt_sy), 3)
+                pygame.draw.line(ov_ptr, (255, 255, 255, 190), (ax, ay), (tgt_sx, tgt_sy), 1)
+                pygame.draw.circle(ov_ptr, (*theme_rgb, 235), (ax, ay), 4)
+                base_r = max(10, int(13 * self.zoom))
+                ping_r = base_r + int(18 * pulse * self.zoom)
+                pygame.draw.circle(ov_ptr, (*theme_rgb, max(20, int(215 * (1.0 - pulse)))), (tgt_sx, tgt_sy), ping_r, 2)
+                pygame.draw.circle(ov_ptr, (*theme_rgb, 240), (tgt_sx, tgt_sy), base_r, 2)
+                if idx == 0:
+                    b_surf = self.font_sm_bold.render(f"{sev}: {eid}", True, (245, 250, 255))
+                    bw, bh = b_surf.get_width() + 12, b_surf.get_height() + 6
+                    bx = max(10, min(self.width - bw - 10, tgt_sx + base_r + 8))
+                    by = max(hud_h + 4, min(self.height - footer_h - bh - 4, tgt_sy - bh // 2))
+                    pygame.draw.rect(ov_ptr, (18, 24, 34, 235), (bx, by, bw, bh), border_radius=4)
+                    pygame.draw.rect(ov_ptr, (*theme_rgb, 225), (bx, by, bw, bh), 1, border_radius=4)
+                    ov_ptr.blit(b_surf, (bx + 6, by + 3))
+        self.screen.blit(ov_ptr, (0, 0))
+
     def _draw_element_hover_tooltip(self):
         if self.frag_picker_modal or self.gps_picker_modal or self.inplace_editor or self.confirm_exit_modal or self.confirm_new_modal or self.confirm_load_modal or getattr(self, "confirm_discovery_modal", False) or self.file_prompt_mode:
             return
@@ -11021,6 +13009,8 @@ class ApexBOSCreatorApp:
             return
 
         mx, my = pygame.mouse.get_pos()
+        if self._get_topmost_ui_layer_at(mx, my) is not None:
+            return
         hud_h = getattr(self, "hud_bar_height", 50)
         footer_h = 34
         if my < hud_h or my > self.height - footer_h:
@@ -11060,6 +13050,24 @@ class ApexBOSCreatorApp:
 
     def shutdown(self):
         """Stops Creator's internal DispatcherEngine and cleans up resources."""
+        rbox = getattr(self, "_broadcast_running_box", None)
+        bq = getattr(self, "_broadcast_queue", None)
+        if isinstance(rbox, list) and rbox:
+            rbox[0] = False
+        if bq is not None:
+            try:
+                while True:
+                    try:
+                        bq.get_nowait()
+                        bq.task_done()
+                    except queue.Empty:
+                        break
+                bq.put_nowait(None)
+            except Exception:
+                pass
+        bth = getattr(self, "_broadcast_thread", None)
+        if bth is not None and bth.is_alive() and bth is not threading.current_thread():
+            bth.join(timeout=0.3)
         if getattr(self, "engine", None) is not None:
             try:
                 self.engine.shutdown()
@@ -11075,13 +13083,16 @@ class ApexBOSCreatorApp:
                 running = self.handle_events()
                 flash_on = (int(time.time() * 4.0) % 2) == 0
 
-                # Periodic evaluation of train inference logic & timeouts
+                # Periodic evaluation of train inference logic & timeouts (fast only when simulating / playing back)
                 now_tick = time.time()
-                if now_tick - getattr(self, "_last_engine_eval_ts", 0) >= 0.25:
+                sim_or_play = bool(getattr(self, "playback_active", False) or getattr(self, "active_tool", "") == "sim_crank")
+                eval_interval = 0.25 if sim_or_play else 1.5
+                if now_tick - getattr(self, "_last_engine_eval_ts", 0) >= eval_interval:
                     self._last_engine_eval_ts = now_tick
                     if getattr(self, "enable_inference_logic", True):
                         self.engine._evaluate_system_logic(now_tick, force=False)
-                    self._cached_render_state = None
+                    if sim_or_play:
+                        self._cached_render_state = None
 
                 # Advance raw packet log playback if active
                 if self.playback_active and self.playback_packets:
@@ -11145,6 +13156,7 @@ class ApexBOSCreatorApp:
 
                 self._draw_related_elements_hover()
                 self.draw_hud()
+                self._draw_verification_issue_overlays()
                 self._draw_element_hover_tooltip()
                 if self.train_assign_active:
                     self.draw_train_assign_dialog()
@@ -11154,9 +13166,16 @@ class ApexBOSCreatorApp:
                     self.frag_picker_modal.draw(self.screen, self.font_sm, self.font_md, self.font_sm_bold)
                 if self.banc_coverage_modal:
                     self.banc_coverage_modal.draw(self.screen, self.font_sm, self.font_md, self.font_sm_bold)
+                if getattr(self, "special_loco_modal", None):
+                    self.special_loco_modal.draw(self.screen, self.font_sm, self.font_md, self.font_sm_bold)
                 pygame.display.flip()
                 self.clock.tick(60)
         finally:
+            try:
+                if getattr(self, "window_state", None) is not None:
+                    self.window_state.save_state(pygame)
+            except Exception:
+                pass
             self._record_last_edited_layout()
             self.wiu_cache.save_cache()
             pygame.quit()

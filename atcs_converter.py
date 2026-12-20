@@ -118,10 +118,11 @@ def _load_rrdata() -> Dict[str, str]:
 
 def compute_ctc_id_from_device_id(raw_id: Any, rrdata: Optional[Dict[str, str]] = None) -> str:
     """
-    Computes a CTC ID string formatted as '<rr>.<5th-10th_digit>.nn' where <rr> is the
+    Computes a CTC ID prefix formatted as '<rr>.<5th-10th_digit>.' where <rr> is the
     lowercase Railroad identifier derived from the 2nd through 4th digits (1-indexed)
-    via rrdata.json, and 'nn' is the literal placeholder string.
-    Example: 78029430080202 -> 'up.943008.nn'.
+    via rrdata.json. The trailing dot allows substring matching in `ctc_id_matches`
+    against any EMP element suffix (e.g. 'up.943008.01') without matching sibling IDs.
+    Example: 78029430080202 -> 'up.943008.'.
     """
     if raw_id is None:
         return ""
@@ -137,61 +138,42 @@ def compute_ctc_id_from_device_id(raw_id: Any, rrdata: Optional[Dict[str, str]] 
     rr_code = digits[1:4]
     rr_name = rrdata.get(rr_code, rr_code).lower()
     sub_id = digits[4:10] if len(digits) >= 10 else digits[4:]
-    return f"{rr_name}.{sub_id}.nn"
+    return f"{rr_name}.{sub_id}."
+
+
+_EXECUTABLE_CTC_BIT_RE = re.compile(r"(?<![A-Za-z0-9_:])[KCZ](?:1[0-6]|[1-9])[1-8](?![A-Za-z0-9_])", re.IGNORECASE)
+
+
+def _is_executable_ctc_bit_rule(expr: str) -> bool:
+    """
+    Returns True only when `expr` contains an executable numeric CTC bit atom (e.g. K11, C21, Z18)
+    rather than a symbolic TrackBuilder CP-keyed equation (e.g. 'C:1TE=SF 1TE' or 'K:2WA').
+    """
+    raw = str(expr or "").strip()
+    if not raw or ":" in raw.split(None, 1)[0] and not raw.upper().startswith(("LSB-LT:", "LSB-RT:")):
+        return False
+    return bool(_EXECUTABLE_CTC_BIT_RE.search(raw))
 
 
 def _resolve_ctc_rule(name: str, cp: str, candidate_rules: List[str]) -> str:
-    """Finds matching CTC rule starting with C: or K: for an element."""
+    """
+    Resolves executable CTC bit rules for an element if explicitly provided.
+    Symbolic TrackBuilder '.lay' equations (including CP keys 'C:'/'K:') do not
+    encode ATCS Spec 200 bit offsets and are excluded so `ctc_rules` stays clean.
+    """
     clean_name = str(name or "").strip()
     clean_cp = str(cp or "").strip()
     if not clean_cp and ":" in clean_name:
         pfx = clean_name.split(":", 1)[0]
         clean_cp = pfx[1:] if pfx.startswith("P") and len(pfx) > 1 else pfx
 
-    # 1. Exact match to a candidate rule
-    for rule in candidate_rules:
+    exec_candidates = [r for r in (candidate_rules or ()) if _is_executable_ctc_bit_rule(r)]
+    if not exec_candidates:
+        return ""
+
+    for rule in exec_candidates:
         if clean_name and (clean_name == rule or f"{clean_cp}:{clean_name}" == rule):
             return rule
-
-    # 2. Extract tokens from clean_name
-    name_body = clean_name.split(":")[-1] if ":" in clean_name else clean_name
-    name_tokens = set(re.findall(r"[A-Za-z0-9]+", name_body))
-    name_digits = set(re.findall(r"\d+", name_body))
-
-    matched_rules: List[str] = []
-    # 3. Filter candidate rules for this CP
-    cp_rules = [r for r in candidate_rules if r.startswith(f"{clean_cp}:")] if clean_cp else candidate_rules
-
-    for rule in cp_rules:
-        rule_body = rule.split(":", 1)[1] if ":" in rule else rule
-        rule_tokens = set(re.findall(r"[A-Za-z0-9]+", rule_body))
-        rule_digits = set(re.findall(r"\d+", rule_body))
-
-        # Check exact token match (e.g. GT or HT in C:T=T=GT or HT matching C:GT or C:HT)
-        if name_tokens & rule_tokens:
-            if rule not in matched_rules:
-                matched_rules.append(rule)
-        # Check track digit match (e.g. '1' in 1WG&1EG=1TE matching '1' in 1T or 1EA)
-        elif name_digits and (name_digits & rule_digits):
-            if rule not in matched_rules:
-                matched_rules.append(rule)
-
-    # 4. If no specific token/digit matched, check CP-wide general rules
-    if not matched_rules and clean_cp:
-        for rule in cp_rules:
-            rule_body = rule.split(":", 1)[1] if ":" in rule else rule
-            if not re.search(r"\d", rule_body):
-                if rule not in matched_rules:
-                    matched_rules.append(rule)
-
-    # 5. If still no match and there are rules for this CP, use the first CP rule
-    if not matched_rules and clean_cp and cp_rules:
-        matched_rules.append(cp_rules[0])
-
-    if matched_rules:
-        matched_rules.sort(key=lambda r: (("&" in r or "or" in r), ("=" in r), len(r)), reverse=True)
-        return matched_rules[0]
-
     return ""
 
 
@@ -1190,20 +1172,23 @@ def convert_atcs_data(
     raw_labels = _parse_text_labels(data, addr_table_start)
     rrdata = _load_rrdata()
 
+    # TrackBuilder .lay files store symbolic CP-keyed equations/labels (e.g. 'C:1TE=SF 1TE',
+    # 'K:2WA') rather than numeric K/C packet bit offsets. Keep them suppressed from visual
+    # map labels, and only populate candidate_rules if an actual executable bit rule exists.
+    hidden_equation_texts: Set[str] = set()
     candidate_rules: List[str] = []
     for eq in equations:
         r = eq.get("raw", "")
-        if r.startswith(("C:", "K:")) and r not in candidate_rules:
-            candidate_rules.append(r)
+        if r:
+            hidden_equation_texts.add(r)
+            if _is_executable_ctc_bit_rule(r) and r not in candidate_rules:
+                candidate_rules.append(r)
     for lbl in raw_labels:
         t = lbl.get("text", "")
-        if t.startswith(("C:", "K:")) and t not in candidate_rules:
+        if t.startswith(("C:", "K:")) or ("=" in t):
+            hidden_equation_texts.add(t)
+        if _is_executable_ctc_bit_rule(t) and t not in candidate_rules:
             candidate_rules.append(t)
-    for rec in elements_meta.values():
-        n = rec.get("name", "")
-        if n.startswith(("C:", "K:")) and n not in candidate_rules:
-            if any(x in n for x in ["=", "&", "WA", "EA", "RA", "LA", "NW", "RW"]):
-                candidate_rules.append(n)
 
     # Read 2-layer grid:
     # Column-major storage in TrackBuilder 3:
@@ -1776,7 +1761,7 @@ def convert_atcs_data(
 
     for idx, lbl in enumerate(raw_labels):
         txt = lbl["text"]
-        if txt.startswith(("C:", "K:")) or txt in candidate_rules:
+        if txt.startswith(("C:", "K:")) or txt in hidden_equation_texts or txt in candidate_rules:
             continue
         lx = int(round(lbl["px"] * x_scale))
         ly = int(round(lbl["py"] * y_scale))

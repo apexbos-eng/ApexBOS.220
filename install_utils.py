@@ -55,6 +55,7 @@ APEXBOS_SCRIPTS = (
 USER_OWNED_PATTERNS = (
     "config.json", "config.json.bak.*", INSTALL_RECORD_NAME, LOCAL_MANIFEST_NAME,
     "grabber_config.json", "MosFET.json", "banc.json",
+    "config/special_locos.json", "config/special_locos.json.bak*", "*special_locos*.json",
     "prefs_*.json", "user_display_prefs.json",
     "layouts/*", "config/*layout*.json", "*layout*.json",
     "*.db", "*.itcvl", "frags/*", "backups/*",
@@ -153,9 +154,49 @@ def _protected_pids() -> set:
     return pids
 
 
+def _scan_linux_proc_rows(scripts_low: Tuple[str, ...], protected: set) -> Optional[List[Tuple[int, str, str]]]:
+    """Reads matching Python processes directly from Linux /proc without spawning a `ps` subprocess."""
+    if not sys.platform.startswith("linux") or not os.path.isdir("/proc"):
+        return None
+    rows: List[Tuple[int, str, str]] = []
+    try:
+        with os.scandir("/proc") as it:
+            for entry in it:
+                pid_str = entry.name
+                if not pid_str.isdigit():
+                    continue
+                pid = int(pid_str)
+                if pid in protected:
+                    continue
+                try:
+                    with open(f"/proc/{pid}/cmdline", "rb") as cf:
+                        raw_cmd = cf.read(8192)
+                except OSError:
+                    continue
+                if not raw_cmd:
+                    continue
+                cmd = " ".join(p.decode("utf-8", "replace") for p in raw_cmd.split(b"\x00") if p).strip()
+                if not cmd:
+                    continue
+                low = cmd.lower()
+                if "python" not in low or not any(s in low for s in scripts_low):
+                    continue
+                comm = ""
+                try:
+                    with open(f"/proc/{pid}/comm", "r", encoding="utf-8", errors="replace") as nf:
+                        comm = nf.read(128).strip()
+                except OSError:
+                    pass
+                rows.append((pid, comm, cmd))
+        return rows
+    except OSError:
+        return None
+
+
 def list_apexbos_processes(include_launcher: bool = False) -> List[Dict[str, Any]]:
     """Lists running ApexBOS application processes: [{'pid': int, 'name': str, 'cmd': str}, ...] (self/parent excluded)."""
     scripts = list(APEXBOS_SCRIPTS) + (["ApexBOSLauncher.py"] if include_launcher else [])
+    scripts_low = tuple(s.lower() for s in scripts)
     protected = _protected_pids()
     found: List[Dict[str, Any]] = []
     rows: List[Tuple[int, str, str]] = []
@@ -184,20 +225,24 @@ def list_apexbos_processes(include_launcher: bool = False) -> List[Dict[str, Any
                     data = [data]
                 rows = [(int(d["ProcessId"]), str(d.get("Name") or ""), str(d["CommandLine"])) for d in data]
         else:
-            out = subprocess.run(
-                ["ps", "-eo", "pid=,comm=,args="],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                universal_newlines=True,
-                timeout=30,
-            ).stdout
-            for line in out.splitlines():
-                line = line.strip()
-                if not line:
-                    continue
-                parts = line.split(None, 2)
-                if len(parts) >= 3 and parts[0].isdigit():
-                    rows.append((int(parts[0]), parts[1], parts[2]))
+            proc_rows = _scan_linux_proc_rows(scripts_low, protected)
+            if proc_rows is not None:
+                rows = proc_rows
+            else:
+                out = subprocess.run(
+                    ["ps", "-eo", "pid=,comm=,args="],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    universal_newlines=True,
+                    timeout=30,
+                ).stdout
+                for line in out.splitlines():
+                    line = line.strip()
+                    if not line:
+                        continue
+                    parts = line.split(None, 2)
+                    if len(parts) >= 3 and parts[0].isdigit():
+                        rows.append((int(parts[0]), parts[1], parts[2]))
     except Exception:
         return []
 
@@ -207,7 +252,7 @@ def list_apexbos_processes(include_launcher: bool = False) -> List[Dict[str, Any
         low = cmd.lower()
         if "python" not in low:
             continue
-        if any(s.lower() in low for s in scripts):
+        if any(s in low for s in scripts_low):
             found.append({"pid": pid, "name": name, "cmd": cmd})
     return found
 
@@ -563,6 +608,9 @@ def normalize_dropped_file_path(raw_path: Any) -> Optional[str]:
         # Strip leading slash before Windows drive letter (file:///C:/foo -> C:/foo)
         if (os.name == "nt" or sys.platform == "win32") and len(path_part) >= 3 and path_part[0] == "/" and path_part[1].isalpha() and path_part[2] == ":":
             path_part = path_part[1:]
+        elif not (os.name == "nt" or sys.platform == "win32") and path_part.startswith("//"):
+            # POSIX preserves exactly two leading slashes per IEEE Std 1003.1; collapse extra URI slashes
+            path_part = "/" + path_part.lstrip("/")
         text = path_part
 
     if not text:

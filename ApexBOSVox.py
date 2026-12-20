@@ -2159,7 +2159,7 @@ class ApexBOSVoxApp(latch_mod.GrabberStyleDemodMixin):
 
             if ctx is not None:
                 pub = ctx.socket(zmq.PUB)
-                pub.setsockopt(zmq.LINGER, 0)
+                config_loader.configure_zmq_socket_keepalive(pub, zmq_mod=zmq)
                 pub.bind(f"tcp://*:{self.zmq_port}")
                 if self.chroma_port > 0:
                     xpub = ctx.socket(zmq.XPUB)

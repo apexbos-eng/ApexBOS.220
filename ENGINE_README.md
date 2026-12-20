@@ -163,7 +163,7 @@ The Engine host interface ([ApexBOS.220.py](ApexBOS.220.py)) provides a high-den
 The dashboard is structured into nine operational zones:
 
 1. **Pinned Header & Operator Action Bar (Row 0)**:
-   - Version identifier: `ApexBOS.220 Dispatcher Engine Host (v26.1210.03)`.
+   - Version identifier: `ApexBOS.220 Dispatcher Engine Host (v26.1220.17)`.
    - Active layout file: `Layout: arrow_layout.json`.
    - Single-key commands: `'o' Load Banc`, `'i' Src [MCAST]`, `'d' Dedup (0.40s)`, `'p' Scroll [OFF]`, `'r' Reload`, `'R' Parsers`, `'s' Save`, `'b' Broadcast`.
 2. **Network & Engine Endpoints Bar (Row 1, Cyan)**:
@@ -594,6 +594,16 @@ The curses dashboard provides single-keystroke controls for all primary maintena
 | `c` / `C` | **Clear Log Buffer** | Wipes the message workspace buffer. |
 | `:` | **Command Line** | Opens the interactive command prompt (`dedup`, `save`, `status`, `reload`, `help`, `quit`, `emp on`, `emp off`). |
 | `q` / `Q` | **Quit** | Gracefully shuts down the Engine, closing network sockets. |
+
+---
+
+## New Capabilities in `v26.1220.17` (Since `v26.1210.03`)
+
+- **Top-Down Train Inference Engine & Decoupled Occupancy (`train_logic.py`)**: Evaluates signal-aspect corridors top-down independently of track occupancy (occupied blocks display red without generating phantom trains or false head-on alerts), prunes stale/negative-TTI collisions, suppresses tentative paths when a confirmed train takes the corridor, records bounded Confirmed Train **Path History**, and exposes a configurable **`Why?`** live audit log (disabled by default via `config.json` / `GET_TRAIN_AUDIT`).
+- **Startup Layout Pre-Compilation & Overnight Cache Aging (`dispatcher_engine.py`)**: Pre-compiles layout topology on open with explicit console progress messages, cuts idle CPU load on multi-thousand-element layouts, and expires dynamic packet/tracking caches over time while preserving static wayside WIU/CTC equipment entries indefinitely.
+- **Special Locomotives Tracking & Bounded History (`special_locos.py`)**: Dual-gated global watchlist tracker matching CTC IDs, aliases, 24-bit radio IDs, DPU/TRID, and HOT/EOT units with tiered GPS/heading fusion and configurable time-bounded retention (default 3 hours).
+- **Enhanced Class D EMP Reassembly & Loco Filtering (`emp_panel.py`, `parse_packets.py`)**: Reconstructs fragmented bulletins/faults/diagnostics with PII/foreman/engineer/`TAT#` redaction, extracts speed restrictions and track designators, flags `2083` (`0x0823`) alerts, parses `10201` LCCM coordinates, enforces strict loco-to-loco attribution rules, and retains 35 entries per EMP row.
+- **Shared Station Identity Database & Cache Reset Controls (`id_name_db.py`)**: Maintains `config/id_names.db` (SQLite WAL) from loaded layouts, EMP correlations, and special locos on a background worker with non-blocking RAM reads and `GET_ID_NAMES` IPC so Chroma and Viewer display station names with zero engine stall; supports alphanumeric Base `radio_id` values plus `CLEAR_WIU_CACHE`, `CLEAR_SIGNAL_PACKETS`, and `CLEAR_ALL_CACHES` commands.
 
 ---
 

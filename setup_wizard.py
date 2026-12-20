@@ -2105,12 +2105,23 @@ class PygameSetupWizard:
         self.height = 640
         self.screen = pygame.display.set_mode((self.width, self.height))
         pygame.display.set_caption(f"ApexBOS Setup & Deployment Wizard ({VERSION})")
+        try:
+            from ui_text_editor import TextEditController, enable_key_repeat
+            enable_key_repeat(pygame_mod=pygame)
+            self.text_editor = TextEditController(clipboard_get_fn=self._clipboard_text)
+        except Exception:
+            self.text_editor = None
 
         self.clock = pygame.time.Clock()
-        self.font_title = pygame.font.SysFont("Consolas,DejaVu Sans Mono,monospace", 20, bold=True)
-        self.font_h2 = pygame.font.SysFont("Consolas,DejaVu Sans Mono,monospace", 15, bold=True)
-        self.font_body = pygame.font.SysFont("Consolas,DejaVu Sans Mono,monospace", 13)
-        self.font_sm = pygame.font.SysFont("Consolas,DejaVu Sans Mono,monospace", 11)
+        try:
+            from window_state_utils import safe_sysfont as _sf
+        except Exception:
+            def _sf(pg, nm, sz, bold=False):
+                return pg.font.SysFont(nm, sz, bold=bold)
+        self.font_title = _sf(pygame, "Consolas,DejaVu Sans Mono,monospace", 20, bold=True)
+        self.font_h2 = _sf(pygame, "Consolas,DejaVu Sans Mono,monospace", 15, bold=True)
+        self.font_body = _sf(pygame, "Consolas,DejaVu Sans Mono,monospace", 13)
+        self.font_sm = _sf(pygame, "Consolas,DejaVu Sans Mono,monospace", 11)
 
         self.step = 1
         self.total_steps = 10
@@ -2762,6 +2773,8 @@ class PygameSetupWizard:
         self.select_all_active = False
         if name and name in self.fields:
             self.cursor_pos = len(self.fields[name])
+            if getattr(self, "text_editor", None) is not None:
+                self.text_editor.activate(name, self.fields[name], select_all=False)
         if prev == "sdr_path" and name != "sdr_path":
             self._eval_sdr()
         if prev == "grabber_chans" and name != "grabber_chans":
@@ -2781,8 +2794,13 @@ class PygameSetupWizard:
     def _calc_cursor_pos(self, name: str, click_x: int) -> int:
         """Calculates character index corresponding to click_x inside field name."""
         text = self.fields.get(name, "")
-        scroll = self.field_scroll.get(name, 0)
         r = self._rect(name)
+        ed = getattr(self, "text_editor", None)
+        if ed is not None:
+            pos = ed.click_in_box(name, text, click_x, font=self.font_body, box_rect=r, pad_x=10)
+            self.select_all_active = False
+            return pos
+        scroll = self.field_scroll.get(name, 0)
         rel_x = click_x - (r.x + 10)
         if rel_x <= 0:
             return scroll
@@ -2811,6 +2829,36 @@ class PygameSetupWizard:
             self._set_active(None)
             self.select_all_active = False
             return
+        if name == "enc_key" and (event.mod & (pygame.KMOD_CTRL | pygame.KMOD_META)) and event.key == pygame.K_v:
+            clip_val = self._clipboard_text()
+            pasted = "".join(ch for ch in clip_val if ch.isprintable()).strip().strip("'\"")
+            if pasted and (len(pasted) >= 40 or getattr(self, "select_all_active", False)):
+                buf = pasted
+                self.cursor_pos = len(buf)
+                self.select_all_active = False
+                if getattr(self, "text_editor", None) is not None:
+                    self.text_editor.activate(name, buf, select_all=False)
+                self.fields[name] = buf
+                return
+
+        ed = getattr(self, "text_editor", None)
+        if ed is not None:
+            ed.set_cursor(name, pos, buf, select_all=bool(getattr(self, "select_all_active", False)))
+            new_buf, handled, changed = ed.handle_key(
+                event, buf, key_id=name, select_all=bool(getattr(self, "select_all_active", False)),
+                allow_ctrl_bs_clear=False,
+            )
+            if handled:
+                self.select_all_active = ed.get_select_all(name)
+                self.cursor_pos = ed.get_cursor(name, new_buf)
+                if changed:
+                    self.fields[name] = new_buf
+                    if name == "grabber_ports":
+                        self.custom_ports_edited = True
+                    elif name == "banc_host":
+                        self.banc_ip_version = config_loader.detect_ip_version(parse_endpoint(new_buf)[0])
+                return
+
         elif (event.mod & (pygame.KMOD_CTRL | pygame.KMOD_META)) and event.key == pygame.K_a:
             self.select_all_active = True
             return

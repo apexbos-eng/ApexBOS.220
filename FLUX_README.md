@@ -264,6 +264,9 @@ The ApexBOS Setup Wizard (`setup.bat`, `setup.sh`, or `setup_wizard.py`) automat
   nohup python3 ApexBOSFlux.py --config config.json >> flux.log 2>&1 &
   ```
 
+### 3. Self-Healing Socket Recovery (`v26.1220.17`)
+- **Idle-Stall & ZMQ Monitor Recovery (`ApexBOSFlux.py`)**: Monitors upstream ZMQ feeds (`Grabber`, `Latch`, `Fred`, `Vox`) for extended silence / half-open socket stalls and automatically resets ZMQ sockets and monitors so overnight EOT/HOT/DPU/PTC telemetry continues flowing without manual restarts.
+
 ---
 
 ## Configuration Reference (`config.json` / `MosFET.json`)
@@ -273,7 +276,7 @@ ApexBOSFlux supports both modern unified `config.json` files and standalone lega
 ### Modern Unified Structure (`config.json`):
 ```json
 {
-  "version": "v26.1210.03",
+  "version": "v26.1220.17",
   "common": {
     "deployment_mode": "cloud",
     "banc": {

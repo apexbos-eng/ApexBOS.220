@@ -297,18 +297,18 @@
     },
     {
         "type": "calc",
-        "name": "_from_l_idx_",
-        "expression": "_emp_from_.find('l.')"
+        "name": "_from_loco_",
+        "expression": "extract_loco_id(_emp_from_, 0)"
     },
     {
         "type": "calc",
-        "name": "_to_l_idx_",
-        "expression": "_emp_to_.find('l.')"
+        "name": "_to_loco_",
+        "expression": "extract_loco_id(_emp_to_, 0)"
     },
     {
         "type": "calc",
         "name": "_loco_idx_",
-        "expression": "0 if _from_l_idx_ >= 0 else (1 if _to_l_idx_ >= 0 else -1)"
+        "expression": "0 if _from_loco_ else (1 if _to_loco_ else -1)"
     },
     {
         "type": "calc",
@@ -322,17 +322,12 @@
             {
                 "type": "calc",
                 "name": "_loco_raw_",
-                "expression": "_emp_from_[_from_l_idx_:] if _from_l_idx_ >= 0 else _emp_to_[_to_l_idx_:]"
-            },
-            {
-                "type": "calc",
-                "name": "_loco_md_",
-                "expression": "_loco_raw_.split('.')[2] if _loco_raw_.count('.') >= 2 else ''"
+                "expression": "extract_loco_raw(_emp_from_, 0) if _from_loco_ else extract_loco_raw(_emp_to_, 0)"
             },
             {
                 "type": "calc",
                 "name": "_loco_",
-                "expression": "(_loco_md_.split('+', 1)[0].upper() + _loco_md_.split('+', 1)[1]) if '+' in _loco_md_ else ((_loco_raw_.split('.')[1].upper() + _loco_md_) if _loco_md_.isdigit() else _loco_md_.upper())"
+                "expression": "_from_loco_ if _from_loco_ else _to_loco_"
             }
         ]
     },

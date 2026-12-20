@@ -54,7 +54,7 @@ except ImportError:
             "emp_expire_timeout_sec": 900.0,
             "emp_tracked_message_ids": "*",
             "emp_red_alert_msg_ids": [
-                "1071", "2070", "2081", "2084", "2087", "2210",
+                "1071", "2070", "2081", "2083", "2084", "2087", "2210",
                 "3592", "3593", "3594", "6005", "6010", "6012",
             ],
             "emp_cyan_msg_ids": [
@@ -1689,6 +1689,12 @@ def generate_unified_config(
             "time_scale": 360.0,
             "inferred_timeout_sec": 120,
             "train_logic_interval_sec": 7.0,
+            "enable_why": False,
+            "special_locos_file": "config/special_locos.json",
+            "special_locos_track_in_boards": False,
+            "special_locos_max_packets": 0,
+            "special_locos_max_locations": 25,
+            "special_locos_history_retention_sec": 10800.0,
             **get_default_emp_engine_config(),
             "parsers": list(parsers) if parsers is not None else list(DEFAULT_ENGINE_PARSERS),
             "connections": {
@@ -1709,6 +1715,8 @@ def generate_unified_config(
             "mcast_group": "224.1.1.1",
             "mcast_port": 5007,
             "stale_timeout": 120.0,
+            "window_mode": "maximized",
+            "enable_why": False,
             "banc_host": banc_target_host if is_cloud_enabled else "none",
             "banc_port": int(banc_port) if is_cloud_enabled else 23009,
             "auth_secret": str(auth_secret),
@@ -1718,11 +1726,15 @@ def generate_unified_config(
         "creator": {
             "db_path": "wius.db",
             "default_layout": DEFAULT_LAYOUT,
+            "window_mode": "maximized",
             "banc_host": banc_target_host if is_cloud_enabled else "none",
             "banc_port": int(banc_port) if is_cloud_enabled else 23009,
             "auth_secret": str(auth_secret),
             "encryption_key": str(encryption_key),
             "identity": node_identity,
+        },
+        "chroma": {
+            "window_mode": "maximized",
         },
         "banc": {
             "port": int(banc_port),
@@ -1912,7 +1924,14 @@ def preserve_emp_config(existing: Optional[Dict[str, Any]], cfg: Dict[str, Any])
     ex_eng = existing.get("engine")
     dst_eng = cfg.get("engine")
     if isinstance(ex_eng, dict) and isinstance(dst_eng, dict):
-        for key in get_default_emp_engine_config().keys():
+        for key in list(get_default_emp_engine_config().keys()) + [
+            "special_locos_file",
+            "special_locos_track_in_boards",
+            "special_locos_max_packets",
+            "special_locos_max_locations",
+            "special_locos_history_retention_sec",
+            "enable_why",
+        ]:
             if key in ex_eng:
                 dst_eng[key] = copy.deepcopy(ex_eng[key])
     return cfg
@@ -2834,6 +2853,45 @@ def save_windows_firewall_files(cfg: Optional[Dict[str, Any]] = None, target_dir
         f.write(fw_info["bat_script"])
 
     return ps1_path, bat_path
+
+
+def configure_zmq_socket_keepalive(
+    sock: Any,
+    zmq_mod: Any = None,
+    enable_heartbeats: bool = False,
+    heartbeat_ivl_ms: int = 5000,
+    heartbeat_timeout_ms: int = 15000,
+    heartbeat_ttl_ms: int = 15000,
+) -> None:
+    """Applies safe TCP keepalive options on ZMQ sockets (avoiding libzmq <4.3 PUB/SUB heartbeat bugs)."""
+    if sock is None:
+        return
+    if zmq_mod is None:
+        try:
+            import zmq as zmq_mod
+        except Exception:
+            return
+    opts = [
+        ("LINGER", 0),
+        ("TCP_KEEPALIVE", 1),
+        ("TCP_KEEPALIVE_IDLE", 30),
+        ("TCP_KEEPALIVE_INTVL", 5),
+        ("TCP_KEEPALIVE_CNT", 3),
+    ]
+    if enable_heartbeats:
+        opts.extend([
+            ("HEARTBEAT_IVL", int(heartbeat_ivl_ms)),
+            ("HEARTBEAT_TIMEOUT", int(heartbeat_timeout_ms)),
+            ("HEARTBEAT_TTL", int(heartbeat_ttl_ms)),
+        ])
+    for name, val in opts:
+        opt = getattr(zmq_mod, name, None)
+        if opt is None:
+            continue
+        try:
+            sock.setsockopt(opt, val)
+        except Exception:
+            pass
 
 
 def launch_firewall_script(target_dir: Optional[str] = None) -> bool:

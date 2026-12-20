@@ -24,6 +24,10 @@ try:
     import lz4.frame as lz4_frame
 except ImportError:
     lz4_frame = None
+try:
+    import id_name_db as _id_name_db
+except Exception:
+    _id_name_db = None
 
 CHUNK_MAGIC_ZLIB = b"ABZ1"
 CHUNK_MAGIC_LZ4 = b"ABL1"
@@ -68,9 +72,14 @@ try:
     from dataclasses import dataclass, field, asdict, fields
 except ImportError:
     raise ImportError("Python 3.6 requires the 'dataclasses' package. Install it via: pip install dataclasses")
-from typing import Dict, List, Optional, Tuple, Any
+from typing import Dict, List, Optional, Tuple, Any, Set
 
-from parse_packets import PacketParser
+from parse_packets import (
+    PacketParser,
+    parse_loco_address_match,
+    extract_loco_from_bytes,
+    sanitize_loco_name,
+)
 
 RE_CH_RSSI_BYTES = re.compile(rb"^CH(\d{3})(?::RSSI=([+-]?\d+(?:\.\d+)?))?:")
 RE_CH_RSSI_STR = re.compile(r"^CH(\d{3})(?::RSSI=([+-]?\d+(?:\.\d+)?))?:")
@@ -103,6 +112,7 @@ Windows Firewall Requirement:
 """
 from version import VERSION, __version__
 from emp_panel import EmpPanel
+from special_locos import SpecialLocoTracker, resolve_global_special_locos_filepath, resolve_special_locos_filepath
 from train_logic import (
     TrainTracker,
     TrainScroller,
@@ -185,7 +195,7 @@ SIGNAL_COLOR_ALIASES: Dict[str, str] = {
 
 
 @lru_cache(maxsize=2048)
-def resolve_signal_lamp_aspect(aspect_str: str, position: str) -> Optional[str]:
+def resolve_signal_lamp_aspect(aspect_str: str, position: str, infer_lower: bool = True) -> Optional[str]:
     """Resolves a compact ('top:fgr,bot:rd,mid:f_mg') or legacy ('red_over_green') signal aspect string for a given head position."""
     raw = (aspect_str or "").strip()
     if not raw:
@@ -217,6 +227,14 @@ def resolve_signal_lamp_aspect(aspect_str: str, position: str) -> Optional[str]:
         # if only one head was specified and all heads share it (e.g. "all:mg"), check "all":
         if "all" in pos_map:
             return pos_map["all"]
+        # When an upper-head aspect string ("top:gr", "top:rd,mid:yl", "top:rdi", etc.) omits
+        # "bottom"/"middle", infer the lower head color instead of returning None so shared-WIU
+        # lower heads never remain frozen on an earlier permissive aspect.
+        if infer_lower and "top" in pos_map and norm_pos in ("middle", "bottom"):
+            top_c = pos_map["top"]
+            if top_c in ("black", "dark", "gray", "magenta"):
+                return top_c
+            return "red"
         return None
 
     tokens = raw.split("_over_")
@@ -809,6 +827,48 @@ def _eval_ctc_ast(node: tuple, ctc_rules_int: Optional[int], active_tokens: set)
     return False
 
 
+def _collect_ctc_required_tokens(node: tuple) -> Optional[Set[str]]:
+    """
+    Returns a set of lowercase tokens such that when `ctc_rules_int is None`,
+    `node` CANNOT evaluate True if `active_tokens` contains none of them.
+    Returns None when the AST can evaluate True without any trigger token
+    (e.g. negation `NOT` or `CONST(True)`).
+    """
+    op = node[0]
+    if op == "CONST":
+        return None if node[1] else set()
+    if op == "KC_MISMATCH":
+        return set()
+    if op == "BIT":
+        al = node[2]
+        if len(node) > 3 and node[3] == "":
+            return {al, f"k{al}", f"c{al}"}
+        return {al}
+    if op == "TOK":
+        return {node[1]}
+    if op == "NOT":
+        return None
+    if op == "AND":
+        left = _collect_ctc_required_tokens(node[1])
+        right = _collect_ctc_required_tokens(node[2])
+        if left is not None and not left:
+            return set()
+        if right is not None and not right:
+            return set()
+        if left is not None and right is not None:
+            return left if len(left) <= len(right) else right
+        return left if left is not None else right
+    if op in ("OR", "XOR"):
+        left = _collect_ctc_required_tokens(node[1])
+        if left is None:
+            return None
+        right = _collect_ctc_required_tokens(node[2])
+        if right is None:
+            return None
+        return left | right
+    return None
+
+
 def _eval_compiled_ctc_program(
     compiled: Optional[Tuple[tuple, Optional[Tuple[str, int]]]],
     active_tokens: Optional[set],
@@ -833,7 +893,7 @@ def _eval_compiled_ctc_program(
     return _eval_ctc_ast(ast_node, None, toks)
 
 
-@lru_cache(maxsize=1024)
+@lru_cache(maxsize=8192)
 def _compile_ctc_clause_cached(
     clause: str,
     lsb_left: bool,
@@ -938,7 +998,7 @@ def _compile_ctc_expr_group(
     return (combined, _extract_fast_int_matcher(combined))
 
 
-@lru_cache(maxsize=1024)
+@lru_cache(maxsize=8192)
 def _compile_ctc_rule_bundle(
     rules_str: str,
     bit_width: int,
@@ -2468,6 +2528,9 @@ def match_packet_to_rr_subdiv(
     return True, "rr", matched_rr_name
 
 
+_CTC_PKT_TLS = threading.local()
+
+
 @dataclass
 class BaseElement:
     id: str
@@ -2477,7 +2540,7 @@ class BaseElement:
     label: str = ""
     label_pos: str = "top"
     wiu_id: Optional[int] = None
-    radio_id: Optional[int] = None
+    radio_id: Optional[Any] = None
     gps: Optional[Tuple[float, float]] = None
     mile_marker: Optional[float] = None
     ctc_id: str = ""
@@ -2490,8 +2553,10 @@ class BaseElement:
     _status_source: str = field(default="", repr=False)
     _ctc_k_int: Optional[int] = field(default=None, repr=False)
     _ctc_k_bits: int = field(default=128, repr=False)
+    _ctc_k_hex: str = field(default="", repr=False)
     _ctc_c_int: Optional[int] = field(default=None, repr=False)
     _ctc_c_bits: int = field(default=128, repr=False)
+    _ctc_c_hex: str = field(default="", repr=False)
     _last_rssi: Optional[float] = field(default=None, repr=False)
     _rssi_samples: Any = field(default_factory=lambda: deque(maxlen=20), repr=False)
 
@@ -2581,6 +2646,11 @@ class BaseElement:
 
     @staticmethod
     def _extract_ctc_tokens(parsed_pkt: dict) -> set:
+        cached = getattr(_CTC_PKT_TLS, "entry", None)
+        if cached is not None and cached[0] is parsed_pkt:
+            toks_cached = cached[1]
+            if toks_cached is not None:
+                return toks_cached
         pkt_ctc = parsed_pkt.get("_ctc_id_") or parsed_pkt.get("ctc_id")
         active_tokens = set()
         if pkt_ctc:
@@ -2601,6 +2671,8 @@ class BaseElement:
                 active_tokens.add(str(k).lower())
             elif isinstance(v, str):
                 active_tokens.add(v.lower())
+        if cached is not None and cached[0] is parsed_pkt:
+            cached[1] = active_tokens
         return active_tokens
 
     @staticmethod
@@ -2608,12 +2680,18 @@ class BaseElement:
         """Extracts optional 128-bit integer `_ctc_rules_` and bit width from parsed_pkt."""
         if not isinstance(parsed_pkt, dict):
             return None, 128
+        cached = getattr(_CTC_PKT_TLS, "entry", None)
+        if cached is not None and cached[0] is parsed_pkt and cached[2] is not None:
+            return cached[2]
         raw_r = parsed_pkt.get("_ctc_rules_")
         if raw_r is None:
             raw_r = parsed_pkt.get("ctc_rules")
         val = coerce_ctc_rules_int(raw_r)
         if val is None:
-            return None, 128
+            res = (None, 128)
+            if cached is not None and cached[0] is parsed_pkt:
+                cached[2] = res
+            return res
         raw_w = parsed_pkt.get("_ctc_base_")
         if raw_w is None:
             raw_w = parsed_pkt.get("_ctc_bits_")
@@ -2621,7 +2699,10 @@ class BaseElement:
             width = int(raw_w) if raw_w is not None and int(raw_w) > 0 else 128
         except (ValueError, TypeError):
             width = 128
-        return val, width
+        res = (val, width)
+        if cached is not None and cached[0] is parsed_pkt:
+            cached[2] = res
+        return res
 
     def _ctc_id_matches_packet(self, parsed_pkt: dict) -> Optional[bool]:
         """
@@ -2648,18 +2729,25 @@ class BaseElement:
         if ctc_int is None:
             return
         pkt_kc = extract_packet_kc(parsed_pkt)
+        width = int(ctc_bits or 128)
+        hex_digits = (max(8, width) + 3) // 4
+        bhex = f"{int(ctc_int):0{hex_digits}X}"
         if pkt_kc == "K":
             self._ctc_k_int = int(ctc_int)
-            self._ctc_k_bits = int(ctc_bits or 128)
+            self._ctc_k_bits = width
+            self._ctc_k_hex = bhex
         elif pkt_kc == "C":
             self._ctc_c_int = int(ctc_int)
-            self._ctc_c_bits = int(ctc_bits or 128)
+            self._ctc_c_bits = width
+            self._ctc_c_hex = bhex
         else:
             # Packet omits _kc_ (legacy format) -> update both so evaluation stays consistent
             self._ctc_k_int = int(ctc_int)
-            self._ctc_k_bits = int(ctc_bits or 128)
+            self._ctc_k_bits = width
+            self._ctc_k_hex = bhex
             self._ctc_c_int = int(ctc_int)
-            self._ctc_c_bits = int(ctc_bits or 128)
+            self._ctc_c_bits = width
+            self._ctc_c_hex = bhex
 
     def _evaluate_ctc_rule_for_packet(self, parsed_pkt: dict) -> Optional[bool]:
         """
@@ -2861,31 +2949,37 @@ class BaseElement:
         if pub_fields is None:
             pub_fields = tuple(f.name for f in fields(cls) if not f.name.startswith("_"))
             cls._PUBLIC_FIELD_NAMES = pub_fields
-        d = {}
-        for k in pub_fields:
-            v = getattr(self, k)
-            if isinstance(v, dict):
-                d[k] = {dk: list(dv) if isinstance(dv, list) else dv for dk, dv in v.items()}
-            elif isinstance(v, list):
-                d[k] = list(v)
-            else:
-                d[k] = v
+        sd = self.__dict__
+        d = {k: sd[k] for k in pub_fields}
+        for k, v in d.items():
+            tv = type(v)
+            if tv is dict:
+                d[k] = {dk: dv[:] if type(dv) is list else dv for dk, dv in v.items()}
+            elif tv is list:
+                d[k] = v[:]
         return d
 
-    def to_state_dict(self, layout_wiu_ids: Optional[set] = None, rrdata: Optional[Dict[str, str]] = None) -> dict:
+    def to_state_dict(self, layout_wiu_ids: Optional[set] = None, rrdata: Optional[Dict[str, str]] = None, now_ts: Optional[float] = None) -> dict:
         d = self.to_config_dict()
+        cur_now = float(now_ts) if now_ts is not None else time.time()
         d["last_packet_ts"] = self._last_packet_ts
         d["packets_received"] = self._packets_received
         d["raw_hex"] = self._last_raw_hex
         d["last_raw_hex"] = self._last_raw_hex
         d["ctc_id"] = self.ctc_id
         d["ctc_rules"] = self.ctc_rules
-        d["ctc_active"] = (time.time() - self._last_ctc_ts < 5.0) if self._last_ctc_ts > 0 else False
+        d["ctc_active"] = (cur_now - self._last_ctc_ts < 5.0) if self._last_ctc_ts > 0 else False
         d["status_source"] = self._status_source
         d["ctc_status_driven"] = (self._status_source == "ctc")
         d["last_ctc_ts"] = self._last_ctc_ts
         d["last_ptc_ts"] = self._last_ptc_ts
-        r_avg = self.rssi_avg
+        if self._ctc_k_int is not None:
+            d["ctc_k_hex"] = self._ctc_k_hex or f"{int(self._ctc_k_int):0{(max(8, int(self._ctc_k_bits or 128)) + 3) // 4}X}"
+            d["ctc_k_width"] = int(self._ctc_k_bits or 128)
+        if self._ctc_c_int is not None:
+            d["ctc_c_hex"] = self._ctc_c_hex or f"{int(self._ctc_c_int):0{(max(8, int(self._ctc_c_bits or 128)) + 3) // 4}X}"
+            d["ctc_c_width"] = int(self._ctc_c_bits or 128)
+        r_avg = self.rssi_avg if self._rssi_samples else None
         d["last_rssi"] = self._last_rssi
         d["avg_rssi"] = r_avg
         d["rssi_avg"] = r_avg
@@ -2907,6 +3001,7 @@ class TrackSegment(BaseElement):
     _hw_occupied: bool = field(default=False, repr=False)
     _hw_occupied_since_ts: float = field(default=0.0, repr=False)
     _inferred_occupied: bool = field(default=False, repr=False)
+    _inferred_confirmed: bool = field(default=False, repr=False)
     _inferred_timestamp: float = field(default=0.0, repr=False)
     _green_path: bool = field(default=False, repr=False)
     _green_path_dir: Optional[str] = field(default=None, repr=False)
@@ -2917,6 +3012,7 @@ class TrackSegment(BaseElement):
     _collision_details: str = field(default="", repr=False)
     _is_dimmed: bool = field(default=False, repr=False)
     _out_of_service: bool = field(default=False, repr=False)
+    _inference_why: str = field(default="", repr=False)
 
     def process_packet(self, parsed_pkt: dict, engine: "DispatcherEngine"):
         ts = float(parsed_pkt.get("timestamp", time.time()))
@@ -2948,15 +3044,15 @@ class TrackSegment(BaseElement):
                 prev_occ = self._hw_occupied
                 self._hw_occupied = (occup_val == 1)
                 if self._hw_occupied:
-                    self._inferred_occupied = False
                     if not prev_occ:
                         self._hw_occupied_since_ts = ts
                         engine.record_train_sighting(self.id, ts)
                 else:
                     self._hw_occupied_since_ts = 0.0
-                    self._estimated_speed_mph = None
-                    self._train_direction = None
-                    self._train_name = None
+                    if not getattr(self, "_inferred_occupied", False):
+                        self._estimated_speed_mph = None
+                        self._train_direction = None
+                        self._train_name = None
             return
 
         # 2. Ignore all CTC logic while fresh PTC (WIU ID) data is active for this element.
@@ -2992,15 +3088,15 @@ class TrackSegment(BaseElement):
                 self._hw_occupied = occ_val
                 self._raw_occ_val = 1 if occ_val else 0
                 if self._hw_occupied:
-                    self._inferred_occupied = False
                     if not prev_occ:
                         self._hw_occupied_since_ts = ts
                         engine.record_train_sighting(self.id, ts)
                 else:
                     self._hw_occupied_since_ts = 0.0
-                    self._estimated_speed_mph = None
-                    self._train_direction = None
-                    self._train_name = None
+                    if not getattr(self, "_inferred_occupied", False):
+                        self._estimated_speed_mph = None
+                        self._train_direction = None
+                        self._train_name = None
             if oos_eval is not None:
                 self._out_of_service = bool(oos_eval)
             return
@@ -3028,15 +3124,15 @@ class TrackSegment(BaseElement):
                     self._hw_occupied = occ_val
                     self._raw_occ_val = 1 if occ_val else 0
                     if self._hw_occupied:
-                        self._inferred_occupied = False
                         if not prev_occ:
                             self._hw_occupied_since_ts = ts
                             engine.record_train_sighting(self.id, ts)
                     else:
                         self._hw_occupied_since_ts = 0.0
-                        self._estimated_speed_mph = None
-                        self._train_direction = None
-                        self._train_name = None
+                        if not getattr(self, "_inferred_occupied", False):
+                            self._estimated_speed_mph = None
+                            self._train_direction = None
+                            self._train_name = None
                 if oos_rule:
                     oos_hit = self._evaluate_ctc_oos_for_packet(parsed_pkt)
                     if oos_hit is not None:
@@ -3094,6 +3190,7 @@ class TrackSegment(BaseElement):
             last_st = "UNOCCUPIED (CLEAR)"
         d.update({
             "hw_occupied": self._hw_occupied, "inferred_occupied": self._inferred_occupied,
+            "inferred_confirmed": getattr(self, "_inferred_confirmed", False),
             "occupied": self.is_occupied, "out_of_service": self._out_of_service,
             "green_path": self._green_path, "green_path_dir": self._green_path_dir, "display_color": color,
             "train_name": self._train_name, "train_direction": self._train_direction,
@@ -3101,6 +3198,7 @@ class TrackSegment(BaseElement):
             "collision_details": self._collision_details, "last_status": last_st,
             "is_dimmed": getattr(self, "_is_dimmed", False),
             "raw_occ_val": getattr(self, "_raw_occ_val", None),
+            "inference_why": str(getattr(self, "_inference_why", "") or ""),
         })
         return d
 
@@ -3126,6 +3224,7 @@ class Turnout(BaseElement):
     _hw_occupied: bool = field(default=False, repr=False)
     _hw_occupied_since_ts: float = field(default=0.0, repr=False)
     _inferred_occupied: bool = field(default=False, repr=False)
+    _inferred_confirmed: bool = field(default=False, repr=False)
     _inferred_timestamp: float = field(default=0.0, repr=False)
     _green_path: bool = field(default=False, repr=False)
     _green_path_dir: Optional[str] = field(default=None, repr=False)
@@ -3136,6 +3235,7 @@ class Turnout(BaseElement):
     _collision_details: str = field(default="", repr=False)
     _is_dimmed: bool = field(default=False, repr=False)
     _out_of_service: bool = field(default=False, repr=False)
+    _inference_why: str = field(default="", repr=False)
 
     def process_packet(self, parsed_pkt: dict, engine: "DispatcherEngine"):
         ts = float(parsed_pkt.get("timestamp", time.time()))
@@ -3179,15 +3279,15 @@ class Turnout(BaseElement):
                 prev_occ = self._hw_occupied
                 self._hw_occupied = (occup_val == 1)
                 if self._hw_occupied:
-                    self._inferred_occupied = False
                     if not prev_occ:
                         self._hw_occupied_since_ts = ts
                         engine.record_train_sighting(self.id, ts)
                 else:
                     self._hw_occupied_since_ts = 0.0
-                    self._estimated_speed_mph = None
-                    self._train_direction = None
-                    self._train_name = None
+                    if not getattr(self, "_inferred_occupied", False):
+                        self._estimated_speed_mph = None
+                        self._train_direction = None
+                        self._train_name = None
             return
 
         # 2. Ignore all CTC logic while fresh PTC (WIU ID) data is active for this turnout.
@@ -3249,15 +3349,15 @@ class Turnout(BaseElement):
                     self._hw_occupied = bool(hints["occupied"])
                     self._raw_occ_val = 1 if self._hw_occupied else 0
                     if self._hw_occupied:
-                        self._inferred_occupied = False
                         if not prev_occ:
                             self._hw_occupied_since_ts = ts
                             engine.record_train_sighting(self.id, ts)
                     else:
                         self._hw_occupied_since_ts = 0.0
-                        self._estimated_speed_mph = None
-                        self._train_direction = None
-                        self._train_name = None
+                        if not getattr(self, "_inferred_occupied", False):
+                            self._estimated_speed_mph = None
+                            self._train_direction = None
+                            self._train_name = None
 
     @property
     def is_occupied(self) -> bool:
@@ -3286,11 +3386,13 @@ class Turnout(BaseElement):
             "out_of_correspondence": self._out_of_corr,
             "raw_occ_val": self._raw_occ_val,
             "hw_occupied": self._hw_occupied, "inferred_occupied": self._inferred_occupied,
+            "inferred_confirmed": getattr(self, "_inferred_confirmed", False),
             "occupied": self.is_occupied, "green_path": self._green_path, "green_path_dir": self._green_path_dir, "display_color": color,
             "train_name": self._train_name, "train_direction": self._train_direction,
             "estimated_speed_mph": self._estimated_speed_mph, "collision_warning": self._collision_warning,
             "collision_details": self._collision_details, "last_status": f"{align_str}{occ_str}",
             "is_dimmed": getattr(self, "_is_dimmed", False),
+            "inference_why": str(getattr(self, "_inference_why", "") or ""),
         })
         return d
 
@@ -3316,6 +3418,7 @@ class Signal(BaseElement):
     _last_reported_color: Optional[str] = field(default=None, repr=False)
     _dropped_to_red_ts: Optional[float] = field(default=None, repr=False)
     _hw_occupied: bool = field(default=False, repr=False)
+    _inference_why: str = field(default="", repr=False)
 
     def process_packet(self, parsed_pkt: dict, engine: "DispatcherEngine"):
         ts = float(parsed_pkt.get("timestamp", time.time()))
@@ -3465,6 +3568,7 @@ class Signal(BaseElement):
             "last_status": f"{status} ({self._lamp_aspect.upper()} - Code {self._signal_val})",
             "signal_rules": self.signal_rules or self.signal_override,
             "signal_override": self.signal_rules or self.signal_override,
+            "inference_why": str(getattr(self, "_inference_why", "") or ""),
         })
         return d
 
@@ -3588,7 +3692,7 @@ class Crossing(BaseElement):
 @dataclass
 class BaseRadio(BaseElement):
     channel: int = 1
-    radio_id: Optional[int] = None
+    radio_id: Optional[Any] = None
     _packets_relayed: int = field(default=0, repr=False)
     _config_gps: Optional[Tuple[float, float]] = field(default=None, repr=False)
     transmitted_gps: Optional[Tuple[float, float]] = field(default=None, repr=False)
@@ -3599,10 +3703,20 @@ class BaseRadio(BaseElement):
         if self._config_gps is None and self.gps is not None:
             self._config_gps = tuple(self.gps) if isinstance(self.gps, (list, tuple)) else self.gps
         if self.radio_id is not None:
-            try:
-                self.radio_id = int(self.radio_id)
-            except (ValueError, TypeError):
-                pass
+            if isinstance(self.radio_id, str):
+                s_rad = self.radio_id.strip()
+                if not s_rad:
+                    self.radio_id = None
+                elif s_rad.lstrip("-").isdigit() and re.fullmatch(r"-?\d+", s_rad):
+                    self.radio_id = int(s_rad)
+                else:
+                    self.radio_id = s_rad
+            else:
+                try:
+                    self.radio_id = int(self.radio_id)
+                except (ValueError, TypeError):
+                    s_rad = str(self.radio_id).strip()
+                    self.radio_id = s_rad if s_rad else None
 
     def process_packet(self, parsed_pkt: dict, engine: "DispatcherEngine"):
         self.update_rssi_from_packet(parsed_pkt)
@@ -3614,10 +3728,7 @@ class BaseRadio(BaseElement):
         matched_radio = False
         target_id = self.radio_id if self.radio_id is not None else self.wiu_id
         if target_id is not None and node_id is not None:
-            try:
-                matched_radio = (int(target_id) == int(node_id))
-            except (ValueError, TypeError):
-                matched_radio = (str(target_id) == str(node_id))
+            matched_radio = self._wiu_matches(target_id, node_id)
         elif target_id is None:
             if ch_val is not None and ch_val == self.channel:
                 matched_radio = True
@@ -3704,6 +3815,12 @@ class DisplayElement(BaseElement):
     extra_info: str = ""
     width: int = 0
     height: int = 0
+    watchlist_file: str = ""
+
+    def to_config_dict(self) -> dict:
+        d = super().to_config_dict()
+        d.pop("watchlist_file", None)
+        return d
 
     def to_state_dict(self, layout_wiu_ids: Optional[set] = None, rrdata: Optional[Dict[str, str]] = None) -> dict:
         d = super().to_state_dict()
@@ -3836,12 +3953,29 @@ class PacketScroller:
         self.channel_totals: Dict[int, int] = {}
         self.channel_times: Dict[int, deque] = {}
 
+    def clear(self):
+        self.packets.clear()
+        self.packet_times.clear()
+        self.channel_totals.clear()
+        self.channel_times.clear()
+        self.total_packets = 0
+        self.start_time = time.time()
+
     def _prune_old_timestamps(self, now: float):
         while self.packet_times and now - self.packet_times[0] > 60.0:
             self.packet_times.popleft()
-        for ch_q in self.channel_times.values():
+        empty_chs = []
+        for ch, ch_q in self.channel_times.items():
             while ch_q and now - ch_q[0] > 60.0:
                 ch_q.popleft()
+            if not ch_q:
+                empty_chs.append(ch)
+        if empty_chs and len(self.channel_totals) > 64:
+            for ch in empty_chs:
+                if len(self.channel_totals) <= 64:
+                    break
+                self.channel_times.pop(ch, None)
+                self.channel_totals.pop(ch, None)
 
     def add_packet(self, parsed_pkt: dict):
         now = float(parsed_pkt.get("timestamp") or time.time())
@@ -3933,22 +4067,153 @@ def format_wiu_display_name(raw_name: Optional[str], fallback_id: Any) -> str:
 
 
 class AddressTable:
-    def __init__(self, x: int = 46, y: int = 25, max_len: int = 10, width: int = 520, height: int = 150, dedup_ttl: float = 0.4):
+    DEFAULT_MAX_AGE_SEC = 1800.0
+    DEFAULT_MAX_ENTRIES = 512
+
+    def __init__(
+        self,
+        x: int = 46,
+        y: int = 25,
+        max_len: int = 10,
+        width: int = 520,
+        height: int = 150,
+        dedup_ttl: float = 0.4,
+        max_age_sec: Optional[float] = None,
+        max_entries: Optional[int] = None,
+    ):
         self.id = "SYS_ADDRESS_TABLE"
         self.elem_type = "address_table"
         self.x, self.y = x, y
         self.max_len = max_len
         self.width = int(width) if width and int(width) > 0 else 520
         self.height = int(height) if height and int(height) > 0 else 150
-        self.wius: Dict[int, dict] = {}
+        self.wius: Dict[Any, dict] = {}
         self.dedup_ttl: float = max(0.0, float(dedup_ttl))
+        self.max_age_sec: float = (
+            max(0.0, float(max_age_sec))
+            if max_age_sec is not None
+            else float(self.DEFAULT_MAX_AGE_SEC)
+        )
+        self.max_entries: int = (
+            max(16, int(max_entries))
+            if max_entries is not None
+            else int(self.DEFAULT_MAX_ENTRIES)
+        )
+        self._total_packets: int = 0
+        self._last_prune_mono: float = 0.0
+        self.layout_wiu_ids: set = set()
+        self.layout_ctc_specs: Tuple[str, ...] = ()
         self._sorted_keys_snap: Optional[tuple] = None
         self._sorted_keys_order: List[Any] = []
         self._ctc_match_cache: Dict[Tuple[str, Tuple[str, ...]], bool] = {}
 
+    def clear(self):
+        self.wius.clear()
+        self._total_packets = 0
+        self._sorted_keys_snap = None
+        self._sorted_keys_order.clear()
+        self._ctc_match_cache.clear()
+
     @property
     def total_packets(self) -> int:
-        return sum(r.get("packet_count", 0) for r in self.wius.values())
+        if len(self.wius) == 0:
+            return 0
+        return int(self._total_packets)
+
+    def _is_entry_persistent(self, key: Any, rec: dict, prot: set, ctc_specs: Tuple[str, ...]) -> bool:
+        """True for static wayside equipment (switches, tracks, signals) and layout-bound WIU/CTC IDs."""
+        if rec.get("_is_wayside"):
+            return True
+        if prot and (key in prot or str(key) in prot):
+            return True
+        if rec.get("is_ctc") and ctc_specs:
+            raw_name = str(key)
+            cache = self._ctc_match_cache
+            ckey = (raw_name, ctc_specs)
+            hit = cache.get(ckey)
+            if hit is None:
+                hit = any(ctc_id_matches(spec, raw_name) for spec in ctc_specs)
+                if len(cache) > 4096:
+                    cache.clear()
+                cache[ckey] = hit
+            if hit:
+                return True
+        return False
+
+    def prune_stale(
+        self,
+        now_mono: Optional[float] = None,
+        protected_keys: Optional[set] = None,
+        force: bool = False,
+        protected_ctc_specs: Tuple[str, ...] = (),
+    ) -> int:
+        """Expires inactive dynamic IDs while preserving wayside switches, tracks, and signals indefinitely."""
+        n_wius = len(self.wius)
+        if n_wius == 0:
+            return 0
+        cur_m = float(now_mono if now_mono is not None else time.monotonic())
+        over_cap = n_wius > self.max_entries
+        if not force and not over_cap and (cur_m - self._last_prune_mono) < 10.0:
+            return 0
+        self._last_prune_mono = cur_m
+
+        prot = set(getattr(self, "layout_wiu_ids", ()) or ())
+        if protected_keys:
+            prot.update(protected_keys)
+        specs_raw = protected_ctc_specs if protected_ctc_specs else getattr(self, "layout_ctc_specs", ())
+        ctc_specs = tuple(str(s).strip() for s in (specs_raw or ()) if s and str(s).strip())
+        removed = 0
+        removed_pkts = 0
+        max_age = float(getattr(self, "max_age_sec", 0.0) or 0.0)
+        if max_age > 0.0:
+            stale_keys = [
+                k for k, rec in self.wius.items()
+                if not self._is_entry_persistent(k, rec, prot, ctc_specs)
+                and (cur_m - float(rec.get("_mono_seen", cur_m))) >= max_age
+            ]
+            for k in stale_keys:
+                old = self.wius.pop(k, None)
+                if old is not None:
+                    removed += 1
+                    removed_pkts += int(old.get("packet_count", 0) or 0)
+
+        if len(self.wius) > self.max_entries:
+            dynamic_keys = [
+                k for k, rec in self.wius.items()
+                if not self._is_entry_persistent(k, rec, prot, ctc_specs)
+            ]
+            # Only cap dynamic entries; wayside switches/tracks/signals remain indefinitely.
+            excess = len(self.wius) - self.max_entries
+            if dynamic_keys and excess > 0:
+                dynamic_keys.sort(key=lambda k: float(self.wius[k].get("_mono_seen", 0.0)))
+                for k in dynamic_keys[:excess]:
+                    old = self.wius.pop(k, None)
+                    if old is not None:
+                        removed += 1
+                        removed_pkts += int(old.get("packet_count", 0) or 0)
+
+        if removed:
+            self._total_packets = max(0, int(self._total_packets) - removed_pkts)
+            self._sorted_keys_snap = None
+        return removed
+
+    @staticmethod
+    def _is_wayside_ctc_packet(ctc_id_str: str, parsed_pkt: dict) -> bool:
+        s_low = str(ctc_id_str or "").strip().lower()
+        if not s_low or s_low.startswith(("l.", "loco:", "eot", "dpu")):
+            return False
+        if parsed_pkt.get("_ctc_rules_") is not None or parsed_pkt.get("ctc_rules") is not None:
+            return True
+        return str(parsed_pkt.get("protocol") or "").strip().lower() == "atcs"
+
+    @staticmethod
+    def _is_wayside_wiu_packet(wiu_id: Any, parsed_pkt: dict) -> bool:
+        if parsed_pkt.get("_packet_rules_") is not None:
+            return True
+        try:
+            return int(wiu_id) > 0xFFFFFF
+        except (ValueError, TypeError):
+            return False
 
     def _record_ctc_entry(
         self,
@@ -3962,6 +4227,8 @@ class AddressTable:
         """Records or updates a received CTC address entry in the WIU/Address table."""
         if not ctc_id_str:
             return
+        now_m = time.monotonic()
+        is_ws = self._is_wayside_ctc_packet(ctc_id_str, parsed_pkt)
         if ctc_id_str not in self.wius:
             samples = deque(maxlen=20)
             samples.append(rssi_val)
@@ -3982,6 +4249,8 @@ class AddressTable:
                 "packet_count": 1,
                 "last_seen": parsed_pkt.get("timestamp", now_t),
                 "last_seq_time": now_t,
+                "_mono_seen": now_m,
+                "_is_wayside": is_ws,
             }
         else:
             rec = self.wius[ctc_id_str]
@@ -4003,6 +4272,11 @@ class AddressTable:
                 rec["last_seq_time"] = now_t
             rec["packet_count"] += 1
             rec["last_seen"] = parsed_pkt.get("timestamp", now_t)
+            rec["_mono_seen"] = now_m
+            if is_ws:
+                rec["_is_wayside"] = True
+        self._total_packets += 1
+        self.prune_stale(now_mono=now_m)
 
     def check_and_update_sequence(self, parsed_pkt: dict, rrdata: Optional[Dict[str, str]] = None) -> bool:
         wiu_id = parsed_pkt.get("_node_id_")
@@ -4073,6 +4347,8 @@ class AddressTable:
             if rssi_val > s_rec.get("high_watermark_rssi", -99.0):
                 s_rec["high_watermark_rssi"] = rssi_val
 
+        now_m = time.monotonic()
+        is_ws_wiu = self._is_wayside_wiu_packet(wiu_id, parsed_pkt)
         if wiu_id not in self.wius:
             samples = deque(maxlen=20)
             samples.append(rssi_val)
@@ -4086,6 +4362,8 @@ class AddressTable:
                 "last_sequence": seq, "packet_count": 1,
                 "last_seen": parsed_pkt.get("timestamp", now_t),
                 "last_seq_time": now_t,
+                "_mono_seen": now_m,
+                "_is_wayside": is_ws_wiu,
             }
         else:
             rec = self.wius[wiu_id]
@@ -4104,6 +4382,11 @@ class AddressTable:
                 rec["last_seq_time"] = now_t
             rec["packet_count"] += 1
             rec["last_seen"] = parsed_pkt.get("timestamp", now_t)
+            rec["_mono_seen"] = now_m
+            if is_ws_wiu:
+                rec["_is_wayside"] = True
+        self._total_packets += 1
+        self.prune_stale(now_mono=now_m)
         if pkt_ctc_id and pkt_ctc_id != str(wiu_id):
             self._record_ctc_entry(pkt_ctc_id, parsed_pkt, ch, rssi_val, ctc_seq, now_t)
         return True
@@ -4118,6 +4401,9 @@ class AddressTable:
     ) -> dict:
         serialized = {}
         ctc_specs_tuple = tuple(str(s).strip() for s in (layout_ctc_specs or []) if s and str(s).strip())
+        prot_keys = set(layout_wiu_ids or ())
+        prot_keys.update(ctc_specs_tuple)
+        self.prune_stale(protected_keys=prot_keys, protected_ctc_specs=ctc_specs_tuple)
         keys_snap = tuple(self.wius.keys())
         if keys_snap != getattr(self, "_sorted_keys_snap", None):
             self._sorted_keys_snap = keys_snap
@@ -4156,17 +4442,30 @@ class AddressTable:
                     on_layout = any(ctc_id_matches(spec, raw_name) for spec in ctc_specs_tuple)
                     ctc_match_cache[ckey] = on_layout
             else:
+                wid_str = str(wid).strip()
                 try:
                     wid_int = int(wid)
                 except (ValueError, TypeError):
                     wid_int = -1
-                raw_name = wiu_names.get(wid_int, "") or rec.get("wiu_name", "")
+                raw_name = (
+                    wiu_names.get(wid_int, "")
+                    or wiu_names.get(wid_str, "")
+                    or wiu_names.get(wid_str.lower(), "")
+                    or rec.get("wiu_name", "")
+                )
                 disp_name = format_wiu_display_name(raw_name, wid)
-                on_layout = wid_int in wiu_id_set
-            rec_dict = {k: v for k, v in rec.items() if k != "rssi_samples"}
+                on_layout = (
+                    (wid_int != -1 and wid_int in wiu_id_set)
+                    or (wid_str in wiu_id_set)
+                    or (wid_str.lower() in wiu_id_set)
+                )
+            rec_dict = {k: v for k, v in rec.items() if k != "rssi_samples" and not k.startswith("_")}
             avg_rssi = rec.get("avg_rssi")
-            if not is_ctc and element_avg_rssi and (wid_int in element_avg_rssi or str(wid) in element_avg_rssi):
-                el_avg = element_avg_rssi.get(wid_int, element_avg_rssi.get(str(wid)))
+            if not is_ctc and element_avg_rssi:
+                el_avg = element_avg_rssi.get(
+                    wid_int if wid_int != -1 else wid_str,
+                    element_avg_rssi.get(wid_str, element_avg_rssi.get(wid_str.lower())),
+                )
                 if el_avg is not None:
                     avg_rssi = el_avg
             elif avg_rssi is None and "rssi_samples" in rec and rec["rssi_samples"]:
@@ -4621,20 +4920,54 @@ class DispatcherEngine:
         self.banc_layout_name: Optional[str] = None
         self.load_packet_cache_enabled: bool = bool(self.config.get("load_packet_cache", True))
         self.save_packet_cache_enabled: bool = bool(self.config.get("save_packet_cache", True))
-        self.config_dir = self.config.get("config_dir", os.getcwd())
+        if "config_dir" in self.config and self.config.get("config_dir"):
+            self.config_dir = self.config.get("config_dir")
+        else:
+            cfg_p = self.config.get("config_path")
+            if cfg_p:
+                abs_cfg_dir = os.path.dirname(os.path.abspath(str(cfg_p)))
+                if os.path.basename(abs_cfg_dir).lower() == "config":
+                    abs_cfg_dir = os.path.dirname(abs_cfg_dir) or abs_cfg_dir
+                self.config_dir = abs_cfg_dir
+            else:
+                self.config_dir = os.getcwd()
+        self._base_config_dir = self.config_dir
         self.inferred_timeout_sec = self.config.get("inferred_timeout_sec", inferred_timeout_sec)
+        self.collision_warning_timeout_sec: float = max(1.0, float(self.config.get("collision_warning_timeout_sec", 60.0)))
+        self._collision_warning_state: Dict[Tuple[str, str], dict] = {}
+        self._prev_collision_elem_ids: Set[str] = set()
         self.train_logic_interval_sec = float(self.config.get("train_logic_interval_sec", train_logic_interval_sec))
         self.last_train_eval_ts: float = 0.0
         self.fast_logic_interval_sec: float = float(self.config.get("fast_logic_interval_sec", 0.15))
+        self._explicit_fast_logic_interval: bool = "fast_logic_interval_sec" in self.config
         self._last_fast_logic_ts: float = 0.0
         self.broadcast_min_interval_sec: float = float(self.config.get("broadcast_min_interval_sec", 0.05))
+        self._explicit_broadcast_min_interval: bool = "broadcast_min_interval_sec" in self.config
         self._pending_broadcast: bool = False
         self._pending_broadcast_ts: float = 0.0
         self._pending_force_fast: bool = False
+        self._pending_special_loco_enrich: bool = False
         self._last_broadcast_wall_ts: float = 0.0
+        raw_wiu_exp = self.config.get("wiu_expire_sec", self.config.get("address_table_expire_sec"))
+        try:
+            self.wiu_expire_sec: float = max(0.0, float(raw_wiu_exp)) if raw_wiu_exp is not None else 1800.0
+        except (ValueError, TypeError):
+            self.wiu_expire_sec = 1800.0
+        raw_at_cap = self.config.get("address_table_max_entries")
+        try:
+            self.address_table_max_entries: int = max(16, int(raw_at_cap)) if raw_at_cap is not None else 512
+        except (ValueError, TypeError):
+            self.address_table_max_entries = 512
+        self._wiu_pkt_mono: Dict[int, float] = {}
+        self._ctc_pkt_mono: Dict[str, float] = {}
+        self._ctc_kc_pkt_mono: Dict[Tuple[str, str], float] = {}
+        self._tracked_wiu_mono: Dict[str, float] = {}
+        self._last_cache_prune_mono: float = 0.0
         self._parser_index_cache: Optional[_RuleParserIndex] = None
         self._dispatch_index: Optional[dict] = None
         self.enable_train_inference: bool = bool(self.config.get("enable_train_inference", True))
+        _eng_sec = self.config.get("engine") if isinstance(self.config.get("engine"), dict) else {}
+        self.enable_why: bool = bool(self.config.get("enable_why", _eng_sec.get("enable_why", False)))
         self.time_scale = self.config.get("time_scale", time_scale)
         chosen_layout = (
             layout_filepath
@@ -4726,8 +5059,15 @@ class DispatcherEngine:
         self.address_table_enabled = False
         self.train_scroller_enabled = False
         self.scroller = PacketScroller(x=0, y=22, max_len=10)
-        self.address_table = AddressTable(x=26, y=22, dedup_ttl=self.dedup_ttl)
+        self.address_table = AddressTable(
+            x=26,
+            y=22,
+            dedup_ttl=self.dedup_ttl,
+            max_age_sec=self.wiu_expire_sec,
+            max_entries=self.address_table_max_entries,
+        )
         self.train_scroller = TrainScroller(x=50, y=22, max_len=10)
+        self.train_scroller.enable_why = bool(getattr(self, "enable_why", False))
         self.chat_enabled = False
         self.chat_panel = ChatPanel(x=76, y=22, max_len=12, width=460, height=220)
         self.emp_panel_enabled = False
@@ -4755,6 +5095,21 @@ class DispatcherEngine:
             blue_alert_msg_ids=_emp_cfg("emp_blue_alert_msg_ids"),
             fade_timeout_sec=_emp_cfg("emp_fade_timeout_sec"),
             expire_timeout_sec=_emp_cfg("emp_expire_timeout_sec"),
+        )
+        self.special_locos_panel_enabled = False
+        self._configured_special_locos_file = _emp_cfg("special_locos_file")
+        self.special_loco_tracker = SpecialLocoTracker(
+            x=0,
+            y=46,
+            max_len=10,
+            width=640,
+            height=200,
+            watchlist_path=self._configured_special_locos_file or resolve_global_special_locos_filepath(config_dir=self._base_config_dir),
+            config_dir=self._base_config_dir,
+            track_in_boards_cfg=bool(_emp_cfg("special_locos_track_in_boards", False)),
+            max_packet_history=int(_emp_cfg("special_locos_max_packets", 0) if _emp_cfg("special_locos_max_packets", None) is not None else 0),
+            max_location_history=int(_emp_cfg("special_locos_max_locations", 25) or 25),
+            history_retention_sec=float(_emp_cfg("special_locos_history_retention_sec", 10800.0) if _emp_cfg("special_locos_history_retention_sec", None) is not None else 10800.0),
         )
         self._chat_lock = threading.Lock()
         self._last_banc_chat_id: int = 0
@@ -4805,13 +5160,15 @@ class DispatcherEngine:
             self.sock.setblocking(False)
         except (AttributeError, OSError):
             pass
-        self._sock_finalizer = weakref.finalize(self, lambda s: s.close() if s else None, self.sock)
+        self._server_socket = None
+        self._sock_finalizer = weakref.finalize(self, self._finalize_engine_resources, self.sock, None)
         self._sock_lock = threading.Lock()
 
         self.layout_server_host = self.config.get("layout_server_host", "0.0.0.0")
         self.layout_server_port = int(self.config.get("layout_server_port", layout_server_port))
         self._server_thread: Optional[threading.Thread] = None
         self._server_running: bool = False
+        self._server_state_box: List[Any] = [False, None]
 
         # In-memory RAM packet history cache (default 1000, loaded from configuration if present)
         cfg_cache_size = (
@@ -4850,6 +5207,27 @@ class DispatcherEngine:
         self._tracked_wius: Dict[str, dict] = {}
         self._dirty_wiu_ids: set = set()
         self._wiu_last_report_ts: Dict[str, float] = {}
+
+        # Non-blocking ID->Name local SQLite WAL registry (lazy background flush only on new/changed names)
+        _explicit_db_path = self.config.get("id_name_db_path")
+        self.id_name_db_enabled: bool = bool(
+            self.config.get("id_name_db_enabled", bool(_explicit_db_path) or self.save_packet_cache_enabled)
+        )
+        self._id_name_db_path: str = os.path.abspath(
+            str(_explicit_db_path)
+            if _explicit_db_path
+            else os.path.join(self._base_config_dir or os.getcwd(), "config", "id_names.db")
+        )
+        self._id_name_db = _id_name_db.IdNameDatabase(self._id_name_db_path) if (_id_name_db is not None and self.id_name_db_enabled) else None
+        self._id_name_lock = threading.Lock()
+        self._id_name_seen: Dict[str, Tuple[str, int]] = {}
+        self._id_name_pending: Dict[str, Tuple[str, str, str, str]] = {}
+        self._id_name_last_flush_mono: float = time.monotonic()
+        try:
+            self._id_name_flush_interval_sec: float = max(1.0, float(self.config.get("id_name_flush_interval_sec", 30.0)))
+        except (ValueError, TypeError):
+            self._id_name_flush_interval_sec = 30.0
+        self._id_name_flush_thread: Optional[threading.Thread] = None
 
         # Register exit handler via weakref so shutdown()/GC do not retain closed test engines
         self._atexit_cb = None
@@ -4923,7 +5301,7 @@ class DispatcherEngine:
             except Exception:
                 pass
         if not self.quiet:
-            print(f"[{level}] {msg}" if not msg.startswith("[") else msg)
+            print(f"[{level}] {msg}" if not msg.startswith("[") else msg, flush=True)
 
     def reload_parsers(self):
         msg = ""
@@ -4994,6 +5372,16 @@ class DispatcherEngine:
                     except Exception:
                         pass
         self._evaluate_system_logic(time.time())
+        if hasattr(self, "special_loco_tracker"):
+            try:
+                g_dir = getattr(self, "_base_config_dir", None) or os.getcwd()
+                g_wf = getattr(self, "_configured_special_locos_file", None) or resolve_global_special_locos_filepath(config_dir=g_dir)
+                self.special_loco_tracker.reload(g_wf, config_dir=g_dir)
+                self.special_loco_tracker.index_layout_elements(self.elements)
+                if self.special_loco_tracker.enabled:
+                    self.special_loco_tracker.enrich_from_train_records(self.train_scroller.get_trains_snapshot(), elements=self.elements)
+            except Exception:
+                pass
         self.broadcast_state(self.get_render_state())
         return f"{len(self.parsers)} parser(s), {len(self.rrdata)} railroad(s), {n_sig} signal table file(s), {msg}"
 
@@ -5079,6 +5467,27 @@ class DispatcherEngine:
                 del self._client_subscribers[client_ip]
                 self._engine_log("INFO", f"Unregistered remote client subscriber: {client_ip}")
 
+    @staticmethod
+    def _finalize_engine_resources(udp_sock, srv_box):
+        if udp_sock is not None:
+            try:
+                udp_sock.close()
+            except OSError:
+                pass
+        if isinstance(srv_box, list) and len(srv_box) >= 2:
+            srv_box[0] = False
+            srv = srv_box[1]
+            srv_box[1] = None
+            if srv is not None:
+                try:
+                    srv.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                try:
+                    srv.close()
+                except OSError:
+                    pass
+
     def start_layout_server(self):
         if self._server_running:
             return
@@ -5087,7 +5496,7 @@ class DispatcherEngine:
         try:
             srv.bind((self.layout_server_host, self.layout_server_port))
             srv.listen(10)
-            srv.settimeout(1.0)
+            srv.settimeout(0.5)
             self.layout_server_port = int(srv.getsockname()[1])
         except OSError as exc:
             self._engine_log("WARN", f"Layout TCP server on port {self.layout_server_port} could not bind: {exc}")
@@ -5098,8 +5507,58 @@ class DispatcherEngine:
             return
         self._server_socket = srv
         self._server_running = True
-        self._server_thread = threading.Thread(target=self._layout_server_loop, args=(srv,), daemon=True)
+        self._server_state_box = [True, srv]
+        if getattr(self, "_sock_finalizer", None) is not None and self._sock_finalizer.alive:
+            try:
+                self._sock_finalizer.detach()
+            except Exception:
+                pass
+        self._sock_finalizer = weakref.finalize(
+            self, self._finalize_engine_resources, self.sock, self._server_state_box
+        )
+        self._server_thread = threading.Thread(
+            target=self._layout_server_worker,
+            args=(weakref.ref(self), self._server_state_box, srv),
+            daemon=True,
+        )
         self._server_thread.start()
+
+    @staticmethod
+    def _layout_server_worker(engine_ref, state_box, srv):
+        try:
+            while state_box[0]:
+                eng = engine_ref()
+                if eng is None or not eng._server_running:
+                    break
+                del eng
+                try:
+                    conn, client_addr = srv.accept()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                eng = engine_ref()
+                if eng is None or not eng._server_running:
+                    try:
+                        conn.close()
+                    except OSError:
+                        pass
+                    break
+                threading.Thread(
+                    target=eng._handle_layout_client,
+                    args=(conn, client_addr),
+                    daemon=True,
+                ).start()
+                del eng
+        finally:
+            state_box[0] = False
+            try:
+                srv.close()
+            except OSError:
+                pass
+            eng = engine_ref()
+            if eng is not None and getattr(eng, "_server_socket", None) is srv:
+                eng._server_socket = None
 
     def _layout_server_loop(self, srv=None):
         if srv is None:
@@ -5155,7 +5614,8 @@ class DispatcherEngine:
                 except (AttributeError, OSError):
                     pass
                 conn.settimeout(5.0)
-                # Send immediate first frame snapshot
+                # Build initial frame before acquiring _tcp_stream_lock, then send and register atomically
+                # so no broadcast immediately after snapshot receipt can miss this client.
                 try:
                     state = self.get_render_state()
                     raw_json = json.dumps(state, separators=(",", ":")).encode("utf-8")
@@ -5166,13 +5626,19 @@ class DispatcherEngine:
                         compressed = zlib.compress(raw_json, level=1)
                         magic = CHUNK_MAGIC_ZLIB
                     hdr = struct.pack("!I4s", len(compressed), magic)
-                    conn.sendall(hdr + compressed)
+                    init_frame = hdr + compressed
                 except Exception:
                     try: conn.close()
                     except OSError: pass
                     return
 
                 with self._tcp_stream_lock:
+                    try:
+                        conn.sendall(init_frame)
+                    except Exception:
+                        try: conn.close()
+                        except OSError: pass
+                        return
                     self._tcp_stream_clients.append(conn)
                     if is_bin_stream:
                         self._tcp_bin_clients[conn] = state
@@ -5266,6 +5732,11 @@ class DispatcherEngine:
                             target_f = parts[1].strip() if len(parts) > 1 and parts[1].strip() else None
                             exp_res = self.export_wiu_discovery(target_f)
                             payload = {"ok": True, **exp_res}
+                        except Exception as exc:
+                            payload = {"ok": False, "error": str(exc)}
+                    elif req_raw == "GET_ID_NAMES":
+                        try:
+                            payload = {"ok": True, "names": self.get_known_id_names_map()}
                         except Exception as exc:
                             payload = {"ok": False, "error": str(exc)}
                     elif req_raw.startswith("SAVE_PACKET_HISTORY") or req_raw.startswith("SAVE_HISTORY"):
@@ -5449,6 +5920,110 @@ class DispatcherEngine:
                             payload = self.emp_panel.get_conversation_history(arg_s)
                         except Exception as exc:
                             payload = {"ok": False, "error": str(exc), "entries": []}
+                    elif req_raw.startswith("GET_LOCO_EMP_HISTORY"):
+                        try:
+                            parts = req_raw.split(maxsplit=1)
+                            arg_s = parts[1].strip() if len(parts) > 1 else ""
+                            extra_ids = []
+                            if arg_s.startswith("{"):
+                                try:
+                                    j_arg = json.loads(arg_s)
+                                    arg_s = str(j_arg.get("loco_id") or j_arg.get("key") or "")
+                                    extra_ids = [
+                                        v for v in (
+                                            j_arg.get("loco_raw"),
+                                            j_arg.get("ptc_id"),
+                                            j_arg.get("assigned_id"),
+                                        )
+                                        if v
+                                    ]
+                                except Exception:
+                                    pass
+                            payload = self.emp_panel.get_loco_history(arg_s, extra_ids=extra_ids)
+                        except Exception as exc:
+                            payload = {"ok": False, "error": str(exc), "entries": []}
+                    elif req_raw.startswith("GET_SPECIAL_LOCO_HISTORY"):
+                        try:
+                            parts = req_raw.split(maxsplit=1)
+                            arg_s = parts[1].strip() if len(parts) > 1 else ""
+                            if arg_s.startswith("{"):
+                                try:
+                                    j_arg = json.loads(arg_s)
+                                    arg_s = str(j_arg.get("key") or "")
+                                except Exception:
+                                    pass
+                            payload = self.special_loco_tracker.get_history(arg_s)
+                        except Exception as exc:
+                            payload = {"ok": False, "error": str(exc), "packets": [], "locations": []}
+                    elif req_raw.startswith("GET_TRAIN_PATH_HISTORY"):
+                        try:
+                            parts = req_raw.split(maxsplit=1)
+                            arg_s = parts[1].strip() if len(parts) > 1 else ""
+                            if arg_s.startswith("{"):
+                                try:
+                                    j_arg = json.loads(arg_s)
+                                    arg_s = str(j_arg.get("train_key") or j_arg.get("key") or "")
+                                except Exception:
+                                    pass
+                            payload = self.train_scroller.get_train_signal_history(arg_s)
+                            if payload.get("ok"):
+                                for ent in payload.get("entries", []):
+                                    sid = str(ent.get("signal_id") or "")
+                                    sig_el = self.elements.get(sid) if sid else None
+                                    if sig_el is not None:
+                                        if not ent.get("label"):
+                                            ent["label"] = str(getattr(sig_el, "label", "") or "")
+                                        if ent.get("mile_marker") is None:
+                                            ent["mile_marker"] = getattr(sig_el, "mile_marker", None)
+                                        if ent.get("lat") is None or ent.get("lon") is None:
+                                            g_pt = self.get_signal_gps(sig_el)
+                                            if g_pt and len(g_pt) >= 2:
+                                                ent["lat"] = float(g_pt[0])
+                                                ent["lon"] = float(g_pt[1])
+                        except Exception as exc:
+                            payload = {"ok": False, "error": str(exc), "entries": []}
+                    elif req_raw.startswith("CLEAR_SPECIAL_LOCO_SPOTTED") or req_raw.startswith("UNSPOT_SPECIAL_LOCO"):
+                        try:
+                            parts = req_raw.split(maxsplit=1)
+                            arg_s = parts[1].strip() if len(parts) > 1 else ""
+                            if arg_s.startswith("{"):
+                                try:
+                                    j_arg = json.loads(arg_s)
+                                    arg_s = str(j_arg.get("key") or "")
+                                except Exception:
+                                    pass
+                            res = self.special_loco_tracker.clear_spotted(arg_s)
+                            if res.get("ok") and self.special_loco_tracker.enabled:
+                                self.special_loco_tracker.enrich_from_train_records(self.train_scroller.get_trains_snapshot(), elements=self.elements)
+                            self._last_transmitted_signature = self._compute_logical_signature()
+                            st_now = self.get_render_state()
+                            self.broadcast_state(st_now)
+                            payload = {"ok": bool(res.get("ok")), "result": res, "current_state": st_now}
+                        except Exception as exc:
+                            payload = {"ok": False, "error": str(exc)}
+                    elif req_raw.startswith("RELOAD_SPECIAL_LOCOS"):
+                        try:
+                            parts = req_raw.split(maxsplit=1)
+                            arg_s = parts[1].strip() if len(parts) > 1 and parts[1].strip() else None
+                            if arg_s:
+                                self._configured_special_locos_file = arg_s
+                            g_dir = getattr(self, "_base_config_dir", None) or os.getcwd()
+                            cnt_sl = self.special_loco_tracker.reload(arg_s or getattr(self, "_configured_special_locos_file", None), config_dir=g_dir)
+                            self.special_loco_tracker.index_layout_elements(self.elements)
+                            if self.special_loco_tracker.enabled:
+                                self.special_loco_tracker.enrich_from_train_records(self.train_scroller.get_trains_snapshot(), elements=self.elements)
+                            self._last_transmitted_signature = self._compute_logical_signature()
+                            st_now = self.get_render_state()
+                            self.broadcast_state(st_now)
+                            payload = {
+                                "ok": True,
+                                "count": cnt_sl,
+                                "enabled": self.special_loco_tracker.enabled,
+                                "watchlist_path": self.special_loco_tracker.watchlist_path,
+                                "current_state": st_now,
+                            }
+                        except Exception as exc:
+                            payload = {"ok": False, "error": str(exc)}
                     elif req_raw.startswith("DELETE_EMP_CONVERSATION") or req_raw.startswith("DELETE_EMP"):
                         try:
                             parts = req_raw.split(maxsplit=1)
@@ -5540,6 +6115,21 @@ class DispatcherEngine:
                             payload = self.clear_chat_messages()
                         except Exception as exc:
                             payload = {"ok": False, "error": str(exc)}
+                    elif req_raw.startswith("CLEAR_WIU_CACHE"):
+                        try:
+                            payload = self.clear_wiu_table_cache()
+                        except Exception as exc:
+                            payload = {"ok": False, "error": str(exc)}
+                    elif req_raw.startswith("CLEAR_SIGNAL_PACKETS") or req_raw.startswith("CLEAR_PACKET_CACHE"):
+                        try:
+                            payload = self.clear_signal_packets_cache()
+                        except Exception as exc:
+                            payload = {"ok": False, "error": str(exc)}
+                    elif req_raw.startswith("CLEAR_ALL_CACHES"):
+                        try:
+                            payload = self.clear_all_viewer_caches()
+                        except Exception as exc:
+                            payload = {"ok": False, "error": str(exc)}
                     elif req_raw.startswith("SET_CHAT_IDENTITY_MAP ") or req_raw.startswith("UPDATE_CHAT_CONTACTS "):
                         try:
                             parts = req_raw.split(maxsplit=1)
@@ -5602,6 +6192,18 @@ class DispatcherEngine:
                 self.emp_panel.max_len = max_r
                 self.emp_panel.width = getattr(el, "width", 0) or 640
                 self.emp_panel.height = getattr(el, "height", 0) or 210
+            elif el.elem_type == "special_locos_panel":
+                self.special_locos_panel_enabled = True
+                max_r = int(getattr(el, "extra_info", 10)) if str(getattr(el, "extra_info", "")).isdigit() else 10
+                self.special_loco_tracker.x = el.x
+                self.special_loco_tracker.y = el.y
+                self.special_loco_tracker.max_len = max_r
+                self.special_loco_tracker.width = getattr(el, "width", 0) or 640
+                self.special_loco_tracker.height = getattr(el, "height", 0) or 200
+        self.special_loco_tracker.set_gates(
+            panel_in_layout=self.special_locos_panel_enabled,
+            boards_in_layout=bool(self.train_scroller_enabled or self.emp_panel_enabled),
+        )
 
     def set_emp_tracking_enabled(self, enabled: bool) -> bool:
         self.emp_panel.configure(tracking_enabled=bool(enabled))
@@ -5641,6 +6243,14 @@ class DispatcherEngine:
             data["chat"] = {"x": self.chat_panel.x, "y": self.chat_panel.y, "max_len": self.chat_panel.max_len, "width": self.chat_panel.width, "height": self.chat_panel.height}
         if getattr(self, "emp_panel_enabled", False):
             data["emp_panel"] = {"x": self.emp_panel.x, "y": self.emp_panel.y, "max_len": self.emp_panel.max_len, "width": self.emp_panel.width, "height": self.emp_panel.height}
+        if getattr(self, "special_locos_panel_enabled", False):
+            data["special_locos_panel"] = {
+                "x": self.special_loco_tracker.x,
+                "y": self.special_loco_tracker.y,
+                "max_len": self.special_loco_tracker.max_len,
+                "width": self.special_loco_tracker.width,
+                "height": self.special_loco_tracker.height,
+            }
         source_info = getattr(self, "source_info", None)
         if source_info is None and isinstance(getattr(self, "raw_layout_data", None), dict):
             source_info = self.raw_layout_data.get("source")
@@ -5657,8 +6267,11 @@ class DispatcherEngine:
         with open(filepath, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=2)
 
-    def load_layout_data(self, data: dict, layout_filename: str = "banc_layout.json", config_dir: Optional[str] = None, filepath: Optional[str] = None, banc_layout_name: Optional[str] = None):
+    def load_layout_data(self, data: dict, layout_filename: str = "banc_layout.json", config_dir: Optional[str] = None, filepath: Optional[str] = None, banc_layout_name: Optional[str] = None, _announce_open: bool = True):
         """Loads a layout directly from an in-memory dictionary (e.g. from Banc Cloud) or pre-parsed layout."""
+        resolved_name = os.path.basename(filepath) if filepath else layout_filename
+        if _announce_open and resolved_name:
+            self._engine_log("INFO", f"Opening layout '{resolved_name}'...")
         # Save cache for the current layout before switching to a new layout
         if self.save_packet_cache_enabled and hasattr(self, "packet_cache") and self.packet_cache and (filepath is None or self.layout_filepath != filepath):
             self.save_packet_cache_to_temp()
@@ -5713,6 +6326,7 @@ class DispatcherEngine:
         self.train_scroller_enabled = "train_scroller" in data
         self.chat_enabled = "chat" in data
         self.emp_panel_enabled = "emp_panel" in data
+        self.special_locos_panel_enabled = "special_locos_panel" in data
 
         sc = data.get("scroller") or {}
         self.scroller = PacketScroller(sc.get("x", 0), sc.get("y", 22), sc.get("max_len", 10), sc.get("width", 580), sc.get("height", 195))
@@ -5724,9 +6338,12 @@ class DispatcherEngine:
             at.get("width", 450),
             at.get("height", 150),
             dedup_ttl=getattr(self, "dedup_ttl", 0.4),
+            max_age_sec=getattr(self, "wiu_expire_sec", 1800.0),
+            max_entries=getattr(self, "address_table_max_entries", 512),
         )
         ts = data.get("train_scroller") or {}
         self.train_scroller = TrainScroller(ts.get("x", 50), ts.get("y", 22), ts.get("max_len", 10), ts.get("width", 430), ts.get("height", 150))
+        self.train_scroller.enable_why = bool(getattr(self, "enable_why", False))
         ch = data.get("chat") or {}
         existing_msgs = list(self.chat_panel.messages) if hasattr(self, "chat_panel") else []
         existing_seen = set(self.chat_panel._seen_keys) if hasattr(self, "chat_panel") else set()
@@ -5744,6 +6361,13 @@ class DispatcherEngine:
             self.emp_panel.max_len = ep.get("max_len", self.emp_panel.max_len)
             self.emp_panel.width = ep.get("width", 640) or 640
             self.emp_panel.height = ep.get("height", 210) or 210
+        slp = data.get("special_locos_panel") or {}
+        if hasattr(self, "special_loco_tracker"):
+            self.special_loco_tracker.x = slp.get("x", self.special_loco_tracker.x)
+            self.special_loco_tracker.y = slp.get("y", self.special_loco_tracker.y)
+            self.special_loco_tracker.max_len = slp.get("max_len", self.special_loco_tracker.max_len)
+            self.special_loco_tracker.width = slp.get("width", 640) or 640
+            self.special_loco_tracker.height = slp.get("height", 200) or 200
 
         self.elements.clear()
         self.observed_trains.clear()
@@ -5755,8 +6379,9 @@ class DispatcherEngine:
             "station": DisplayElement, "label": DisplayElement,
             "bridge": DisplayElement, "diamond": DisplayElement,
             "packet_scroller": DisplayElement, "address_table": DisplayElement, "train_scroller": DisplayElement,
-            "chat": DisplayElement, "emp_panel": DisplayElement,
+            "chat": DisplayElement, "emp_panel": DisplayElement, "special_locos_panel": DisplayElement,
         }
+        valid_keys_cache: Dict[type, set] = {}
         for item in data.get("elements", []):
             item_copy = dict(item)
             item_copy.setdefault("label_pos", "top")
@@ -5766,7 +6391,10 @@ class DispatcherEngine:
             cls = type_map.get(etype, DisplayElement)
             if item_copy.get("gps"):
                 item_copy["gps"] = tuple(item_copy["gps"])
-            valid_keys = {f.name for f in fields(cls) if f.init}
+            valid_keys = valid_keys_cache.get(cls)
+            if valid_keys is None:
+                valid_keys = {f.name for f in fields(cls) if f.init}
+                valid_keys_cache[cls] = valid_keys
             filtered_kwargs = {k: v for k, v in item_copy.items() if k in valid_keys}
             el_obj = cls(**filtered_kwargs)
             self.elements[item_copy["id"]] = el_obj
@@ -5785,11 +6413,14 @@ class DispatcherEngine:
                     getattr(el_obj, "width", 0) or 450,
                     getattr(el_obj, "height", 0) or 150,
                     dedup_ttl=getattr(self, "dedup_ttl", 0.4),
+                    max_age_sec=getattr(self, "wiu_expire_sec", 1800.0),
+                    max_entries=getattr(self, "address_table_max_entries", 512),
                 )
             elif etype == "train_scroller":
                 self.train_scroller_enabled = True
                 max_r = int(el_obj.extra_info) if str(el_obj.extra_info).isdigit() else 10
                 self.train_scroller = TrainScroller(el_obj.x, el_obj.y, max_r, getattr(el_obj, "width", 0) or 430, getattr(el_obj, "height", 0) or 150)
+                self.train_scroller.enable_why = bool(getattr(self, "enable_why", False))
             elif etype == "chat":
                 self.chat_enabled = True
                 max_r = int(el_obj.extra_info) if str(el_obj.extra_info).isdigit() else 12
@@ -5806,15 +6437,95 @@ class DispatcherEngine:
                 self.emp_panel.max_len = max_r
                 self.emp_panel.width = getattr(el_obj, "width", 0) or 640
                 self.emp_panel.height = getattr(el_obj, "height", 0) or 210
-        self._dispatch_index = None
+            elif etype == "special_locos_panel":
+                self.special_locos_panel_enabled = True
+                max_r = int(el_obj.extra_info) if str(el_obj.extra_info).isdigit() else 10
+                self.special_loco_tracker.x = el_obj.x
+                self.special_loco_tracker.y = el_obj.y
+                self.special_loco_tracker.max_len = max_r
+                self.special_loco_tracker.width = getattr(el_obj, "width", 0) or 640
+                self.special_loco_tracker.height = getattr(el_obj, "height", 0) or 200
+        elem_cnt = len(self.elements)
+        t_compile_start = time.time()
+        self._engine_log(
+            "INFO",
+            f"Compiling layout '{self.layout_filename}' with {elem_cnt} elements, please wait...",
+        )
+        self._invalidate_dispatch_index()
+        self._collision_warning_state.clear()
+        self._prev_collision_elem_ids.clear()
+        TrainInferenceManager.invalidate_caches()
+        if hasattr(self, "special_loco_tracker"):
+            boards_present = bool(self.train_scroller_enabled or self.emp_panel_enabled)
+            self.special_loco_tracker.set_gates(
+                panel_in_layout=self.special_locos_panel_enabled,
+                boards_in_layout=boards_present,
+            )
+            gate_wants_tracking = bool(
+                self.special_locos_panel_enabled
+                or (getattr(self.special_loco_tracker, "track_in_boards_cfg", False) and boards_present)
+            )
+            if gate_wants_tracking:
+                # Special locos list is strictly global across all layouts (never per-layout watchlist_file)
+                reload_dir = getattr(self, "_base_config_dir", None) or os.getcwd()
+                target_wf = getattr(self, "_configured_special_locos_file", None) or resolve_global_special_locos_filepath(config_dir=reload_dir)
+                self.special_loco_tracker.reload(target_wf, config_dir=reload_dir)
+            self.special_loco_tracker.index_layout_elements(self.elements)
+            if self.special_loco_tracker.enabled:
+                self.special_loco_tracker.enrich_from_train_records(self.train_scroller.get_trains_snapshot(), elements=self.elements)
 
         self._sorted_element_ids = sorted(self.elements.keys())
+        self._precompile_layout_caches()
+        is_large_layout = elem_cnt >= 500
+        if not getattr(self, "_explicit_fast_logic_interval", False):
+            base_fast = float(self.config.get("fast_logic_interval_sec", 0.15))
+            if elem_cnt >= 2000:
+                self.fast_logic_interval_sec = max(base_fast, 0.35)
+            elif is_large_layout:
+                self.fast_logic_interval_sec = max(base_fast, 0.25)
+            else:
+                self.fast_logic_interval_sec = base_fast
+        if not getattr(self, "_explicit_broadcast_min_interval", False):
+            base_bcast = float(self.config.get("broadcast_min_interval_sec", 0.05))
+            if elem_cnt >= 2000:
+                self.broadcast_min_interval_sec = max(base_bcast, 0.40)
+            elif is_large_layout:
+                self.broadcast_min_interval_sec = max(base_bcast, 0.20)
+            else:
+                self.broadcast_min_interval_sec = base_bcast
         self._refresh_wius_from_layout()
+        if hasattr(self, "_sync_address_table_layout_protections"):
+            self._sync_address_table_layout_protections()
+        if hasattr(self, "_stage_layout_id_names"):
+            self._stage_layout_id_names()
         self.layout_geo_footprint = self._compute_layout_geo_footprint()
+
+        compile_elapsed = time.time() - t_compile_start
+        self._engine_log(
+            "INFO",
+            f"Compiled layout '{self.layout_filename}' ({elem_cnt} elements) in {compile_elapsed:.2f}s.",
+        )
 
         # Load cached packet history for this layout, if available, upon startup / layout load
         if self.layout_filepath and self.load_packet_cache_enabled:
             self.load_packet_cache_from_temp(self.layout_filepath)
+
+    def _precompile_layout_caches(self):
+        """Eagerly builds element indices, CTC matchers/rules, jump maps, and inference topology graphs."""
+        idx = self._get_dispatch_index()
+        self._resolve_through_jump(None, "")
+        TrainInferenceManager._ensure_topology_caches(self.elements)
+        seen_rules: set = set()
+        for el in idx.get("ctc_rules", ()):
+            rstr = str(getattr(el, "ctc_rules", "") or "").strip()
+            if rstr and rstr not in seen_rules:
+                seen_rules.add(rstr)
+                try:
+                    _compile_ctc_rule_bundle(rstr, 128, None)
+                    _compile_ctc_rule_bundle(rstr, 128, "K")
+                    _compile_ctc_rule_bundle(rstr, 128, "C")
+                except Exception:
+                    pass
 
     def _compute_layout_geo_footprint(self) -> Optional[Tuple[float, float, float]]:
         """
@@ -5859,6 +6570,7 @@ class DispatcherEngine:
         return (round(c_lat, 5), round(c_lon, 5), round(max(10.0, max_km), 2))
 
     def load_layout(self, filepath: str):
+        self._engine_log("INFO", f"Opening layout '{os.path.basename(filepath)}' ({filepath})...")
         with open(filepath, "r", encoding="utf-8") as f:
             data = json.load(f)
         self.load_layout_data(
@@ -5866,6 +6578,7 @@ class DispatcherEngine:
             layout_filename=os.path.basename(filepath),
             config_dir=os.path.dirname(os.path.abspath(filepath)) or os.getcwd(),
             filepath=filepath,
+            _announce_open=False,
         )
 
     def load_banc_layout(self, layout_name: str, banc_client=None) -> dict:
@@ -5874,6 +6587,7 @@ class DispatcherEngine:
         client = banc_client or mosfet_client.create_banc_client_from_config(self.config.get("config_path"))
         if not client:
             return {"ok": False, "error": "Banc client not configured"}
+        self._engine_log("INFO", f"Opening layout '{layout_name}' from ApexBOSBanc Cloud...")
         try:
             data = client.download_layout_sync(layout_name)
         except Exception as exc:
@@ -5885,7 +6599,7 @@ class DispatcherEngine:
         if not clean_name.lower().endswith(".json"):
             clean_name += ".json"
         target_fname = f"banc_{clean_name}"
-        self.load_layout_data(data, layout_filename=target_fname, banc_layout_name=layout_name)
+        self.load_layout_data(data, layout_filename=target_fname, banc_layout_name=layout_name, _announce_open=False)
         state = self.get_render_state()
         self.broadcast_state(state)
         return {
@@ -6418,6 +7132,146 @@ class DispatcherEngine:
         self.broadcast_state(state)
         return {"ok": True, "current_state": state}
 
+    def clear_wiu_table_cache(self, broadcast: bool = True) -> dict:
+        """Clears the WIU/CTC address table cache and associated WIU/CTC signal packet lookup/research caches."""
+        cleared_wius = len(self.address_table.wius) if getattr(self, "address_table", None) else 0
+        if getattr(self, "address_table", None) is not None:
+            self.address_table.clear()
+
+        for attr in (
+            "last_packets_by_wiu",
+            "_wiu_pkt_mono",
+            "last_packets_by_ctc",
+            "_ctc_pkt_mono",
+            "last_packets_by_ctc_kc",
+            "_ctc_kc_pkt_mono",
+            "wiu_change_history",
+            "ctc_packet_history",
+            "_ctc_last_bits_by_key",
+            "_ctc_last_int_by_key",
+            "_ctc_ever_changed_bits",
+            "wiu_change_timeline",
+            "wiu_ctc_correlations",
+            "wiu_corridor_edges",
+            "_wiu_change_counts",
+            "_ctc_change_counts",
+            "_wiu_wave_events",
+            "_wiu_last_wave_ts",
+            "_wiu_wave_counts",
+            "_wiu_analysis_cache",
+            "_wiu_sig_scoring_cache",
+            "_sig_wiu_pair_cache",
+        ):
+            obj = getattr(self, attr, None)
+            if isinstance(obj, (dict, list, set, deque)):
+                obj.clear()
+        self._scored_corrs_cache = None
+        self._corridor_chains_cache = None
+        self._export_ctc_hist_cache = None
+        self._export_wiu_research_cache = None
+        self._ctc_history_seq = 0
+        self._wiu_research_seq = int(getattr(self, "_wiu_research_seq", 0) or 0) + 1
+        self._layout_bindings_ver = int(getattr(self, "_layout_bindings_ver", 0) or 0) + 1
+        self._last_transmitted_signature = self._compute_logical_signature()
+        state = self.get_render_state()
+        if broadcast:
+            self.transmitted_frames_count += 1
+            self.broadcast_state(state)
+        return {"ok": True, "cleared_wius": cleared_wius, "current_state": state}
+
+    def clear_signal_packets_cache(self, broadcast: bool = True) -> dict:
+        """Clears cached packets (RAM + temp cache file), Packet Scroller history, and stale element signal data."""
+        cleared_pkts = len(self.packet_cache) if getattr(self, "packet_cache", None) is not None else 0
+        if getattr(self, "packet_cache", None) is not None:
+            self.packet_cache.clear()
+
+        removed_temp = False
+        try:
+            temp_path = self.get_layout_temp_cache_path()
+            if temp_path and os.path.exists(temp_path):
+                os.remove(temp_path)
+                removed_temp = True
+        except Exception:
+            pass
+
+        if getattr(self, "scroller", None) is not None:
+            self.scroller.clear()
+
+        for attr in (
+            "last_packets_by_wiu",
+            "_wiu_pkt_mono",
+            "last_packets_by_ctc",
+            "_ctc_pkt_mono",
+            "last_packets_by_ctc_kc",
+            "_ctc_kc_pkt_mono",
+        ):
+            obj = getattr(self, attr, None)
+            if isinstance(obj, dict):
+                obj.clear()
+
+        for el in self.elements.values():
+            el._last_packet_ts = 0.0
+            el._packets_received = 0
+            el._last_raw_hex = ""
+            el._last_ptc_ts = 0.0
+            el._last_ctc_ts = 0.0
+            el._status_source = ""
+            el._ctc_k_int = None
+            el._ctc_c_int = None
+            el._ctc_k_hex = ""
+            el._ctc_c_hex = ""
+            el._last_rssi = None
+            if hasattr(el, "_rssi_samples") and isinstance(el._rssi_samples, deque):
+                el._rssi_samples.clear()
+            if hasattr(el, "_hw_occupied"):
+                el._hw_occupied = False
+                el._hw_occupied_since_ts = 0.0
+                el._raw_occ_val = None
+            if hasattr(el, "_state"):
+                el._state = 0
+                el._out_of_corr = False
+                el._raw_switch_val = None
+            if hasattr(el, "_signal_val"):
+                el._signal_val = 32
+                el._raw_aspect_str = "gray"
+                el._lamp_aspect = "gray"
+            if isinstance(el, BaseRadio):
+                el._packets_relayed = 0
+                el.channels.clear()
+                el.channel_details.clear()
+
+        if hasattr(self, "active_collisions") and isinstance(self.active_collisions, list):
+            self.active_collisions.clear()
+        self.last_raw_hex = ""
+        self._layout_bindings_ver = int(getattr(self, "_layout_bindings_ver", 0) or 0) + 1
+        self._evaluate_system_logic(time.time())
+        self._last_transmitted_signature = self._compute_logical_signature()
+        state = self.get_render_state()
+        if broadcast:
+            self.transmitted_frames_count += 1
+            self.broadcast_state(state)
+        return {
+            "ok": True,
+            "cleared_packets": cleared_pkts,
+            "removed_temp_file": removed_temp,
+            "current_state": state,
+        }
+
+    def clear_all_viewer_caches(self) -> dict:
+        """Clears both WIU table cache and cached signal/packet history, then broadcasts refreshed state."""
+        r_wiu = self.clear_wiu_table_cache(broadcast=False)
+        r_pkt = self.clear_signal_packets_cache(broadcast=False)
+        self.transmitted_frames_count += 1
+        state = self.get_render_state()
+        self.broadcast_state(state)
+        return {
+            "ok": True,
+            "cleared_wius": r_wiu.get("cleared_wius", 0),
+            "cleared_packets": r_pkt.get("cleared_packets", 0),
+            "removed_temp_file": r_pkt.get("removed_temp_file", False),
+            "current_state": state,
+        }
+
     def lookup_signal_aspect(self, wiu_id: Optional[int], signal_val: int, signal_rules: Optional[str] = None) -> str:
         if "default" not in self.signal_tables_cache:
             def_tbl = dict(DEFAULT_SIGNAL_TABLE)
@@ -6566,121 +7420,16 @@ class DispatcherEngine:
             return
         if getattr(curr_el, "_hw_occupied", False) and float(getattr(curr_el, "_hw_occupied_since_ts", 0.0) or 0.0) <= 0.0:
             curr_el._hw_occupied_since_ts = timestamp
+        # Hardware track occupancy is not treated as a standalone train and does not get a train ID.
+        if not getattr(curr_el, "_inferred_occupied", False):
+            if hasattr(curr_el, "_train_name"):
+                curr_el._train_name = None
+            if hasattr(curr_el, "_estimated_speed_mph"):
+                curr_el._estimated_speed_mph = None
+            if hasattr(curr_el, "_train_direction"):
+                curr_el._train_direction = None
 
-        # 1. Topology-first check: see if `elem_id` is continuously connected (directly or through
-        #    aligned turnouts) to any already-occupied track/turnout belonging to an active train.
-        cluster_ids = TrainInferenceManager.get_connected_occupied_cluster(
-            elem_id, self.elements, resolve_jump_fn=self._resolve_through_jump, include_inferred=False
-        )
-        cluster_set = set(cluster_ids) if cluster_ids else {elem_id}
-        other_in_cluster = [cid for cid in cluster_ids if cid != elem_id]
-
-        matched_prev_id: Optional[str] = None
-        speed_mph: Optional[float] = None
-        inferred_dir: Optional[str] = direction_hint
-        known_train_name: Optional[str] = None
-
-        if other_in_cluster:
-            # Prefer an existing active train already owning any connected block in this cluster
-            for tkey, trn in self.train_scroller.trains.items():
-                if trn.get("is_rf_train") or trn.get("status") not in ("Inferred", "Confirmed"):
-                    continue
-                if (
-                    trn.get("current_element_id") in cluster_set
-                    or trn.get("last_element_id") in cluster_set
-                    or bool(set(trn.get("occupied_elements") or []) & cluster_set)
-                ):
-                    known_train_name = tkey
-                    break
-
-            # Estimate direction & speed from the most recently occupied connected block before this one
-            prev_cands = [
-                (float(getattr(self.elements.get(cid), "_hw_occupied_since_ts", 0.0) or 0.0), cid)
-                for cid in other_in_cluster
-                if cid in self.elements
-            ]
-            prev_cands.sort(reverse=True)
-            adj_graph = TrainInferenceManager._build_aligned_rail_graph(self.elements, self._resolve_through_jump)
-            for prev_ts, prev_id in prev_cands:
-                prev_el = self.elements.get(prev_id)
-                if not prev_el:
-                    continue
-                dt_real = timestamp - prev_ts if prev_ts > 0.0 else 0.0
-                if dt_real > 0.05:
-                    inferred_dir = inferred_dir or TrainInferenceManager._infer_direction_between_elements(
-                        prev_el, curr_el, self.elements, adj_graph
-                    )
-                    speed_mph = TrainInferenceManager._estimate_speed_between_elements(
-                        prev_el, curr_el, dt_real, self.elements
-                    )
-                    matched_prev_id = prev_id
-                    break
-            if matched_prev_id is None and prev_cands:
-                matched_prev_id = prev_cands[0][1]
-
-        # 2. Fallback: correlate with recent sightings ONLY when `prev_id` has already vacated
-        #    AND is physically reachable from `elem_id` along the aligned rail graph (never hijack
-        #    a train that is still occupying a disconnected block or behind a switch lined against it!).
-        if matched_prev_id is None and known_train_name is None:
-            adj_graph = TrainInferenceManager._build_aligned_rail_graph(self.elements, self._resolve_through_jump)
-            # Compute small aligned neighborhood (up to 3 hops, bridging turnouts) around elem_id
-            reachable_from_curr = {elem_id}
-            frontier = {elem_id}
-            for _ in range(3):
-                nxt_frontier = set()
-                for u in frontier:
-                    for v in adj_graph.get(u, ()):
-                        if v not in reachable_from_curr:
-                            reachable_from_curr.add(v)
-                            nxt_frontier.add(v)
-                frontier = nxt_frontier
-                if not frontier:
-                    break
-
-            for prev_id, prev_ts in reversed(self.recent_sightings):
-                if prev_id == elem_id:
-                    continue
-                dt_real = timestamp - prev_ts
-                if dt_real <= 0.05 or dt_real > 60.0:
-                    continue
-                prev_el = self.elements.get(prev_id)
-                if not prev_el:
-                    continue
-                # Never steal a train still occupying a disconnected block, and never jump across unaligned switches
-                if getattr(prev_el, "_hw_occupied", False):
-                    continue
-                if prev_id not in reachable_from_curr:
-                    continue
-
-                dist_miles = None
-                curr_gps = self._get_element_gps_any(curr_el)
-                prev_gps = self._get_element_gps_any(prev_el)
-                if curr_gps and prev_gps:
-                    dist_miles = self._haversine_miles(prev_gps, curr_gps)
-                elif curr_el.mile_marker is not None and prev_el.mile_marker is not None:
-                    dist_miles = abs(curr_el.mile_marker - prev_el.mile_marker)
-
-                inferred_dir = direction_hint or TrainInferenceManager._infer_direction_between_elements(
-                    prev_el, curr_el, self.elements, adj_graph
-                ) or self._infer_direction_between(prev_el, curr_el) or "E"
-                if dist_miles and 0.001 <= dist_miles <= 25.0:
-                    calc_spd = (dist_miles / dt_real) * 3600.0
-                    speed_mph = round(calc_spd, 1) if calc_spd <= 150.0 else None
-                matched_prev_id = prev_id
-                break
-
-        train_name = self.train_scroller.update_or_assign_train(
-            elem_id, curr_el.label, matched_prev_id, speed_mph, inferred_dir, timestamp, known_name=known_train_name
-        )
-        if hasattr(curr_el, "_train_name"):
-            curr_el._train_name = train_name
-        if hasattr(curr_el, "_estimated_speed_mph"):
-            curr_el._estimated_speed_mph = speed_mph or self.train_scroller.trains[train_name].get("speed_mph")
-        if hasattr(curr_el, "_train_direction"):
-            curr_el._train_direction = inferred_dir or self.train_scroller.trains[train_name].get("direction")
-        self.recent_sightings.append((elem_id, timestamp))
-
-        # Immediately consolidate any multi-track / turnout-bridged clusters into a single train
+        # Attach occupied tracks only to existing signal-driven trains (never creating new HW-occupancy trains)
         TrainInferenceManager.consolidate_occupied_track_trains(
             elements=self.elements,
             train_tracker=self.train_scroller,
@@ -6703,27 +7452,40 @@ class DispatcherEngine:
 
     def _resolve_through_jump(self, next_id: Optional[str], next_dir: str, curr_id: Optional[str] = None) -> Tuple[Optional[str], str]:
         """If next_id is a TrackJump, or if next_id is None and curr_id connects to a TrackJump, traverse to the paired TrackJump's connected_element."""
+        ver = (int(getattr(self, "_layout_bindings_ver", 0)), len(self.elements))
+        if getattr(self, "_jump_cache_ver", None) != ver:
+            jump_els: List[TrackJump] = []
+            by_conn: Dict[str, TrackJump] = {}
+            by_letter: Dict[str, List[TrackJump]] = {}
+            for el in self.elements.values():
+                if isinstance(el, TrackJump):
+                    jump_els.append(el)
+                    if el.connected_element:
+                        by_conn[el.connected_element] = el
+                    ltr = (el.letter or "").strip().upper()
+                    if ltr:
+                        by_letter.setdefault(ltr, []).append(el)
+            self._jump_elements = jump_els
+            self._jumps_by_conn = by_conn
+            self._jumps_by_letter = by_letter
+            self._jump_cache_ver = ver
+
+        jump_els = getattr(self, "_jump_elements", ())
+        if not jump_els:
+            return next_id, next_dir
+
         jump_el: Optional[TrackJump] = None
         if next_id:
             cand = self.elements.get(next_id)
             if isinstance(cand, TrackJump):
                 jump_el = cand
         elif curr_id:
-            # Fast cached lookup of TrackJumps by connected_element
-            cache_key = len(self.elements)
-            if getattr(self, "_jump_cache_len", -1) != cache_key:
-                self._jumps_by_conn = {
-                    el.connected_element: el
-                    for el in self.elements.values()
-                    if isinstance(el, TrackJump) and el.connected_element
-                }
-                self._jump_cache_len = cache_key
             cand_j = self._jumps_by_conn.get(curr_id)
             if cand_j is not None and cand_j.connected_element == curr_id and cand_j.id in self.elements:
                 jump_el = cand_j
             else:
-                for el in self.elements.values():
-                    if isinstance(el, TrackJump) and el.connected_element == curr_id:
+                for el in jump_els:
+                    if el.connected_element == curr_id:
                         jump_el = el
                         self._jumps_by_conn[curr_id] = el
                         break
@@ -6737,10 +7499,15 @@ class DispatcherEngine:
                 partner = p
         if not partner and jump_el.letter:
             target_letter = jump_el.letter.strip().upper()
-            for el in self.elements.values():
-                if isinstance(el, TrackJump) and el.id != jump_el.id and el.letter.strip().upper() == target_letter:
+            for el in self._jumps_by_letter.get(target_letter, ()):
+                if el.id != jump_el.id and (el.letter or "").strip().upper() == target_letter:
                     partner = el
                     break
+            if not partner:
+                for el in jump_els:
+                    if el.id != jump_el.id and (el.letter or "").strip().upper() == target_letter:
+                        partner = el
+                        break
         if partner and partner.connected_element:
             return partner.connected_element, (partner.direction or next_dir)
         return None, next_dir
@@ -6775,135 +7542,265 @@ class DispatcherEngine:
             prev_id, curr_id, curr_dir = curr_id, next_id, next_dir
         return projected
 
-    def _detect_train_collisions(self):
+    def _detect_train_collisions(self, now: Optional[float] = None):
+        """
+        Detects head-on collision hazards ONLY between Confirmed trains moving towards
+        each other on the same aligned track path and separated by at most 1 signal.
+        Hardware track occupancy (_hw_occupied) plays no role in collision warnings.
+        """
+        now_ts = float(now if now is not None else time.time())
         self.active_collisions.clear()
-        for el in self.elements.values():
-            if isinstance(el, (TrackSegment, Turnout)):
-                el._collision_warning, el._collision_details = False, ""
+        prev_ids = getattr(self, "_prev_collision_elem_ids", None)
+        if prev_ids:
+            for eid in prev_ids:
+                el = self.elements.get(eid)
+                if el is not None and hasattr(el, "_collision_warning"):
+                    el._collision_warning = False
+                    el._collision_details = ""
+            prev_ids.clear()
+        else:
+            self._prev_collision_elem_ids = set()
 
-        # Only raise warnings if the two trains are on the same track going towards each other
-        # and are not more than 2 track sections apart with no turnouts.
-        occupied_tracks = [
-            el for el in self.elements.values()
-            if isinstance(el, TrackSegment) and el.is_occupied
-        ]
-        if len(occupied_tracks) < 2:
+        confirmed_trains: List[dict] = []
+        for trn in list(self.train_scroller.get_trains_snapshot().values()):
+            if trn.get("is_rf_train") or trn.get("is_hw_occupancy_only") or trn.get("status") != "Confirmed":
+                continue
+            pos_id = trn.get("current_element_id")
+            dir_s = str(trn.get("direction") or "").strip().upper()
+            if pos_id and pos_id in self.elements and dir_s in OPPOSITE_DIR:
+                confirmed_trains.append(trn)
+
+        if len(confirmed_trains) < 2:
+            self._collision_warning_state.clear()
             return
 
-        seen_pairs = set()
-        for i, node_a in enumerate(occupied_tracks):
-            for node_b in occupied_tracks[i + 1:]:
-                pair_key = tuple(sorted((node_a.id, node_b.id)))
-                if pair_key in seen_pairs:
+        TrainInferenceManager._ensure_topology_caches(self.elements)
+        sig_sep_pairs = TrainInferenceManager._cached_sig_sep_pairs
+        seen_pairs: Set[Tuple[str, str]] = set()
+        active_pair_keys: Set[Tuple[str, str]] = set()
+        new_marked_ids: Set[str] = set()
+        col_timeout_sec = max(1.0, float(getattr(self, "collision_warning_timeout_sec", 60.0) or 60.0))
+
+        for i, trn_a in enumerate(confirmed_trains):
+            tkey_a = str(trn_a.get("train_key") or trn_a.get("train_name") or i)
+            pos_a = trn_a.get("current_element_id")
+            dir_a = str(trn_a.get("direction") or "").strip().upper()
+            el_a = self.elements.get(pos_a)
+            if el_a is None:
+                continue
+            aid_a = str(trn_a.get("assigned_id") or "").strip()
+            aname_a = str(trn_a.get("assigned_name") or "").strip()
+
+            for j in range(i + 1, len(confirmed_trains)):
+                trn_b = confirmed_trains[j]
+                tkey_b = str(trn_b.get("train_key") or trn_b.get("train_name") or j)
+                if tkey_a == tkey_b:
+                    continue
+                if aid_a and aid_a == str(trn_b.get("assigned_id") or "").strip():
+                    continue
+                if aname_a and aname_a == str(trn_b.get("assigned_name") or "").strip():
                     continue
 
-                tname_a = getattr(node_a, "_train_name", None)
-                tname_b = getattr(node_b, "_train_name", None)
-                if tname_a and tname_b and tname_a == tname_b:
-                    continue
-
-                dir_a = getattr(node_a, "_train_direction", None) or "E"
-                dir_b = getattr(node_b, "_train_direction", None) or "E"
-
-                # Must be going towards each other (opposing directions)
+                dir_b = str(trn_b.get("direction") or "").strip().upper()
                 if OPPOSITE_DIR.get(dir_a) != dir_b:
                     continue
 
-                curr_id = node_a.id
-                curr_dir = dir_a
-                prev_id = None
+                pos_b = trn_b.get("current_element_id")
+                el_b = self.elements.get(pos_b)
+                if el_b is None:
+                    continue
+
+                pair_key = (tkey_a, tkey_b) if tkey_a <= tkey_b else (tkey_b, tkey_a)
+                if pair_key in seen_pairs:
+                    continue
+
                 found_b = False
                 sections_between = 0
-                intermediate_elements = []
+                signals_between = 0
+                intermediate_elements: List[str] = []
 
-                for hop in range(1, 4):  # 1 hop = 0 sections apart, 2 hops = 1 section apart, 3 hops = 2 sections apart
-                    curr_el = self.elements.get(curr_id)
-                    if not isinstance(curr_el, TrackSegment):
-                        break
+                if pos_a == pos_b:
+                    found_b = True
+                else:
+                    curr_id = pos_a
+                    curr_dir = dir_a
+                    prev_id: Optional[str] = None
+                    visited_trace: Set[str] = {pos_a}
+                    for hop in range(1, 33):
+                        curr_el = self.elements.get(curr_id)
+                        next_id: Optional[str] = None
+                        next_dir = curr_dir
+                        if isinstance(curr_el, TrackSegment):
+                            next_id, next_dir = curr_el.next_in_direction(curr_dir, prev_id=prev_id)
+                        elif isinstance(curr_el, Turnout):
+                            orient = getattr(curr_el, "orientation", "E") or "E"
+                            c_nbr = curr_el.common_neighbor
+                            a_nbr = curr_el.active_branch_neighbor()
+                            if prev_id is None:
+                                if curr_dir in COMPATIBLE_DIRS.get(orient, ()):
+                                    next_id, next_dir = a_nbr, curr_el.active_branch_dir()
+                                else:
+                                    next_id, next_dir = c_nbr, OPPOSITE_DIR.get(orient, curr_dir)
+                            elif prev_id == c_nbr:
+                                next_id, next_dir = a_nbr, curr_el.active_branch_dir()
+                            elif prev_id == a_nbr:
+                                next_id, next_dir = c_nbr, OPPOSITE_DIR.get(orient, curr_dir)
+                            else:
+                                break
+                        else:
+                            break
 
-                    next_id, next_dir = curr_el.next_in_direction(curr_dir, prev_id=prev_id)
-                    next_id, next_dir = self._resolve_through_jump(next_id, next_dir, curr_id=curr_id)
+                        next_id, next_dir = self._resolve_through_jump(next_id, next_dir, curr_id=curr_id)
+                        if not next_id or next_id in visited_trace:
+                            break
 
-                    if not next_id:
-                        break
+                        if (curr_id, next_id) in sig_sep_pairs:
+                            signals_between += 1
+                            if signals_between > 1:
+                                break
 
-                    cand = self.elements.get(next_id)
-                    if not cand or isinstance(cand, Turnout) or not isinstance(cand, TrackSegment):
-                        # Any non-track or turnout halts trace (no turnouts allowed)
-                        break
+                        cand = self.elements.get(next_id)
+                        if isinstance(cand, TrackSegment):
+                            pass
+                        elif isinstance(cand, Turnout):
+                            c_nbr2 = cand.common_neighbor
+                            a_nbr2 = cand.active_branch_neighbor()
+                            if curr_id not in (c_nbr2, a_nbr2):
+                                break
+                        else:
+                            break
 
-                    if cand.id == node_b.id:
-                        found_b = True
-                        sections_between = hop - 1
-                        break
-                    else:
+                        if cand.id == pos_b:
+                            found_b = True
+                            sections_between = len(intermediate_elements)
+                            break
+
                         intermediate_elements.append(cand.id)
+                        visited_trace.add(cand.id)
                         prev_id, curr_id, curr_dir = curr_id, next_id, next_dir
 
-                if found_b and sections_between <= 2:
+                if found_b and signals_between <= 1:
                     seen_pairs.add(pair_key)
-                    spd_a = getattr(node_a, "_estimated_speed_mph", None) or 25.0
-                    spd_b = getattr(node_b, "_estimated_speed_mph", None) or 25.0
+                    active_pair_keys.add(pair_key)
+                    spd_a = trn_a.get("speed_mph")
+                    if spd_a is None:
+                        spd_a = getattr(el_a, "_estimated_speed_mph", None)
+                    spd_a = float(spd_a) if spd_a is not None else 25.0
+                    spd_b = trn_b.get("speed_mph")
+                    if spd_b is None:
+                        spd_b = getattr(el_b, "_estimated_speed_mph", None)
+                    spd_b = float(spd_b) if spd_b is not None else 25.0
+
                     closing_mph = spd_a + spd_b
+                    if closing_mph <= 0.0:
+                        continue
 
                     dist_miles = 0.5 * (sections_between + 1)
-                    if node_a.gps and node_b.gps:
-                        dist_miles = max(0.05, self._haversine_miles(node_a.gps, node_b.gps))
-                    ttc_sec = round((dist_miles / max(1.0, closing_mph)) * 3600.0, 1)
+                    gps_a = getattr(el_a, "gps", None)
+                    gps_b = getattr(el_b, "gps", None)
+                    if gps_a and gps_b:
+                        dist_miles = max(0.05, self._haversine_miles(gps_a, gps_b))
+                    ttc_raw = round((dist_miles / max(1.0, closing_mph)) * 3600.0, 1)
+                    if ttc_raw <= 0.0:
+                        continue
 
-                    desc_a = tname_a or node_a.id
-                    desc_b = tname_b or node_b.id
+                    pair_sig = (dir_a, dir_b)
+                    cst = self._collision_warning_state.get(pair_key)
+                    if cst is None or cst.get("sig") != pair_sig:
+                        cst = {
+                            "first_ts": now_ts,
+                            "base_ttc": ttc_raw,
+                            "sig": pair_sig,
+                            "expired": False,
+                        }
+                        self._collision_warning_state[pair_key] = cst
+
+                    elapsed = max(0.0, now_ts - float(cst["first_ts"]))
+                    remaining_ttc = round(min(ttc_raw, float(cst["base_ttc"]) - elapsed), 1)
+                    if cst.get("expired") or remaining_ttc <= 0.0 or elapsed >= col_timeout_sec:
+                        cst["expired"] = True
+                        continue
+
+                    desc_a = str(trn_a.get("assigned_name") or trn_a.get("train_name") or el_a.id)
+                    desc_b = str(trn_b.get("assigned_name") or trn_b.get("train_name") or el_b.id)
                     alert_msg = (
                         f"HEAD_ON WARNING: {desc_a} ({dir_a}) & {desc_b} ({dir_b}) "
-                        f"on same track ({sections_between} section(s) apart) ~{ttc_sec}s to impact"
+                        f"on same track ({signals_between} signal(s), {sections_between} section(s) apart) ~{remaining_ttc}s to impact"
                     )
 
                     self.active_collisions.append({
                         "type": "HEAD_ON",
                         "train_a": desc_a,
                         "train_b": desc_b,
-                        "focal_element": intermediate_elements[0] if intermediate_elements else node_a.id,
+                        "focal_element": intermediate_elements[0] if intermediate_elements else el_a.id,
+                        "signals_apart": signals_between,
                         "sections_apart": sections_between,
                         "distance_miles": round(dist_miles, 2),
                         "closing_speed_mph": round(closing_mph, 1),
-                        "ttc_sec": ttc_sec,
+                        "ttc_sec": remaining_ttc,
+                        "elapsed_sec": round(elapsed, 1),
+                        "timeout_sec": col_timeout_sec,
                         "message": alert_msg,
                     })
 
-                    node_a._collision_warning = True
-                    node_a._collision_details = alert_msg
-                    node_b._collision_warning = True
-                    node_b._collision_details = alert_msg
+                    el_a._collision_warning = True
+                    el_a._collision_details = alert_msg
+                    el_b._collision_warning = True
+                    el_b._collision_details = alert_msg
+                    new_marked_ids.add(el_a.id)
+                    new_marked_ids.add(el_b.id)
                     for mid_id in intermediate_elements:
                         mid_el = self.elements.get(mid_id)
                         if mid_el:
                             mid_el._collision_warning = True
                             mid_el._collision_details = alert_msg
+                            new_marked_ids.add(mid_id)
+
+        self._prev_collision_elem_ids = new_marked_ids
+        if self._collision_warning_state:
+            for old_k in [k for k in self._collision_warning_state if k not in active_pair_keys]:
+                del self._collision_warning_state[old_k]
 
     def _refresh_green_paths_and_crossings(self, now: float):
-        """Immediately updates green route paths on tracks/turnouts and crossing gate statuses."""
-        for el in self.elements.values():
-            if isinstance(el, (TrackSegment, Turnout)):
+        """Immediately updates middle-track gap occupancy, green route paths on tracks/turnouts, and crossing gates."""
+        active_sig_spans: Set[str] = set()
+        for t in list(self.train_scroller.get_trains_snapshot().values()):
+            if not t.get("is_rf_train") and t.get("status") in ("Inferred", "Confirmed"):
+                for sid in (t.get("_inferred_span_elements") or ()):
+                    active_sig_spans.add(sid)
+        TrainInferenceManager.evaluate_middle_track_gap_occupancy(
+            self.elements, now, engine=self, active_sig_span_ids=active_sig_spans
+        )
+        idx = self._get_dispatch_index()
+        signals = idx["signals"]
+        track_turnouts = idx["track_turnouts"]
+        gp_sig = (
+            int(getattr(self, "_layout_bindings_ver", 0)),
+            tuple(el._lamp_aspect for el in signals),
+            tuple((el._state, el._hw_occupied, el._inferred_occupied, getattr(el, "_gap_inferred", False)) if el.elem_type == "turnout" else (el._hw_occupied, el._inferred_occupied, el._out_of_service, getattr(el, "_gap_inferred", False)) for el in track_turnouts),
+        )
+        if getattr(self, "_last_green_path_sig", None) != gp_sig:
+            self._last_green_path_sig = gp_sig
+            for el in track_turnouts:
                 el._green_path = False
                 el._green_path_dir = None
 
-        permissive_signals = [
-            el for el in self.elements.values()
-            if isinstance(el, Signal) and el.is_permissive and not el.is_dark
-        ]
-        for sig in permissive_signals:
-            path = TrainInferenceManager.trace_signal_green_path(sig, self.elements, self._resolve_through_jump)
-            if path:
-                for elem_id, elem_dir in path:
-                    obj = self.elements.get(elem_id)
-                    if isinstance(obj, (TrackSegment, Turnout)) and not obj.is_occupied:
-                        obj._green_path = True
-                        obj._green_path_dir = elem_dir
+            elems = self.elements
+            trace_fn = TrainInferenceManager.trace_signal_green_path
+            jump_fn = self._resolve_through_jump
+            for sig in signals:
+                if sig.is_permissive and not sig.is_dark:
+                    path = trace_fn(sig, elems, jump_fn)
+                    if path:
+                        for elem_id, elem_dir in path:
+                            obj = elems.get(elem_id)
+                            if isinstance(obj, (TrackSegment, Turnout)) and not obj.is_occupied:
+                                obj._green_path = True
+                                obj._green_path_dir = elem_dir
 
-        for el in self.elements.values():
-            if isinstance(el, Crossing):
-                occupied_nearby = any(getattr(self.elements.get(tid), "is_occupied", False) for tid in el.monitored_tracks)
-                el.evaluate_gate_status(occupied_nearby, now)
+        for el in idx["crossing"]:
+            occupied_nearby = any(getattr(self.elements.get(tid), "is_occupied", False) for tid in el.monitored_tracks)
+            el.evaluate_gate_status(occupied_nearby, now)
 
     def _evaluate_system_logic(self, now: float, force: bool = True, force_fast: bool = True):
         if not force and self.train_logic_interval_sec > 0:
@@ -6923,6 +7820,8 @@ class DispatcherEngine:
                 self._refresh_green_paths_and_crossings(now)
                 if hasattr(self, "emp_panel"):
                     self.emp_panel.prune_stale(now)
+                if hasattr(self, "special_loco_tracker") and self.special_loco_tracker.enabled:
+                    self.special_loco_tracker.enrich_from_train_records(self.train_scroller.get_trains_snapshot(), elements=self.elements)
                 return
         self.last_train_eval_ts = now
         self._last_fast_logic_ts = now
@@ -6936,13 +7835,26 @@ class DispatcherEngine:
             inferred_timeout_sec=self.inferred_timeout_sec,
             get_signal_gps_fn=self.get_signal_gps,
             resolve_jump_fn=self._resolve_through_jump,
+            engine=self,
         )
 
-        for el in self.elements.values():
-            if isinstance(el, Crossing):
-                occupied_nearby = any(getattr(self.elements.get(tid), "is_occupied", False) for tid in el.monitored_tracks)
-                el.evaluate_gate_status(occupied_nearby, now)
-        self._detect_train_collisions()
+        for el in self._get_dispatch_index()["crossing"]:
+            occupied_nearby = any(getattr(self.elements.get(tid), "is_occupied", False) for tid in el.monitored_tracks)
+            el.evaluate_gate_status(occupied_nearby, now)
+        self._detect_train_collisions(now=now)
+        if hasattr(self, "special_loco_tracker") and self.special_loco_tracker.enabled:
+            self.special_loco_tracker.enrich_from_train_records(self.train_scroller.get_trains_snapshot(), elements=self.elements)
+
+    def apply_rf_location_estimates(self, estimates: List[dict]) -> int:
+        """Applies Banc multi-SDR RF estimates to TrainTracker and SpecialLocoTracker."""
+        updated = self.train_scroller.apply_rf_location_estimates(estimates)
+        if hasattr(self, "special_loco_tracker") and self.special_loco_tracker.enabled:
+            sl_upd = self.special_loco_tracker.enrich_from_rf_estimates(estimates)
+            self.special_loco_tracker.enrich_from_train_records(self.train_scroller.get_trains_snapshot(), elements=self.elements)
+            if sl_upd:
+                self._last_transmitted_signature = self._compute_logical_signature()
+                self.broadcast_state(self.get_render_state())
+        return updated
 
     def _trace_signal_green_path(self, sig: Signal) -> List[Tuple[str, str]]:
         return TrainInferenceManager.trace_signal_green_path(sig, self.elements, self._resolve_through_jump)
@@ -6970,17 +7882,20 @@ class DispatcherEngine:
             return self.remove_observed_train(train_key)
         deleted = self.train_scroller.delete_train(train_key)
         if deleted:
-            clear_ids = set(deleted.get("occupied_elements") or [])
+            clear_ids = set(deleted.get("_inferred_span_elements") or ())
             if deleted.get("current_element_id"):
                 clear_ids.add(deleted["current_element_id"])
             for cid in clear_ids:
                 curr_el = self.elements.get(cid)
-                if curr_el:
+                if curr_el and not getattr(curr_el, "_gap_inferred", False):
                     curr_el._inferred_occupied = False
+                    if hasattr(curr_el, "_inferred_confirmed"):
+                        curr_el._inferred_confirmed = False
                     curr_el._train_name = None
                     curr_el._estimated_speed_mph = None
                     curr_el._train_direction = None
                     curr_el._is_dimmed = False
+                    curr_el._inference_why = ""
             self._last_transmitted_signature = self._compute_logical_signature()
             self.broadcast_state(self.get_render_state())
             return {"ok": True, "deleted": deleted.get("train_key")}
@@ -7003,50 +7918,64 @@ class DispatcherEngine:
             curr_el = self.elements.get(res.get("current_element_id"))
             if curr_el:
                 curr_el._train_name = res.get("assigned_name") or res.get("train_name")
+            if hasattr(self, "special_loco_tracker") and self.special_loco_tracker.enabled:
+                self.special_loco_tracker.enrich_from_train_records(self.train_scroller.get_trains_snapshot(), elements=self.elements)
             self._last_transmitted_signature = self._compute_logical_signature()
             self.broadcast_state(self.get_render_state())
         return res
 
-    def _compute_logical_signature(self) -> str:
-        parts = [f"v:{self.version}"]
-        sorted_ids = getattr(self, "_sorted_element_ids", None)
-        if sorted_ids is None or len(sorted_ids) != len(self.elements):
-            self._sorted_element_ids = sorted(self.elements.keys())
-            sorted_ids = self._sorted_element_ids
-        for eid in sorted_ids:
-            el = self.elements[eid]
-            if isinstance(el, TrackSegment):
-                parts.append(f"{eid}:{el._hw_occupied}:{el._inferred_occupied}:{el._out_of_service}:{el._green_path}:{el._green_path_dir}:{el._train_name}:{el._train_direction}:{el._estimated_speed_mph}:{el._collision_warning}:{el._packets_received}:{round(el._last_packet_ts, 3)}")
-            elif isinstance(el, Turnout):
-                parts.append(f"{eid}:{el._state}:{el._hw_occupied}:{el._inferred_occupied}:{el._green_path}:{el._green_path_dir}:{el._collision_warning}:{el._packets_received}:{round(el._last_packet_ts, 3)}")
-            elif isinstance(el, Signal):
-                parts.append(f"{eid}:{el._lamp_aspect}:{el._hw_occupied}:{el._packets_received}:{round(el._last_packet_ts, 3)}")
-            elif isinstance(el, Crossing):
-                parts.append(f"{eid}:{el._gate_status}:{el._dtmf_active}:{el._last_dtmf_code}:{el._packets_received}:{round(el._last_packet_ts, 3)}")
-            elif isinstance(el, BaseRadio):
-                parts.append(f"{eid}:{el.radio_id}:{el._packets_received}:{el._packets_relayed}")
-            elif isinstance(el, PTCDateTime):
-                parts.append(f"{eid}:{el.last_datetime_str}:{el._packets_received}")
-        for col in self.active_collisions: parts.append(col["message"])
+    def _compute_logical_signature(self) -> tuple:
+        parts: List[Any] = [self.version]
+        append = parts.append
+        for eid, el, kind in self._get_dispatch_index()["dynamic_sig_els"]:
+            if kind == 0:
+                append((
+                    0, eid, el._hw_occupied, el._inferred_occupied, getattr(el, "_inferred_confirmed", False),
+                    el._out_of_service, el._green_path, el._green_path_dir, el._train_name, el._train_direction,
+                    el._estimated_speed_mph, el._collision_warning, el._packets_received, round(el._last_packet_ts, 3),
+                ))
+            elif kind == 1:
+                append((
+                    1, eid, el._state, el._hw_occupied, el._inferred_occupied, getattr(el, "_inferred_confirmed", False),
+                    el._green_path, el._green_path_dir, el._collision_warning, el._packets_received, round(el._last_packet_ts, 3),
+                ))
+            elif kind == 2:
+                append((2, eid, el._lamp_aspect, el._hw_occupied, el._packets_received, round(el._last_packet_ts, 3)))
+            elif kind == 3:
+                append((3, eid, el._gate_status, el._dtmf_active, el._last_dtmf_code, el._packets_received, round(el._last_packet_ts, 3)))
+            elif kind == 4:
+                append((4, eid, el.radio_id, el._packets_received, el._packets_relayed))
+            elif kind == 5:
+                append((5, eid, el.last_datetime_str, el._packets_received))
+        if self.active_collisions:
+            append(tuple(col["message"] for col in self.active_collisions))
         if self.scroller_enabled:
-            parts.append(f"pkts:{self.scroller.total_packets}")
+            append(("pkts", self.scroller.total_packets))
         if getattr(self, "address_table_enabled", False):
-            parts.append(f"at:{self.address_table.total_packets}")
+            append(("at", self.address_table.total_packets))
         if getattr(self, "train_scroller_enabled", False):
-            ts_summary = ";".join(
-                f"{k}:{v.get('train_source')}:{v.get('status')}:{v.get('is_dimmed')}:{v.get('speed_str')}:"
-                f"{v.get('direction')}:{v.get('is_receiving_packets')}:{v.get('assigned_name')}:{v.get('assigned_id')}:"
-                f"{v.get('rssi_avg')}:{v.get('rssi_trend')}:{v.get('psi')}:{v.get('motion')}:{v.get('light_str')}:"
-                f"{v.get('last_location')}:{v.get('packets_received')}"
-                for k, v in sorted(self.train_scroller.trains.items())
-            )
-            parts.append(f"ts:{len(self.train_scroller.trains)}:{ts_summary}")
+            ts_snap = self.train_scroller.get_trains_snapshot()
+            append((
+                "ts",
+                len(ts_snap),
+                tuple(
+                    (
+                        k, v.get("train_source"), v.get("status"), v.get("is_dimmed"), v.get("speed_str"),
+                        v.get("direction"), v.get("is_receiving_packets"), v.get("assigned_name"), v.get("assigned_id"),
+                        v.get("rssi_avg"), v.get("rssi_trend"), v.get("psi"), v.get("motion"), v.get("light_str"),
+                        v.get("last_location"), v.get("loco_gps"), v.get("packets_received"),
+                    )
+                    for k, v in sorted(ts_snap.items())
+                ),
+            ))
         if getattr(self, "chat_enabled", False) or (hasattr(self, "chat_panel") and len(self.chat_panel.messages) > 0):
-            parts.append(f"chat:{self.chat_panel.total_messages}:{len(self.chat_panel.messages)}")
+            append(("chat", self.chat_panel.total_messages, len(self.chat_panel.messages)))
         if getattr(self, "emp_panel_enabled", False) or (hasattr(self, "emp_panel") and len(self.emp_panel.conversations) > 0):
-            parts.append(f"emp:{self.emp_panel._version}:{self.emp_panel.tracking_enabled}:{len(self.emp_panel.conversations)}")
-        parts.append(f"cache:{len(self.packet_cache)}:ctc:{getattr(self, '_ctc_history_seq', 0)}:wiu:{getattr(self, '_wiu_research_seq', 0)}")
-        return "|".join(parts)
+            append(("emp", self.emp_panel._version, self.emp_panel.tracking_enabled, len(self.emp_panel.conversations)))
+        if hasattr(self, "special_loco_tracker") and (getattr(self, "special_locos_panel_enabled", False) or self.special_loco_tracker.enabled):
+            append(("sl", self.special_loco_tracker._version, self.special_loco_tracker.enabled))
+        append(("cache", len(self.packet_cache), getattr(self, "_ctc_history_seq", 0), getattr(self, "_wiu_research_seq", 0)))
+        return tuple(parts)
 
     def _get_parser_index(self) -> _RuleParserIndex:
         cur = getattr(self, "_parser_index_cache", None)
@@ -7358,8 +8287,39 @@ class DispatcherEngine:
                 parsed_data["channel_meta"] = parsed_data.get("Channel", 0)
             parsed_data["is_locomotive"] = bool(parsed_data.get("is_locomotive", False) or meta.get("is_locomotive", False))
         else:
-            parsed_data.setdefault("rssi", -75.0)
+            parsed_data["rssi"] = -75.0
             parsed_data.setdefault("is_locomotive", False)
+
+        # Sanitize decoded _loco_ (prevents UTF-8/binary garbage chars in Train Board names)
+        if parsed_data.get("_loco_") is not None:
+            clean_l = sanitize_loco_name(parsed_data.get("_loco_"))
+            if clean_l:
+                parsed_data["_loco_"] = clean_l
+            else:
+                parsed_data.pop("_loco_", None)
+                if not str(parsed_data.get("loco_id") or "").strip():
+                    parsed_data["is_locomotive"] = False
+
+        # Fallback extraction: catch Class D / continuation packets (_emp_tail_, _addr_) carrying
+        # clean locomotive addresses like l.<rr>+<NNNN> even when earlier rules matched
+        if not (str(parsed_data.get("_loco_") or parsed_data.get("loco_id") or "").strip()):
+            emp_tail_b = parsed_data.get("_emp_tail_")
+            if emp_tail_b is not None:
+                l_id, l_raw, _l_rr, clean_a = extract_loco_from_bytes(emp_tail_b, require_digits=True)
+                if l_id:
+                    parsed_data["_loco_"] = l_id
+                    if l_raw:
+                        parsed_data["_loco_raw_"] = l_raw
+                    if clean_a and not parsed_data.get("_addr_"):
+                        parsed_data["_addr_"] = clean_a
+                    parsed_data["is_locomotive"] = True
+            elif isinstance(parsed_data.get("_addr_"), str) and "l." in parsed_data["_addr_"].lower():
+                l_id, l_raw, _l_rr = parse_loco_address_match(parsed_data["_addr_"], require_digits=True)
+                if l_id:
+                    parsed_data["_loco_"] = l_id
+                    if l_raw:
+                        parsed_data["_loco_raw_"] = l_raw
+                    parsed_data["is_locomotive"] = True
 
         # Process Class D EMP messages (reassembly, PRIVATE redaction, src/dst conversation tracking, loco metadata)
         emp_res = None
@@ -7377,6 +8337,22 @@ class DispatcherEngine:
                         parsed_data["lat"] = extra_emp["lat"]
                     if extra_emp.get("lon") is not None and parsed_data.get("lon") is None:
                         parsed_data["lon"] = extra_emp["lon"]
+
+        if hasattr(self, "special_loco_tracker") and self.special_loco_tracker.enabled:
+            sl_hit = self.special_loco_tracker.ingest_packet(
+                parsed_data,
+                emp_res=emp_res,
+                elements=self.elements,
+                now=parsed_data["timestamp"],
+            )
+            if sl_hit and isinstance(emp_res, dict) and isinstance(emp_res.get("entry"), dict):
+                e_ent = emp_res["entry"]
+                e_ent["special_loco_key"] = sl_hit["key"]
+                e_ent["special_loco_name"] = sl_hit["name"]
+                e_ent["special_loco_color"] = sl_hit["color"]
+                e_ent["special_loco_via"] = sl_hit["via"]
+                if hasattr(self, "emp_panel"):
+                    self.emp_panel._version += 1
 
         self._append_raw_packet_log(orig_raw_hex, meta)
         self.last_parsed_packet = parsed_data
@@ -7399,6 +8375,11 @@ class DispatcherEngine:
             if not parsed_data.get("_hide_scroller_"):
                 self.scroller.add_packet(parsed_data)
             self.train_scroller.check_packet(parsed_data)
+            if hasattr(self, "special_loco_tracker") and self.special_loco_tracker.enabled:
+                if defer_broadcast:
+                    self._pending_special_loco_enrich = True
+                else:
+                    self.special_loco_tracker.enrich_from_train_records(self.train_scroller.get_trains_snapshot(), elements=self.elements)
             if defer_broadcast:
                 self._pending_broadcast = True
                 pkt_ts = float(parsed_data["timestamp"])
@@ -7424,6 +8405,7 @@ class DispatcherEngine:
             self.last_ingest_status = "DUPLICATE_SEQ"
             return None
 
+        now_mono_rx = time.monotonic()
         wiu_node_id = parsed_data.get("_node_id_")
         raw_ctc_id = parsed_data.get("_ctc_id_") or parsed_data.get("ctc_id") or parsed_data.get("mcp_addr")
         in_research = bool(getattr(self, "research_mode", False))
@@ -7433,12 +8415,16 @@ class DispatcherEngine:
                 self._record_ctc_packet_history(parsed_data, cid_str)
             else:
                 cid_k = cid_str.lower()
+                kc_k = extract_packet_kc(parsed_data) or "?"
                 self.last_packets_by_ctc[cid_k] = parsed_data
-                self.last_packets_by_ctc_kc[(cid_k, extract_packet_kc(parsed_data) or "?")] = parsed_data
+                self._ctc_pkt_mono[cid_k] = now_mono_rx
+                self.last_packets_by_ctc_kc[(cid_k, kc_k)] = parsed_data
+                self._ctc_kc_pkt_mono[(cid_k, kc_k)] = now_mono_rx
         if wiu_node_id is not None:
             try:
                 wiu_id_int = int(wiu_node_id)
                 self.last_packets_by_wiu[wiu_id_int] = parsed_data
+                self._wiu_pkt_mono[wiu_id_int] = now_mono_rx
                 if in_research:
                     self._record_wiu_packet_history(parsed_data, wiu_id_int)
             except (ValueError, TypeError):
@@ -7475,6 +8461,11 @@ class DispatcherEngine:
         if not parsed_data.get("_hide_scroller_"):
             self.scroller.add_packet(parsed_data)
         self.train_scroller.check_packet(parsed_data)
+        if hasattr(self, "special_loco_tracker") and self.special_loco_tracker.enabled:
+            if defer_broadcast:
+                self._pending_special_loco_enrich = True
+            else:
+                self.special_loco_tracker.enrich_from_train_records(self.train_scroller.get_trains_snapshot(), elements=self.elements)
         self._dispatch_packet_to_elements(parsed_data)
 
         if defer_broadcast:
@@ -7499,7 +8490,12 @@ class DispatcherEngine:
         pending_fast = bool(getattr(self, "_pending_force_fast", False))
         self._pending_force_fast = False
         self._last_broadcast_wall_ts = time.monotonic()
+        self.prune_stale_caches(now_mono=self._last_broadcast_wall_ts)
         self._evaluate_system_logic(eval_ts, force=force_logic, force_fast=(force_fast or pending_fast))
+        if getattr(self, "_pending_special_loco_enrich", False):
+            self._pending_special_loco_enrich = False
+            if hasattr(self, "special_loco_tracker") and self.special_loco_tracker.enabled:
+                self.special_loco_tracker.enrich_from_train_records(self.train_scroller.get_trains_snapshot(), elements=self.elements)
         sig = self._compute_logical_signature()
         if sig != self._last_transmitted_signature:
             self._last_transmitted_signature = sig
@@ -7631,6 +8627,8 @@ class DispatcherEngine:
             "confirmed_ts": round(time.time(), 3),
         }
         self._layout_bindings_ver = int(getattr(self, "_layout_bindings_ver", 0)) + 1
+        if hasattr(self, "_sync_address_table_layout_protections"):
+            self._sync_address_table_layout_protections()
         self._refresh_observed_train_corridors()
         self._evaluate_system_logic(time.time())
         self.broadcast_state(self.get_render_state())
@@ -7666,6 +8664,10 @@ class DispatcherEngine:
         if not str(getattr(el, "ctc_id", "") or "").strip():
             el._ctc_k_int = None
             el._ctc_c_int = None
+            if hasattr(el, "_ctc_k_hex"):
+                el._ctc_k_hex = ""
+            if hasattr(el, "_ctc_c_hex"):
+                el._ctc_c_hex = ""
             el._last_ctc_ts = 0.0
             if getattr(el, "_status_source", "") == "ctc":
                 el._status_source = ""
@@ -7852,10 +8854,13 @@ class DispatcherEngine:
 
     def _record_ctc_packet_history(self, parsed_data: dict, cid_raw: str):
         """Records compact per-CTC-ID packet history (last 8 packets) for Viewer CTC Bits panel & replay."""
+        now_m = time.monotonic()
         cid_key = cid_raw.lower()
         self.last_packets_by_ctc[cid_key] = parsed_data
+        self._ctc_pkt_mono[cid_key] = now_m
         kc = extract_packet_kc(parsed_data) or "?"
         self.last_packets_by_ctc_kc[(cid_key, kc)] = parsed_data
+        self._ctc_kc_pkt_mono[(cid_key, kc)] = now_m
 
         ctc_int, ctc_bits = BaseElement._extract_ctc_rules_int_and_width(parsed_data)
         tokens: List[str] = []
@@ -7865,11 +8870,17 @@ class DispatcherEngine:
                 return
 
         hex_digits = (max(8, int(ctc_bits or 128)) + 3) // 4
+        bits_hex = f"{int(ctc_int):0{hex_digits}X}" if ctc_int is not None else ""
+        bits_sig = bits_hex if bits_hex else ",".join(tokens)
+        prev_sig = self._ctc_last_bits_by_key.get((cid_key, kc))
+        # Only create a history row when any bit (for this K/C stream) actually changes.
+        if prev_sig is not None and prev_sig == bits_sig:
+            return
         entry = {
             "ts": round(float(parsed_data.get("timestamp", time.time())), 3),
             "kc": kc,
             "ctc_id": cid_raw,
-            "bits_hex": f"{int(ctc_int):0{hex_digits}X}" if ctc_int is not None else "",
+            "bits_hex": bits_hex,
             "bit_width": int(ctc_bits) if ctc_int is not None else 0,
             "str_rules": str(parsed_data.get("_str_rules_") or "")[:120],
             "channel": int(parsed_data.get("channel_meta") or parsed_data.get("Channel") or 0),
@@ -7878,7 +8889,7 @@ class DispatcherEngine:
         }
         dq = self.ctc_packet_history.get(cid_key)
         if dq is None:
-            dq = deque(maxlen=8)
+            dq = deque(maxlen=35)
             self.ctc_packet_history[cid_key] = dq
         dq.append(entry)
         self._ctc_history_seq = int(getattr(self, "_ctc_history_seq", 0)) + 1
@@ -7890,10 +8901,17 @@ class DispatcherEngine:
             )
             if evict_key is not None:
                 self.ctc_packet_history.pop(evict_key, None)
+                self._ctc_change_counts.pop(evict_key, None)
+                for ck_sub in [k for k in self._ctc_last_bits_by_key if k[0] == evict_key]:
+                    self._ctc_last_bits_by_key.pop(ck_sub, None)
+                if hasattr(self, "_ctc_last_int_by_key"):
+                    for ck_sub in [k for k in self._ctc_last_int_by_key if k[0] == evict_key]:
+                        self._ctc_last_int_by_key.pop(ck_sub, None)
+                if hasattr(self, "_ctc_ever_changed_bits"):
+                    for ck_sub in [k for k in self._ctc_ever_changed_bits if str(k[0]).lower() == evict_key]:
+                        self._ctc_ever_changed_bits.pop(ck_sub, None)
 
         # Record CTC payload changes in the unified WIU/CTC timeline and correlate with recent WIU flips
-        bits_sig = entry["bits_hex"] if entry["bits_hex"] else ",".join(tokens)
-        prev_sig = self._ctc_last_bits_by_key.get((cid_key, kc))
         if not hasattr(self, "_ctc_last_int_by_key"):
             self._ctc_last_int_by_key = {}
         if not hasattr(self, "_ctc_ever_changed_bits"):
@@ -8626,13 +9644,19 @@ class DispatcherEngine:
 
         dq = self.wiu_change_history.get(wiu_id)
         if dq is None:
-            dq = deque(maxlen=16)
+            dq = deque(maxlen=35)
             self.wiu_change_history[wiu_id] = dq
             if len(self.wiu_change_history) > 256:
                 pinned_wids = set(getattr(self, "_pinned_research_wiu_ids", ()))
                 evict_k = next((k for k in self.wiu_change_history if k != wiu_id and k not in pinned_wids), None)
                 if evict_k is not None:
                     self.wiu_change_history.pop(evict_k, None)
+                    self._wiu_change_counts.pop(evict_k, None)
+                    self._wiu_last_wave_ts.pop(evict_k, None)
+                    self._wiu_wave_counts.pop(evict_k, None)
+                    self.wiu_ctc_correlations.pop(evict_k, None)
+                    for ek in [k for k in self.wiu_corridor_edges if evict_k in k]:
+                        self.wiu_corridor_edges.pop(ek, None)
 
         if dq and dq[-1].get("bits_bin") == bits_bin and int(dq[-1].get("base_bits", 0)) == base_bits:
             # Identical steady beacon: increment count & last_ts without duplicating row
@@ -8984,48 +10008,49 @@ class DispatcherEngine:
         loc_base = f"{cur_eid} ({cur_lbl})" if cur_lbl else cur_eid
         loc_info = f"{loc_base} [{n_wiu}W/{n_ctc}C{inf_tag}]" if (n_wiu or n_ctc) else f"{loc_base} [Mon]"
 
-        prev_rec = self.train_scroller.trains.get(obs_id, {})
-        rec = dict(prev_rec)
-        if "board_order" not in rec:
-            rec["board_order"] = self.train_scroller._alloc_board_order()
-        rec.update({
-            "train_key": obs_id,
-            "train_name": ot["name"],
-            "assigned_name": ot["name"],
-            "train_source": "Observed",
-            "is_rf_train": False,
-            "is_observed": True,
-            "obs_id": obs_id,
-            "status": "Observed",
-            "speed_mph": None,
-            "speed_str": f"{n_wiu}W/{n_ctc}C" if (n_wiu or n_ctc) else "Watch",
-            "direction": ot["direction"],
-            "start_track_id": ot["start_track_id"],
-            "last_element_id": cur_eid,
-            "current_element_id": cur_eid,
-            "last_location": loc_info,
-            "created_ts": ot.get("created_ts", ts),
-            "updated_ts": ot.get("last_event_ts") or ts,
-            "last_packet_ts": ot.get("last_event_ts") or ts,
-            "time_str": time.strftime("%H:%M:%S", time.localtime(ot.get("last_event_ts") or ts)),
-            "is_dimmed": False,
-            "is_receiving_packets": bool(n_wiu or n_ctc),
-            "packets_received": len(ot.get("events") or []),
-            "observed_wiu_count": n_wiu,
-            "observed_ctc_count": n_ctc,
-            "color_idx": ot.get("color_idx", 0),
-        })
-        rec.setdefault("rssi_dbfs", None)
-        rec.setdefault("rssi_avg", None)
-        rec.setdefault("rssi_delta_db", 0.0)
-        rec.setdefault("rssi_trend", "NONE")
-        rec.setdefault("rssi_trend_label", "---")
-        rec.setdefault("psi", None)
-        rec.setdefault("motion", None)
-        rec.setdefault("marker_light", None)
-        rec.setdefault("light_str", "---")
-        rec.setdefault("rf_protocols", [])
-        self.train_scroller.trains[obs_id] = rec
+        with self.train_scroller._lock:
+            prev_rec = self.train_scroller.trains.get(obs_id, {})
+            rec = dict(prev_rec)
+            if "board_order" not in rec:
+                rec["board_order"] = self.train_scroller._alloc_board_order()
+            rec.update({
+                "train_key": obs_id,
+                "train_name": ot["name"],
+                "assigned_name": ot["name"],
+                "train_source": "Observed",
+                "is_rf_train": False,
+                "is_observed": True,
+                "obs_id": obs_id,
+                "status": "Observed",
+                "speed_mph": None,
+                "speed_str": f"{n_wiu}W/{n_ctc}C" if (n_wiu or n_ctc) else "Watch",
+                "direction": ot["direction"],
+                "start_track_id": ot["start_track_id"],
+                "last_element_id": cur_eid,
+                "current_element_id": cur_eid,
+                "last_location": loc_info,
+                "created_ts": ot.get("created_ts", ts),
+                "updated_ts": ot.get("last_event_ts") or ts,
+                "last_packet_ts": ot.get("last_event_ts") or ts,
+                "time_str": time.strftime("%H:%M:%S", time.localtime(ot.get("last_event_ts") or ts)),
+                "is_dimmed": False,
+                "is_receiving_packets": bool(n_wiu or n_ctc),
+                "packets_received": len(ot.get("events") or []),
+                "observed_wiu_count": n_wiu,
+                "observed_ctc_count": n_ctc,
+                "color_idx": ot.get("color_idx", 0),
+            })
+            rec.setdefault("rssi_dbfs", None)
+            rec.setdefault("rssi_avg", None)
+            rec.setdefault("rssi_delta_db", 0.0)
+            rec.setdefault("rssi_trend", "NONE")
+            rec.setdefault("rssi_trend_label", "---")
+            rec.setdefault("psi", None)
+            rec.setdefault("motion", None)
+            rec.setdefault("marker_light", None)
+            rec.setdefault("light_str", "---")
+            rec.setdefault("rf_protocols", [])
+            self.train_scroller.trains[obs_id] = rec
 
     def add_observed_train(self, name: str, track_id: str, direction: str, now_ts: Optional[float] = None) -> dict:
         """
@@ -12518,11 +13543,16 @@ class DispatcherEngine:
             return cached_exp[1]
 
         scored_corrs = self._score_wiu_ctc_correlations(ref_now=self._wiu_research_last_ts)
-        layout_wids = {
-            int(getattr(el, "radio_id", None) or el.wiu_id)
-            for el in self.elements.values()
-            if (getattr(el, "wiu_id", None) is not None or getattr(el, "radio_id", None) is not None)
-        }
+        layout_wids: Set[int] = set()
+        for el in self.elements.values():
+            w_raw = getattr(el, "radio_id", None)
+            if w_raw is None:
+                w_raw = getattr(el, "wiu_id", None)
+            if w_raw is not None:
+                try:
+                    layout_wids.add(int(w_raw))
+                except (ValueError, TypeError):
+                    pass
         pinned_wids = set(pinned_tuple)
         for ot in (self.observed_trains or {}).values():
             pinned_wids.update((ot.get("discovered_wius") or {}).keys())
@@ -12554,9 +13584,9 @@ class DispatcherEngine:
             dq = hist.get(wid)
             if not dq:
                 continue
-            trans_list = list(dq)[-14:]
+            trans_list = list(dq)[-35:]
             sig_tbl = self._get_signal_table_for_wiu(wid)
-            analysis = self._get_cached_wiu_analysis(wid, dq, 14, sig_tbl)
+            analysis = self._get_cached_wiu_analysis(wid, dq, 35, sig_tbl)
             corrs = scored_corrs.get(wid) or []
             wrec = self.address_table.wius.get(wid, {})
             # Compact railroad signal table (only non-magenta entries) for accurate Viewer probe decoding
@@ -12827,7 +13857,7 @@ class DispatcherEngine:
             el.process_packet(c_pkt, self)
 
     def _export_ctc_packet_history_for_state(self) -> Dict[str, List[dict]]:
-        """Exports compact recent CTC packet history (up to 6 packets per CTC ID) for Viewer CTC Bits panel."""
+        """Exports recent CTC packet change history (up to 35 packets per CTC ID) for Viewer CTC Bits panel."""
         hist = getattr(self, "ctc_packet_history", None)
         if not hist:
             return {}
@@ -12853,7 +13883,7 @@ class DispatcherEngine:
         for cid_key, dq in hist.items():
             if not dq:
                 continue
-            items = list(dq)[-6:]
+            items = list(dq)[-35:]
             cid_raw = str(items[-1].get("ctc_id") or cid_key)
             if any(ctc_id_matches(spec, cid_raw) for spec in must_specs):
                 out[cid_key] = items
@@ -12872,19 +13902,29 @@ class DispatcherEngine:
     # RAM Packet Cache & History Persistence
     # -----------------------------------------------------------------
     def get_layout_wiu_name(self, wiu_id: Any) -> str:
-        """Looks up the WIU name from the loaded layout based on WIU ID."""
+        """Looks up the WIU/Radio name from the loaded layout based on WIU or Radio ID."""
         if wiu_id is None:
             return ""
-        try:
-            wid_int = int(wiu_id)
-        except (ValueError, TypeError):
+        wid_str = str(wiu_id).strip()
+        if not wid_str:
             return ""
+        wid_low = wid_str.lower()
+        try:
+            wid_int = int(wid_str)
+        except (ValueError, TypeError):
+            wid_int = None
 
         raw_data = getattr(self, "raw_layout_data", None)
         if isinstance(raw_data, dict):
             raw_wius = raw_data.get("wius")
             if isinstance(raw_wius, dict):
-                entry = raw_wius.get(str(wid_int)) or raw_wius.get(wid_int)
+                entry = (
+                    (raw_wius.get(str(wid_int)) or raw_wius.get(wid_int))
+                    if wid_int is not None
+                    else None
+                )
+                if entry is None:
+                    entry = raw_wius.get(wid_str) or raw_wius.get(wid_low)
                 if isinstance(entry, str) and entry.strip():
                     return entry.strip()
                 elif isinstance(entry, dict):
@@ -12894,67 +13934,189 @@ class DispatcherEngine:
             elif isinstance(raw_wius, list):
                 for item in raw_wius:
                     if isinstance(item, dict) and "wiu_id" in item:
-                        try:
-                            if int(item["wiu_id"]) == wid_int:
-                                name = item.get("name") or item.get("label") or ""
-                                if str(name).strip():
-                                    return str(name).strip()
-                        except (ValueError, TypeError):
-                            pass
+                        matched = False
+                        if wid_int is not None:
+                            try:
+                                matched = (int(item["wiu_id"]) == wid_int)
+                            except (ValueError, TypeError):
+                                matched = False
+                        if not matched:
+                            matched = (str(item["wiu_id"]).strip().lower() == wid_low)
+                        if matched:
+                            name = item.get("name") or item.get("label") or ""
+                            if str(name).strip():
+                                return str(name).strip()
 
         for el in self.elements.values():
             el_wid = getattr(el, "wiu_id", None)
             if el_wid is None and getattr(el, "elem_type", "") == "base":
                 el_wid = getattr(el, "radio_id", None)
             if el_wid is not None:
-                try:
-                    if int(el_wid) == wid_int:
-                        lbl = getattr(el, "label", "") or getattr(el, "name", "") or ""
-                        if str(lbl).strip():
-                            return str(lbl).strip()
-                except (ValueError, TypeError):
-                    pass
+                matched = False
+                if wid_int is not None:
+                    try:
+                        matched = (int(el_wid) == wid_int)
+                    except (ValueError, TypeError):
+                        matched = False
+                if not matched:
+                    matched = (str(el_wid).strip().lower() == wid_low)
+                if matched:
+                    lbl = getattr(el, "label", "") or getattr(el, "name", "") or ""
+                    if str(lbl).strip():
+                        return str(lbl).strip()
         return ""
 
-    def get_all_layout_wiu_names(self) -> Dict[int, str]:
-        """Returns a dict mapping wiu_id (int) to layout name."""
-        names: Dict[int, str] = {}
+    def get_all_layout_wiu_names(self) -> Dict[Any, str]:
+        """Returns a dict mapping wiu_id (int or trimmed alphanumeric str) to layout name."""
+        names: Dict[Any, str] = {}
         raw_data = getattr(self, "raw_layout_data", None)
         if isinstance(raw_data, dict):
             raw_wius = raw_data.get("wius")
             if isinstance(raw_wius, dict):
                 for k, v in raw_wius.items():
+                    name = v if isinstance(v, str) else (v.get("name") or v.get("label") or "")
+                    name_s = str(name).strip()
+                    if not name_s:
+                        continue
                     try:
                         wid = int(k)
-                        name = v if isinstance(v, str) else (v.get("name") or v.get("label") or "")
-                        if str(name).strip():
-                            names[wid] = str(name).strip()
+                        names[wid] = name_s
                     except (ValueError, TypeError):
-                        pass
+                        ks = str(k).strip()
+                        if ks:
+                            names[ks] = name_s
+                            names[ks.lower()] = name_s
             elif isinstance(raw_wius, list):
                 for item in raw_wius:
                     if isinstance(item, dict) and "wiu_id" in item:
+                        name = item.get("name") or item.get("label") or ""
+                        name_s = str(name).strip()
+                        if not name_s:
+                            continue
                         try:
                             wid = int(item["wiu_id"])
-                            name = item.get("name") or item.get("label") or ""
-                            if str(name).strip():
-                                names[wid] = str(name).strip()
+                            names[wid] = name_s
                         except (ValueError, TypeError):
-                            pass
+                            ks = str(item["wiu_id"]).strip()
+                            if ks:
+                                names[ks] = name_s
+                                names[ks.lower()] = name_s
 
         for el in self.elements.values():
             el_wid = getattr(el, "wiu_id", None)
             if el_wid is None and getattr(el, "elem_type", "") == "base":
                 el_wid = getattr(el, "radio_id", None)
             if el_wid is not None:
+                lbl = getattr(el, "label", "") or getattr(el, "name", "") or ""
+                lbl_s = str(lbl).strip()
+                if not lbl_s:
+                    continue
                 try:
                     wid = int(el_wid)
-                    lbl = getattr(el, "label", "") or getattr(el, "name", "") or ""
-                    if str(lbl).strip() and (wid not in names or not names[wid]):
-                        names[wid] = str(lbl).strip()
+                    if wid not in names or not names[wid]:
+                        names[wid] = lbl_s
                 except (ValueError, TypeError):
-                    pass
+                    ks = str(el_wid).strip()
+                    if ks:
+                        if ks not in names or not names[ks]:
+                            names[ks] = lbl_s
+                        if ks.lower() not in names or not names[ks.lower()]:
+                            names[ks.lower()] = lbl_s
         return names
+
+    def _stage_id_name(self, raw_id: Any, name: Any, kind: str = "", source: str = "engine_live", trigger_flush: bool = True):
+        """Non-blocking RAM staging for new/changed ID -> Name pairs (zero I/O on packet hot path)."""
+        if _id_name_db is None or getattr(self, "_id_name_db", None) is None:
+            return
+        k, disp = _id_name_db.normalize_id_keys(raw_id)
+        nm = str(name or "").strip()
+        if not k or not nm or nm.lower() == k or nm.lower() == disp.lower():
+            return
+        prio = int(_id_name_db.SOURCE_PRIORITY.get(source, 10))
+        prev = self._id_name_seen.get(k)
+        if prev is not None and prev[0] == nm and prev[1] >= prio:
+            return
+        with self._id_name_lock:
+            prev_l = self._id_name_seen.get(k)
+            if prev_l is not None and (prev_l[1] > prio or (prev_l[0] == nm and prev_l[1] == prio)):
+                return
+            self._id_name_seen[k] = (nm, prio)
+            self._id_name_pending[k] = (k, nm, kind, source)
+            should_flush = trigger_flush and ((time.monotonic() - self._id_name_last_flush_mono) >= self._id_name_flush_interval_sec)
+        if should_flush:
+            self._flush_id_names_async(sync=False)
+
+    def _stage_layout_id_names(self):
+        """Stages all ID->Name pairs from the currently loaded layout and flushes in background."""
+        if _id_name_db is None or getattr(self, "_id_name_db", None) is None:
+            return
+        for raw_id, nm in self.get_all_layout_wiu_names().items():
+            self._stage_id_name(raw_id, nm, kind="wiu", source="layout", trigger_flush=False)
+        for el in self.elements.values():
+            lbl = str(getattr(el, "label", "") or getattr(el, "name", "") or "").strip()
+            if not lbl:
+                continue
+            et = str(getattr(el, "elem_type", "") or "").strip().lower()
+            if et == "base" and getattr(el, "radio_id", None) is not None:
+                self._stage_id_name(el.radio_id, lbl, kind="base", source="layout", trigger_flush=False)
+            if getattr(el, "ctc_id", ""):
+                self._stage_id_name(el.ctc_id, lbl, kind="ctc", source="layout", trigger_flush=False)
+        self._flush_id_names_async(sync=False)
+
+    def _flush_id_names_async(self, sync: bool = False):
+        """Flushes staged new/changed ID -> Name entries to SQLite WAL DB off the ingest thread."""
+        db = getattr(self, "_id_name_db", None)
+        if db is None:
+            return
+        with self._id_name_lock:
+            if not self._id_name_pending:
+                return
+            if not sync:
+                th = getattr(self, "_id_name_flush_thread", None)
+                if th is not None and th.is_alive():
+                    return
+                batch = list(self._id_name_pending.values())
+                self._id_name_pending.clear()
+                self._id_name_last_flush_mono = time.monotonic()
+
+                def _bg_worker():
+                    try:
+                        db.upsert_many(batch)
+                    except Exception:
+                        pass
+
+                t = threading.Thread(target=_bg_worker, daemon=True, name="EngineIdNameFlush")
+                self._id_name_flush_thread = t
+                t.start()
+                return
+            batch = list(self._id_name_pending.values())
+            self._id_name_pending.clear()
+            self._id_name_last_flush_mono = time.monotonic()
+        try:
+            db.upsert_many(batch)
+        except Exception:
+            pass
+
+    def get_known_id_names_map(self) -> Dict[str, str]:
+        """Returns consolidated normalized ID -> Name map for remote Viewer/Chroma one-shot sync."""
+        out: Dict[str, str] = {}
+        db = getattr(self, "_id_name_db", None)
+        if db is not None:
+            try:
+                loaded, _ = db.load_all_names()
+                out.update(loaded)
+            except Exception:
+                pass
+        if _id_name_db is not None:
+            with self._id_name_lock:
+                for k, (nm, _prio) in self._id_name_seen.items():
+                    if k and nm:
+                        out[k] = nm
+            for raw_id, nm in self.get_all_layout_wiu_names().items():
+                k, _ = _id_name_db.normalize_id_keys(raw_id)
+                if k and nm and nm.lower() != k:
+                    out[k] = nm
+        return out
 
     # -----------------------------------------------------------------
     # WIU Metadata Tracking & Synchronization Helpers
@@ -13052,8 +14214,10 @@ class DispatcherEngine:
         new_ctcs = self._extract_ctc_list(ctc_addresses)
         in_has_ctc = bool(has_ctc) or bool(new_ctcs)
         now = time.time()
+        now_m = time.monotonic()
 
         with self._wiu_sync_lock:
+            self._tracked_wiu_mono[wid] = now_m
             rec = self._tracked_wius.get(wid)
             if rec is None:
                 self._tracked_wius[wid] = {
@@ -13065,6 +14229,8 @@ class DispatcherEngine:
                 }
                 self._dirty_wiu_ids.add(wid)
                 self._wiu_last_report_ts[wid] = now
+                if norm_name:
+                    self._stage_id_name(wid, norm_name, kind="wiu", source="engine_live")
                 return
 
             changed = False
@@ -13092,6 +14258,8 @@ class DispatcherEngine:
             if changed or (refresh_on_seen and (now - self._wiu_last_report_ts.get(wid, 0.0)) >= mark_refresh_interval):
                 self._dirty_wiu_ids.add(wid)
                 self._wiu_last_report_ts[wid] = now
+        if norm_name:
+            self._stage_id_name(wid, norm_name, kind="wiu", source="engine_live")
 
     def _refresh_wius_from_layout(self):
         raw_data = getattr(self, "raw_layout_data", None)
@@ -13169,6 +14337,193 @@ class DispatcherEngine:
                 nwid = self._normalize_wiu_id_str(wid)
                 if nwid and nwid in self._tracked_wius:
                     self._dirty_wiu_ids.add(nwid)
+
+    @staticmethod
+    def _prune_dict_by_age_and_cap(
+        data_dict: dict,
+        mono_dict: Dict[Any, float],
+        now_m: float,
+        max_age: float,
+        max_entries: int,
+        protected: Optional[set] = None,
+        key_fn: Optional[Any] = None,
+        persist_fn: Optional[Any] = None,
+    ) -> int:
+        if not data_dict:
+            return 0
+        prot = protected or ()
+
+        def _is_kept(k, v):
+            pk = key_fn(k) if key_fn is not None else k
+            if pk in prot:
+                return True
+            if persist_fn is not None and persist_fn(k, v):
+                return True
+            return False
+
+        removed = 0
+        if max_age > 0.0:
+            stale = []
+            for k, v in data_dict.items():
+                if _is_kept(k, v):
+                    continue
+                if (now_m - float(mono_dict.get(k, now_m))) >= max_age:
+                    stale.append(k)
+            for k in stale:
+                data_dict.pop(k, None)
+                mono_dict.pop(k, None)
+                removed += 1
+        if max_entries > 0 and len(data_dict) > max_entries:
+            evictable = [k for k, v in data_dict.items() if not _is_kept(k, v)]
+            excess = len(data_dict) - max_entries
+            if evictable and excess > 0:
+                evictable.sort(key=lambda k: float(mono_dict.get(k, 0.0)))
+                for k in evictable[:excess]:
+                    data_dict.pop(k, None)
+                    mono_dict.pop(k, None)
+                    removed += 1
+        return removed
+
+    def _sync_address_table_layout_protections(self) -> Tuple[set, set, set, set, Tuple[str, ...]]:
+        """Collects layout wayside WIU/CTC identifiers and caches them on AddressTable."""
+        prot_wiu_ints: set = set()
+        prot_wiu_strs: set = set()
+        prot_ctc_lowers: set = set()
+        prot_ctc_raws: set = set()
+        for el in self.elements.values():
+            for wid_attr in ("wiu_id", "radio_id", "radioid"):
+                w_val = getattr(el, wid_attr, None)
+                if w_val is not None:
+                    try:
+                        wi = int(w_val)
+                        prot_wiu_ints.add(wi)
+                        prot_wiu_strs.add(str(wi))
+                    except (ValueError, TypeError):
+                        ws = str(w_val).strip()
+                        if ws:
+                            prot_wiu_strs.add(ws)
+                            prot_wiu_strs.add(ws.lower())
+            c_val = str(getattr(el, "ctc_id", "") or "").strip()
+            if c_val:
+                prot_ctc_raws.add(c_val)
+                prot_ctc_lowers.add(c_val.lower())
+
+        prot_ctc_specs = tuple(prot_ctc_raws)
+        if hasattr(self, "address_table") and self.address_table is not None:
+            self.address_table.layout_wiu_ids = set(prot_wiu_ints)
+            self.address_table.layout_ctc_specs = prot_ctc_specs
+        return prot_wiu_ints, prot_wiu_strs, prot_ctc_lowers, prot_ctc_raws, prot_ctc_specs
+
+    def prune_stale_caches(self, now_mono: Optional[float] = None, force: bool = False) -> int:
+        """Periodically expires aged dynamic WIU/CTC entries while keeping wayside switches, tracks, and signals."""
+        cur_m = float(now_mono if now_mono is not None else time.monotonic())
+        max_cap = max(16, int(getattr(self, "address_table_max_entries", 512) or 512))
+        over_cap = (
+            len(self.address_table.wius) > max_cap
+            or len(self.last_packets_by_wiu) > max_cap
+            or len(self.last_packets_by_ctc) > max_cap
+            or len(self.last_packets_by_ctc_kc) > max_cap * 2
+            or len(self._tracked_wius) > max_cap
+        )
+        if not force and not over_cap and (cur_m - float(getattr(self, "_last_cache_prune_mono", 0.0))) < 15.0:
+            return 0
+        self._last_cache_prune_mono = cur_m
+
+        prot_wiu_ints, prot_wiu_strs, prot_ctc_lowers, prot_ctc_raws, prot_ctc_specs = (
+            self._sync_address_table_layout_protections()
+        )
+
+        def _is_wayside_wiu_pkt(wid, pkt):
+            return AddressTable._is_wayside_wiu_packet(wid, pkt) if isinstance(pkt, dict) else False
+
+        def _is_wayside_ctc_entry(ckey, pkt):
+            cid_s = ckey[0] if isinstance(ckey, tuple) else ckey
+            if isinstance(pkt, dict) and AddressTable._is_wayside_ctc_packet(str(cid_s), pkt):
+                return True
+            if prot_ctc_specs:
+                return any(ctc_id_matches(sp, str(cid_s)) for sp in prot_ctc_specs)
+            return False
+
+        def _is_wayside_tracked_wiu(wid_s, rec):
+            if isinstance(rec, dict) and rec.get("has_ctc"):
+                return True
+            try:
+                return int(wid_s) > 0xFFFFFF
+            except (ValueError, TypeError):
+                return False
+
+        removed = 0
+        at_prot = prot_wiu_ints | prot_wiu_strs | prot_ctc_raws
+        removed += self.address_table.prune_stale(
+            now_mono=cur_m,
+            protected_keys=at_prot,
+            force=force,
+            protected_ctc_specs=prot_ctc_specs,
+        )
+
+        max_age = float(getattr(self, "wiu_expire_sec", 1800.0) or 0.0)
+        removed += self._prune_dict_by_age_and_cap(
+            self.last_packets_by_wiu,
+            self._wiu_pkt_mono,
+            cur_m,
+            max_age,
+            max_cap,
+            protected=prot_wiu_ints,
+            persist_fn=_is_wayside_wiu_pkt,
+        )
+        removed += self._prune_dict_by_age_and_cap(
+            self.last_packets_by_ctc,
+            self._ctc_pkt_mono,
+            cur_m,
+            max_age,
+            max_cap,
+            protected=prot_ctc_lowers,
+            persist_fn=_is_wayside_ctc_entry,
+        )
+        removed += self._prune_dict_by_age_and_cap(
+            self.last_packets_by_ctc_kc,
+            self._ctc_kc_pkt_mono,
+            cur_m,
+            max_age,
+            max_cap * 2,
+            protected=prot_ctc_lowers,
+            key_fn=lambda k: k[0],
+            persist_fn=_is_wayside_ctc_entry,
+        )
+
+        with self._wiu_sync_lock:
+            n_before = len(self._tracked_wius)
+            self._prune_dict_by_age_and_cap(
+                self._tracked_wius,
+                self._tracked_wiu_mono,
+                cur_m,
+                max_age,
+                max_cap,
+                protected=prot_wiu_strs,
+                persist_fn=_is_wayside_tracked_wiu,
+            )
+            removed += max(0, n_before - len(self._tracked_wius))
+            for stale_id in [k for k in self._wiu_last_report_ts if k not in self._tracked_wius]:
+                self._wiu_last_report_ts.pop(stale_id, None)
+            self._dirty_wiu_ids.intersection_update(self._tracked_wius.keys())
+
+        # Trim auxiliary lookup caches if they grew unexpectedly
+        for aux_d in (
+            self._wiu_change_counts,
+            self._wiu_last_wave_ts,
+            self._wiu_wave_counts,
+            self.wiu_ctc_correlations,
+            self.wiu_corridor_edges,
+            self._ctc_change_counts,
+            self._ctc_last_bits_by_key,
+            getattr(self, "_ctc_last_int_by_key", None),
+            getattr(self, "_ctc_ever_changed_bits", None),
+        ):
+            if isinstance(aux_d, dict) and len(aux_d) > max_cap:
+                drop_n = len(aux_d) - max_cap
+                for dk in list(aux_d.keys())[:drop_n]:
+                    aux_d.pop(dk, None)
+        return removed
 
     def set_dedup_ttl(self, ttl: float):
         """Update duplicate packet deduplication expiration TTL in seconds."""
@@ -13272,6 +14627,7 @@ class DispatcherEngine:
 
     def _invalidate_dispatch_index(self):
         self._dispatch_index = None
+        self._jump_cache_ver = None
 
     def _get_dispatch_index(self) -> dict:
         ver = (int(getattr(self, "_layout_bindings_ver", 0)), len(self.elements))
@@ -13282,9 +14638,18 @@ class DispatcherEngine:
         by_wiu: Dict[Any, List[BaseElement]] = {}
         crossing_els: List[BaseElement] = []
         base_dt_els: List[BaseElement] = []
+        tracks_els: List[BaseElement] = []
+        track_turnouts_els: List[BaseElement] = []
+        signals_els: List[BaseElement] = []
         ctc_rules_els: List[BaseElement] = []
+        ctc_no_id_rules_els: List[BaseElement] = []
         ctc_any_els: List[BaseElement] = []
+        by_ctc_spec: Dict[str, List[BaseElement]] = {}
         by_id_lower: Dict[str, List[BaseElement]] = {}
+        dynamic_sig_els: List[Tuple[str, BaseElement, int]] = []
+        rssi_els: List[Tuple[int, BaseElement]] = []
+        static_wiu_ids: Set[int] = set()
+        static_ctc_specs: List[str] = []
 
         def _add_wiu(key_raw: Any, elem: BaseElement):
             nk = self._norm_dispatch_id(key_raw)
@@ -13296,39 +14661,187 @@ class DispatcherEngine:
             elif elem not in bucket:
                 bucket.append(elem)
 
-        for el in self.elements.values():
+        sorted_ids = getattr(self, "_sorted_element_ids", None)
+        if sorted_ids is None or len(sorted_ids) != len(self.elements):
+            self._sorted_element_ids = sorted(self.elements.keys())
+            sorted_ids = self._sorted_element_ids
+
+        for eid in sorted_ids:
+            el = self.elements[eid]
             et = getattr(el, "elem_type", "")
             if et == "crossing":
                 crossing_els.append(el)
             if et in ("base", "ptc_datetime", "date_time", "datetime"):
                 base_dt_els.append(el)
 
+            if isinstance(el, TrackSegment):
+                dynamic_sig_els.append((eid, el, 0))
+                tracks_els.append(el)
+                track_turnouts_els.append(el)
+            elif isinstance(el, Turnout):
+                dynamic_sig_els.append((eid, el, 1))
+                track_turnouts_els.append(el)
+            elif isinstance(el, Signal):
+                dynamic_sig_els.append((eid, el, 2))
+                signals_els.append(el)
+            elif isinstance(el, Crossing):
+                dynamic_sig_els.append((eid, el, 3))
+            elif isinstance(el, BaseRadio):
+                dynamic_sig_els.append((eid, el, 4))
+            elif isinstance(el, PTCDateTime):
+                dynamic_sig_els.append((eid, el, 5))
+
             has_ctc_rules = bool(getattr(el, "ctc_rules", ""))
-            has_ctc_id = bool(str(getattr(el, "ctc_id", "") or "").strip())
+            ctc_str = str(getattr(el, "ctc_id", "") or "").strip()
+            has_ctc_id = bool(ctc_str)
             if has_ctc_rules:
                 ctc_rules_els.append(el)
+                if not has_ctc_id:
+                    ctc_no_id_rules_els.append(el)
             if has_ctc_rules or has_ctc_id:
                 ctc_any_els.append(el)
+            if has_ctc_id:
+                static_ctc_specs.append(ctc_str)
+                by_ctc_spec.setdefault(ctc_str, []).append(el)
 
             eid_low = str(getattr(el, "id", "") or "").strip().lower()
             if eid_low:
                 by_id_lower.setdefault(eid_low, []).append(el)
 
-            _add_wiu(getattr(el, "wiu_id", None), el)
-            _add_wiu(getattr(el, "radio_id", None), el)
+            wid_raw = getattr(el, "wiu_id", None)
+            rid_raw = getattr(el, "radio_id", None)
+            _add_wiu(wid_raw, el)
+            _add_wiu(rid_raw, el)
             _add_wiu(getattr(el, "radioid", None), el)
+
+            at_wid = wid_raw if wid_raw is not None else rid_raw
+            if at_wid is not None:
+                try:
+                    at_wid_int = int(at_wid)
+                    static_wiu_ids.add(at_wid_int)
+                    rssi_els.append((at_wid_int, el))
+                except (ValueError, TypeError):
+                    at_wid_str = str(at_wid).strip()
+                    if at_wid_str:
+                        static_wiu_ids.add(at_wid_str)
+                        static_wiu_ids.add(at_wid_str.lower())
+                        rssi_els.append((at_wid_str, el))
+
+        # Precompile per-distinct-ctc_id matchers so CTC packet lookup caches in O(1)
+        ctc_matchers: List[Tuple[Tuple[str, ...], Tuple[str, ...], Tuple[Any, ...], Tuple[BaseElement, ...]]] = []
+        for spec_str, spec_els in by_ctc_spec.items():
+            lit_lows: List[str] = []
+            digit_nos: List[str] = []
+            regexes: List[Any] = []
+            for tok in split_ctc_id_specs(spec_str):
+                pat = _extract_ctc_regex_pattern(tok)
+                if pat is not None:
+                    rx = _compile_ctc_regex(pat)
+                    if rx is not None:
+                        regexes.append(rx)
+                else:
+                    tl = tok.lower()
+                    if tl:
+                        lit_lows.append(tl)
+                        if tl.isdigit():
+                            digit_nos.append(tl.lstrip("0"))
+            ctc_matchers.append((tuple(lit_lows), tuple(digit_nos), tuple(regexes), tuple(spec_els)))
+
+        # Build inverted token index for ctc_rules elements so non-CTC packets skip
+        # O(N_ctc) scans and dispatch in O(len(active_tokens))
+        ctc_by_token: Dict[str, List[BaseElement]] = {}
+        ctc_fallback_rules: List[BaseElement] = []
+        for el in ctc_rules_els:
+            rstr = str(getattr(el, "ctc_rules", "") or "").strip()
+            if not rstr:
+                continue
+            try:
+                p_prog, o_prog = _compile_ctc_rule_bundle(rstr, 128, None)
+            except Exception:
+                p_prog, o_prog = None, None
+            triggers: Optional[Set[str]] = set()
+            if p_prog is None and o_prog is None:
+                triggers = None
+            else:
+                for sub_prog in (p_prog, o_prog):
+                    if sub_prog is None:
+                        continue
+                    sub_trigs = _collect_ctc_required_tokens(sub_prog[0])
+                    if sub_trigs is None:
+                        triggers = None
+                        break
+                    triggers.update(sub_trigs)
+            if triggers is None:
+                ctc_fallback_rules.append(el)
+            else:
+                for trig in triggers:
+                    if trig:
+                        ctc_by_token.setdefault(trig, []).append(el)
 
         idx = {
             "ver": ver,
             "by_wiu": by_wiu,
             "crossing": crossing_els,
             "base_dt": base_dt_els,
+            "tracks": tracks_els,
+            "track_turnouts": track_turnouts_els,
+            "signals": signals_els,
             "ctc_rules": ctc_rules_els,
+            "ctc_no_id_rules": ctc_no_id_rules_els,
             "ctc_any": ctc_any_els,
+            "ctc_matchers": ctc_matchers,
+            "ctc_lookup_cache": {},
+            "ctc_by_token": ctc_by_token,
+            "ctc_fallback_rules": ctc_fallback_rules,
             "by_id_lower": by_id_lower,
+            "dynamic_sig_els": dynamic_sig_els,
+            "rssi_els": rssi_els,
+            "static_wiu_ids": static_wiu_ids,
+            "static_ctc_specs": static_ctc_specs,
+            "static_wiu_names": self.get_all_layout_wiu_names(),
         }
         self._dispatch_index = idx
         return idx
+
+    @staticmethod
+    def _lookup_ctc_for_pid(idx: dict, pid: str) -> Tuple[BaseElement, ...]:
+        """Returns cached tuple of elements matching a packet CTC/MCP ID string."""
+        cache = idx["ctc_lookup_cache"]
+        cached = cache.get(pid)
+        if cached is not None:
+            return cached
+        if len(cache) >= 4096:
+            cache.clear()
+        pkt_low = pid.lower()
+        pkt_is_digit = pkt_low.isdigit()
+        pkt_no0 = pkt_low.lstrip("0") if pkt_is_digit else ""
+        matched: List[BaseElement] = []
+        seen_ids: Set[int] = set()
+        for lit_lows, digit_nos, regexes, spec_els in idx["ctc_matchers"]:
+            hit = False
+            for tl in lit_lows:
+                if tl in pkt_low:
+                    hit = True
+                    break
+            if not hit and pkt_is_digit and digit_nos:
+                for dn in digit_nos:
+                    if dn == pkt_no0:
+                        hit = True
+                        break
+            if not hit and regexes:
+                for rx in regexes:
+                    if rx.search(pid) is not None:
+                        hit = True
+                        break
+            if hit:
+                for el in spec_els:
+                    oid = id(el)
+                    if oid not in seen_ids:
+                        seen_ids.add(oid)
+                        matched.append(el)
+        res = tuple(matched)
+        cache[pid] = res
+        return res
 
     def _dispatch_packet_to_elements(self, pkt: dict, catch_exceptions: bool = False):
         """Indexed O(1) packet dispatch across layout elements preserving exact match rules."""
@@ -13346,6 +14859,13 @@ class DispatcherEngine:
 
         node_id = pkt.get("_node_id_")
         pkt_ctc = pkt.get("_ctc_id_") or pkt.get("ctc_id")
+        pkt_mcp = pkt.get("mcp_addr")
+        pkt_ctc_ids: List[str] = []
+        for raw_cid in (pkt.get("_ctc_id_"), pkt.get("ctc_id"), pkt_mcp):
+            if raw_cid is not None:
+                s_cid = str(raw_cid).strip()
+                if s_cid and s_cid not in pkt_ctc_ids:
+                    pkt_ctc_ids.append(s_cid)
         has_pkt_ctc = bool(pkt_ctc or pkt.get("_ctc_rules_") is not None)
 
         src_id = pkt.get("_src_Id_")
@@ -13370,8 +14890,6 @@ class DispatcherEngine:
         wiu_hits = by_wiu.get(self._norm_dispatch_id(node_id)) if node_id is not None else None
         src_hits = by_wiu.get(self._norm_dispatch_id(src_id)) if src_id is not None else None
         base_dt = idx["base_dt"]
-        extra_ctc = idx["ctc_any"] if has_pkt_ctc else idx["ctc_rules"]
-        id_hits = idx["by_id_lower"].get(str(pkt_ctc).strip().lower()) if (has_pkt_ctc and pkt_ctc) else None
 
         # Fast path when only one small bucket applies (most PTC WIU beacons)
         non_empty = []
@@ -13381,33 +14899,59 @@ class DispatcherEngine:
             non_empty.append(src_hits)
         if base_dt:
             non_empty.append(base_dt)
-        if extra_ctc:
-            non_empty.append(extra_ctc)
-        if id_hits:
-            non_empty.append(id_hits)
 
-        if not non_empty:
-            return
-        if len(non_empty) == 1:
-            targets = non_empty[0]
-        else:
-            seen = set()
-            targets = []
-            for bucket in non_empty:
-                for el in bucket:
-                    eid = id(el)
-                    if eid not in seen:
-                        seen.add(eid)
-                        targets.append(el)
+        prev_tls = getattr(_CTC_PKT_TLS, "entry", None)
+        _CTC_PKT_TLS.entry = [pkt, None, None]
+        try:
+            if pkt_ctc_ids:
+                for pid in pkt_ctc_ids:
+                    c_hits = self._lookup_ctc_for_pid(idx, pid)
+                    if c_hits:
+                        non_empty.append(c_hits)
+                if idx["ctc_no_id_rules"]:
+                    non_empty.append(idx["ctc_no_id_rules"])
+                if has_pkt_ctc and pkt_ctc:
+                    id_hits = idx["by_id_lower"].get(str(pkt_ctc).strip().lower())
+                    if id_hits:
+                        non_empty.append(id_hits)
+            elif idx["ctc_rules"]:
+                ctc_int_val, _ = BaseElement._extract_ctc_rules_int_and_width(pkt)
+                if ctc_int_val is None:
+                    fb_rules = idx.get("ctc_fallback_rules")
+                    if fb_rules:
+                        non_empty.append(fb_rules)
+                    ctc_tok_map = idx.get("ctc_by_token")
+                    if ctc_tok_map:
+                        active_toks = BaseElement._extract_ctc_tokens(pkt)
+                        for tok in active_toks:
+                            t_hits = ctc_tok_map.get(tok)
+                            if t_hits:
+                                non_empty.append(t_hits)
 
-        for el in targets:
-            if catch_exceptions:
-                try:
-                    el.process_packet(pkt, self)
-                except Exception:
-                    pass
+            if not non_empty:
+                return
+            if len(non_empty) == 1:
+                targets = non_empty[0]
             else:
-                el.process_packet(pkt, self)
+                seen = set()
+                targets = []
+                for bucket in non_empty:
+                    for el in bucket:
+                        eid = id(el)
+                        if eid not in seen:
+                            seen.add(eid)
+                            targets.append(el)
+
+            for el in targets:
+                if catch_exceptions:
+                    try:
+                        el.process_packet(pkt, self)
+                    except Exception:
+                        pass
+                else:
+                    el.process_packet(pkt, self)
+        finally:
+            _CTC_PKT_TLS.entry = prev_tls
 
     def apply_cached_packets(self):
         """Replay cached packets to populate last WIU packets, address table, scroller, elements, and system logic."""
@@ -13624,6 +15168,8 @@ class DispatcherEngine:
             if not hasattr(self, "saved_packets_files") or not isinstance(self.saved_packets_files, list):
                 self.saved_packets_files = []
             self.saved_packets_files.append(filepath)
+            if len(self.saved_packets_files) > 250:
+                del self.saved_packets_files[:-250]
             return filepath
         except Exception as exc:
             self._engine_log("WARN", f"Failed saving packet with _save_ to {filepath}: {exc}")
@@ -13643,6 +15189,10 @@ class DispatcherEngine:
 
     def stop_layout_server(self):
         self._server_running = False
+        box = getattr(self, "_server_state_box", None)
+        if isinstance(box, list) and len(box) >= 2:
+            box[0] = False
+            box[1] = None
         with self._tcp_stream_lock:
             for s in self._tcp_stream_clients:
                 try:
@@ -13674,6 +15224,11 @@ class DispatcherEngine:
     def shutdown(self):
         """Gracefully stop engine services and persist packet cache to layout's temporary storage."""
         self._running = False
+        if hasattr(self, "_flush_id_names_async"):
+            try:
+                self._flush_id_names_async(sync=True)
+            except Exception:
+                pass
         if getattr(self, "save_packet_cache_enabled", True):
             self.save_packet_cache_to_temp()
         cb = getattr(self, "_atexit_cb", None)
@@ -13692,41 +15247,93 @@ class DispatcherEngine:
     stop = shutdown
     close = shutdown
 
+    def _get_inference_debug_payload(self) -> dict:
+        if not getattr(self, "enable_why", False):
+            return {"enabled": False, "seq": 0, "audit": [], "masts": {}, "tentative": []}
+        ts_obj = getattr(self, "train_scroller", None)
+        if ts_obj is None:
+            return {"enabled": True, "seq": 0, "audit": [], "masts": {}, "tentative": []}
+        seq = int(getattr(ts_obj, "_inference_seq", 0) or 0)
+        trains_snap = ts_obj.get_trains_snapshot() if hasattr(ts_obj, "get_trains_snapshot") else {}
+        tent_key = tuple(
+            (
+                r.get("train_key"),
+                r.get("status"),
+                r.get("current_signal_id"),
+                r.get("current_element_id"),
+                r.get("expected_signal_id"),
+                bool(r.get("is_dimmed", False)),
+            )
+            for r in trains_snap.values()
+            if not r.get("is_rf_train") and not r.get("is_observed") and r.get("status") in ("Potential", "Inferred", "Confirmed")
+        )
+        cache_key = (seq, tent_key)
+        cached = getattr(self, "_cached_inf_debug_payload", None)
+        if isinstance(cached, tuple) and cached[0] == cache_key:
+            return cached[1]
+        tent_list = [
+            {
+                "train_key": r.get("train_key", ""),
+                "status": r.get("status", ""),
+                "direction": r.get("direction", ""),
+                "current_signal_id": r.get("current_signal_id", ""),
+                "current_element_id": r.get("current_element_id", ""),
+                "expected_signal_id": r.get("expected_signal_id"),
+                "downstream_signals": list(r.get("downstream_signals") or ())[:4],
+                "skipped_signals": list(r.get("_skipped_signals") or ())[:4],
+                "is_dimmed": bool(r.get("is_dimmed", False)),
+                "speed_mph": r.get("speed_mph"),
+                "last_drop_reason": str(r.get("_last_drop_reason", "") or ""),
+            }
+            for r in trains_snap.values()
+            if not r.get("is_rf_train") and not r.get("is_observed") and r.get("status") in ("Potential", "Inferred", "Confirmed")
+        ]
+        masts_out = {}
+        for msid, mrec in (getattr(ts_obj, "mast_diagnostics", None) or {}).items():
+            masts_out[msid] = {
+                "last_ts": mrec.get("last_ts"),
+                "last_time_str": mrec.get("last_time_str", ""),
+                "outcome": mrec.get("outcome", ""),
+                "reason_code": mrec.get("reason_code", ""),
+                "summary": mrec.get("summary", ""),
+                "train_key": mrec.get("train_key", ""),
+                "history": [dict(h) for h in (mrec.get("history") or ())[-4:]],
+            }
+        payload = {
+            "enabled": True,
+            "seq": seq,
+            "audit": ts_obj.get_inference_audit_snapshot(limit=50) if hasattr(ts_obj, "get_inference_audit_snapshot") else [],
+            "masts": masts_out,
+            "tentative": tent_list,
+        }
+        self._cached_inf_debug_payload = (cache_key, payload)
+        return payload
+
     def get_render_state(self) -> dict:
         self._sync_system_panels_from_elements()
         now_ts = time.time()
         addr_table_state = None
         if getattr(self, "address_table_enabled", False):
-            wiu_ids = set()
+            idx = self._get_dispatch_index()
             element_avg_rssi = {}
-            layout_ctc_specs = []
-            for el in self.elements.values():
-                wid = getattr(el, "wiu_id", None)
-                if wid is None:
-                    wid = getattr(el, "radio_id", None)
-                if wid is not None:
-                    try:
-                        wid_int = int(wid)
-                        wiu_ids.add(wid_int)
-                        avg_r = getattr(el, "rssi_avg", None)
-                        if avg_r is not None:
-                            element_avg_rssi[wid_int] = avg_r
-                    except (ValueError, TypeError):
-                        pass
-                ctc_s = getattr(el, "ctc_id", None)
-                if ctc_s:
-                    ctc_str = str(ctc_s).strip()
-                    if ctc_str:
-                        layout_ctc_specs.append(ctc_str)
+            for wid_key, el in idx["rssi_els"]:
+                avg_r = getattr(el, "rssi_avg", None)
+                if avg_r is not None:
+                    element_avg_rssi[wid_key] = avg_r
             addr_table_state = self.address_table.to_state_dict(
-                wiu_ids,
+                idx["static_wiu_ids"],
                 self.rrdata,
-                layout_wiu_names=self.get_all_layout_wiu_names(),
+                layout_wiu_names=idx["static_wiu_names"],
                 element_avg_rssi=element_avg_rssi,
-                layout_ctc_specs=layout_ctc_specs,
+                layout_ctc_specs=idx["static_ctc_specs"],
             )
 
         res_mode = bool(getattr(self, "research_mode", False))
+        _has_sl = hasattr(self, "special_loco_tracker")
+        _sl_enabled = bool(_has_sl and self.special_loco_tracker.enabled)
+        _sl_panel_on = bool(_has_sl and getattr(self, "special_locos_panel_enabled", False))
+        _sl_state = self.special_loco_tracker.to_state_dict(now=now_ts) if (_sl_enabled or _sl_panel_on) else None
+        _sl_panel_state = (dict(_sl_state) if (_sl_enabled and _sl_state is not None) else _sl_state) if _sl_panel_on else None
         return {
             "version": self.version,
             "_layout_epoch": max(0, int(getattr(self, "_layout_bindings_ver", 0) or 0)) & 0xFFFFFFFF,
@@ -13752,10 +15359,13 @@ class DispatcherEngine:
             "train_scroller": self.train_scroller.to_state_dict(now=now_ts) if getattr(self, "train_scroller_enabled", False) else None,
             "chat": self.chat_panel.to_state_dict(active_identity=self.get_active_chat_identity()) if (getattr(self, "chat_enabled", False) or len(self.chat_panel.messages) > 0) else None,
             "emp_panel": self.emp_panel.to_state_dict(now=now_ts) if getattr(self, "emp_panel_enabled", False) else None,
+            "special_locos": _sl_state if _sl_enabled else None,
+            "special_locos_panel": _sl_panel_state,
             "chat_identity": self.get_active_chat_identity(),
             "research_mode": res_mode,
             "ctc_packet_history": self._export_ctc_packet_history_for_state() if res_mode else {},
             "wiu_research": self._export_wiu_research_for_state() if res_mode else {},
+            "inference_debug": self._get_inference_debug_payload(),
         }
 
     @staticmethod
@@ -13798,17 +15408,16 @@ class DispatcherEngine:
         tail: Dict[str, Any] = {}
         prev_elems = prev_state.get("elements") or {}
         cur_elems = state.get("elements") or {}
-        if prev_elems != cur_elems:
-            del_eids = [eid for eid in prev_elems if eid not in cur_elems]
-            set_elems = {
-                eid: val
-                for eid, val in cur_elems.items()
-                if eid not in prev_elems or prev_elems[eid] != val
-            }
-            if del_eids:
-                tail["elements_del"] = del_eids
-            if set_elems:
-                tail["elements_set"] = set_elems
+        del_eids = [eid for eid in prev_elems if eid not in cur_elems]
+        set_elems = {
+            eid: val
+            for eid, val in cur_elems.items()
+            if eid not in prev_elems or prev_elems[eid] != val
+        }
+        if del_eids:
+            tail["elements_del"] = del_eids
+        if set_elems:
+            tail["elements_set"] = set_elems
 
         del_keys = [
             k for k in prev_state

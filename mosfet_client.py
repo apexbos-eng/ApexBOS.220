@@ -856,13 +856,13 @@ class BancClient:
         enc_data = await reader.readexactly(frame_len)
         return self.fernet.decrypt(enc_data).decode('utf-8')
 
-    async def _write_frame(self, writer, data_str):
+    async def _write_frame(self, writer, data_str, timeout: float = 10.0):
         """Encrypts and writes a string with a 4-byte length prefix."""
         if not self.fernet:
             raise ValueError("BancClient encryption_key is missing or invalid (expected 44-character Fernet key)")
         enc_data = self.fernet.encrypt(data_str.encode('utf-8'))
         writer.write(struct.pack(">I", len(enc_data)) + enc_data)
-        await writer.drain()
+        await asyncio.wait_for(writer.drain(), timeout=timeout)
 
     async def get_packets(
         self,
@@ -907,7 +907,7 @@ class BancClient:
                 header_str += f":{float(since_ts):.3f}{geo_suffix}"
             elif geo_suffix:
                 header_str += f":0{geo_suffix}"
-            await self._write_frame(writer, header_str)
+            await self._write_frame(writer, header_str, timeout=timeout)
 
             # 2. Wait for the encrypted payload response
             payload = await asyncio.wait_for(self._read_frame(reader), timeout=timeout)
@@ -946,7 +946,7 @@ class BancClient:
         finally:
             try:
                 writer.close()
-                await writer.wait_closed()
+                await asyncio.wait_for(writer.wait_closed(), timeout=2.0)
             except Exception:
                 pass
 
@@ -975,7 +975,7 @@ class BancClient:
         finally:
             try:
                 writer.close()
-                await writer.wait_closed()
+                await asyncio.wait_for(writer.wait_closed(), timeout=2.0)
             except Exception:
                 pass
 
@@ -998,7 +998,7 @@ class BancClient:
         finally:
             try:
                 writer.close()
-                await writer.wait_closed()
+                await asyncio.wait_for(writer.wait_closed(), timeout=2.0)
             except Exception:
                 pass
 
@@ -1022,7 +1022,7 @@ class BancClient:
         finally:
             try:
                 writer.close()
-                await writer.wait_closed()
+                await asyncio.wait_for(writer.wait_closed(), timeout=2.0)
             except Exception:
                 pass
 
@@ -1057,7 +1057,7 @@ class BancClient:
         finally:
             try:
                 writer.close()
-                await writer.wait_closed()
+                await asyncio.wait_for(writer.wait_closed(), timeout=2.0)
             except Exception:
                 pass
 
@@ -1078,7 +1078,7 @@ class BancClient:
         finally:
             try:
                 writer.close()
-                await writer.wait_closed()
+                await asyncio.wait_for(writer.wait_closed(), timeout=2.0)
             except Exception:
                 pass
 
@@ -1112,7 +1112,7 @@ class BancClient:
         finally:
             try:
                 writer.close()
-                await writer.wait_closed()
+                await asyncio.wait_for(writer.wait_closed(), timeout=2.0)
             except Exception:
                 pass
 
@@ -1142,7 +1142,7 @@ class BancClient:
         finally:
             try:
                 writer.close()
-                await writer.wait_closed()
+                await asyncio.wait_for(writer.wait_closed(), timeout=2.0)
             except Exception:
                 pass
 
@@ -1184,7 +1184,7 @@ class BancClient:
         finally:
             try:
                 writer.close()
-                await writer.wait_closed()
+                await asyncio.wait_for(writer.wait_closed(), timeout=2.0)
             except Exception:
                 pass
 
@@ -1239,7 +1239,7 @@ class BancClient:
         finally:
             try:
                 writer.close()
-                await writer.wait_closed()
+                await asyncio.wait_for(writer.wait_closed(), timeout=2.0)
             except Exception:
                 pass
 
@@ -1271,7 +1271,7 @@ class BancClient:
         finally:
             try:
                 writer.close()
-                await writer.wait_closed()
+                await asyncio.wait_for(writer.wait_closed(), timeout=2.0)
             except Exception:
                 pass
 
@@ -1795,16 +1795,46 @@ create_banc_client_from_config._is_default_impl = True
 # Local Multicast Client (UDP)
 # ---------------------------------------------------------------------------
 
+_MCAST_EOS = object()
+
+
 class _MulticastProtocol(asyncio.DatagramProtocol):
     """Internal Asyncio Protocol for handling incoming UDP datagrams."""
     def __init__(self, queue):
         self.queue = queue
+        self.transport = None
+        self.last_error = None
 
     def connection_made(self, transport):
         self.transport = transport
 
+    def _enqueue_item(self, item):
+        try:
+            self.queue.put_nowait(item)
+        except asyncio.QueueFull:
+            try:
+                dropped = self.queue.get_nowait()
+                if dropped is _MCAST_EOS:
+                    self.queue.put_nowait(_MCAST_EOS)
+                    return
+            except asyncio.QueueEmpty:
+                pass
+            try:
+                self.queue.put_nowait(item)
+            except asyncio.QueueFull:
+                pass
+
     def datagram_received(self, data, addr):
-        self.queue.put_nowait((data, addr))
+        self._enqueue_item((data, addr))
+
+    def error_received(self, exc):
+        self.last_error = exc
+        self._enqueue_item(_MCAST_EOS)
+
+    def connection_lost(self, exc):
+        if exc is not None:
+            self.last_error = exc
+        self._enqueue_item(_MCAST_EOS)
 
 
 def enforce_multicast_group(group: str) -> str:
@@ -1872,7 +1902,7 @@ class MulticastClient:
 
     async def _start_multicast_endpoint(self, loop):
         """Creates and joins the high-throughput UDP multicast endpoint."""
-        queue = asyncio.Queue()
+        queue = asyncio.Queue(maxsize=4096)
 
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
         try:
@@ -1915,19 +1945,23 @@ class MulticastClient:
         except OSError:
             pass
 
-        transport, _ = await loop.create_datagram_endpoint(
+        transport, protocol = await loop.create_datagram_endpoint(
             lambda: _MulticastProtocol(queue),
             sock=sock
         )
-        return queue, transport
+        return queue, transport, protocol
 
     async def listen(self):
         """An asynchronous generator that yields raw packet bytes as they arrive."""
         loop = asyncio.get_running_loop()
-        queue, transport = await self._start_multicast_endpoint(loop)
+        queue, transport, protocol = await self._start_multicast_endpoint(loop)
         try:
             while True:
-                data, addr = await queue.get()
+                item = await queue.get()
+                if item is _MCAST_EOS:
+                    err = getattr(protocol, "last_error", None)
+                    raise OSError(f"Multicast transport closed/lost: {err}" if err else "Multicast transport closed")
+                data, addr = item
                 yield data, addr
         finally:
             transport.close()
@@ -1935,18 +1969,29 @@ class MulticastClient:
     async def listen_batches(self, max_batch: int = 128):
         """Asynchronous generator draining up to max_batch queued datagrams per wakeup."""
         loop = asyncio.get_running_loop()
-        queue, transport = await self._start_multicast_endpoint(loop)
+        queue, transport, protocol = await self._start_multicast_endpoint(loop)
         limit = max(1, int(max_batch or 128))
         try:
             while True:
                 first = await queue.get()
+                if first is _MCAST_EOS:
+                    err = getattr(protocol, "last_error", None)
+                    raise OSError(f"Multicast transport closed/lost: {err}" if err else "Multicast transport closed")
                 batch = [first]
+                eos_seen = False
                 while len(batch) < limit:
                     try:
-                        batch.append(queue.get_nowait())
+                        nxt = queue.get_nowait()
                     except asyncio.QueueEmpty:
                         break
+                    if nxt is _MCAST_EOS:
+                        eos_seen = True
+                        break
+                    batch.append(nxt)
                 yield batch
+                if eos_seen:
+                    err = getattr(protocol, "last_error", None)
+                    raise OSError(f"Multicast transport closed/lost: {err}" if err else "Multicast transport closed")
         finally:
             transport.close()
 

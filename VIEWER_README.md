@@ -138,11 +138,11 @@ The Viewer interface provides a clean, dark-mode railway dispatching environment
 
 ![ApexBOS Viewer Main Screen](images/Viewer/ViewerMainScreen.png)
 
-- **Track Layout Canvas**: Anti-aliased track lines rendering line topology, sidings, crossovers, and junctions.
+- **Track Layout Canvas**: Anti-aliased track lines rendering line topology, sidings, crossovers, turnouts with unlined-leg switch gaps, and multi-head signals with 3-second change halos.
+- **Telemetry Panels & WIU Address Table**: Floating panels (`WIU Address Table`, `Packet Scroller`, `Special Locos`, `EMP Tracker`, `Train Board`) with strict top-panel Z-order event isolation, sortable/resizable `NAME` and numeric `ID` columns in the WIU Table, and **`Clr Cache`** reset buttons on WIU Table and Packet Scroller.
 - **Top HUD Control Bar**:
-  - Layout title and version badge.
-  - UTC and local dispatching clock.
-  - Interactive toggles: `Lbls(On/Off)`, `InfTrns(On/Off)`, `Grid(On/Off)`, `Map(On/Off)`, `DVR`, `WIU Table`, `Packets`, `Chat`.
+  - Layout title, zoom scale, frame age counter, and mode toggle (`Mode: Monitor` / `Mode: Research` via `F2`).
+  - Interactive toggles: `<< Prev`, `Pause/Resume (Space)`, `Next >>`, `LIVE (L)`, `Edit (E)`, `Save Prefs (S)`, `Lbls(On/Off)`, `InfTrns(On/Off)`, `RawLog`, `CovMap (M)`, `CloudLayouts (B)`, `Layout (O)`, and optional `Why?(I)`.
 - **Bottom Status & Telemetry Bar**:
   - Real-time frame rate (FPS).
   - Telemetry freshness counter (milliseconds since last received state frame).
@@ -195,9 +195,34 @@ The Viewer interface provides a clean, dark-mode railway dispatching environment
 ![ApexBOS Viewer WIU Research, CTC 128-Bit Matrix, and Observed Discoveries](images/Viewer/ViewerWiuResearchAndTimeline.png)
 
 - **Live Monitoring vs. Research Mode (`F2`)**: Click **`Mode: Monitor` / `Mode: Research`** in the top HUD bar (or press `F2`) to switch between fast monitoring and full telemetry bit/corridor analysis.
-- **WIU Bit Research (`P`)**: Displays 16/24/32-bit `0x33`/`0x34` payload bit positions (`MSB->LSB`), highlights static vs. flipped bits in real time, supports Auto-DP bit probing (`+Sig` / `+Sw` / `+Occ`), and exports confirmed bindings.
-- **CTC 128-Bit Inspector (`C`)**: Displays 16 byte groups across `K` (Indication), `C` (Command), `*` (`K|C`), and `Z` (OOS) frames with `Pale=Static / Bright=Changed` diffing and `LSB-LT (Flip)` order switching.
+- **Resizable WIU Bit Research (`P`)**: Tracks **35 unique transitions** across 16/24/32-bit `0x33`/`0x34` payloads (`MSB->LSB`), draws decoded colored signal head lamps, `NRM`/`REV` turnout switch glyphs, and numeric bit values in the Decoded column, supports Auto-DP bit probing (`+Sig` / `+Sw` / `+Occ`), and points directly to associated layout elements on hover.
+- **Resizable Split `K|C` CTC 128-Bit Inspector (`C`)**: Displays halved `1x2 K` (left) + `1x2 C` (right) pixel columns with connected unchanged vertical bars, separate `K Δ` (Ind) and `C Δ` (Cmd) columns, `CFG`/`EFF` and `#1` dividers, interactive element **Monitor checkboxes** with colored bit numbers, unconfigured changed-bit warnings (`!` banner + underscore), and cross-panel hover pointer lines between deltas, pixel columns, checkboxes, and layout elements.
 - **Observed Discoveries & Timeline (`T`)**: Tracks chronological events, corridor switch/block transitions, RR/SubDiv filters, candidate `[Apply]` auto-binding buttons, `Start Over`, and `Export`.
+
+---
+
+### Special Locomotives Panel & Breadcrumb Map (`ViewerSpecialLocosPanel.png`)
+
+![ApexBOS Viewer Special Locos Watchlist and History](images/Viewer/ViewerSpecialLocosPanel.png)
+
+- **Global Watchlist Sightings & Sound Chime (`Snd:ON/OFF`)**: Highlights watched locomotives across DPU, EOT/HOT, Radio ID, Loco Name, and CTC packets with configurable arrival chimes, age-based color fading, **`Clear Sighted`** resets, and inline watchlist editing (`Edit...`).
+- **Location History & Breadcrumb Trails**: Clicking a Special Loco opens its tiered GPS fix & packet history drawer (default 3-hour retention) and pins its trajectory, bearing vector, and uncertainty radius on the interactive map inset.
+
+---
+
+### EMP Tracking, Red Alerts, 10201 LCCM & Loco Messages (`ViewerEmpAndTrainDetails.png`)
+
+![ApexBOS Viewer EMP Tracker and Loco EMP Messages](images/Viewer/ViewerEmpAndTrainDetails.png)
+
+- **Reassembled Class D EMP History**: Displays full reconstructed multi-fragment Track Bulletins (speed restrictions, track designators, `TAT#`/crew redactions), diagnostic/fault ASCII payloads, **`2083` (`0x0823`)** Red Alerts, and **`10201` LCCM** NMEA GPS fixes with clickable **`[GPS]`** map pins, **`[Top]`** quick-scroll button, scroll-offset retention, **`w.*`** wayside element GPS resolution, and **`Map All`** multi-pin plotting.
+
+---
+
+### Train Info Assignment & Path History (`ViewerTrainAssignModal.png`)
+
+![ApexBOS Viewer Assign Train Info Dialog](images/Viewer/ViewerTrainAssignModal.png)
+
+- **Unified Train & Loco Inspector Modal**: Clicking any confirmed train or PTC locomotive on the Train Board opens `ASSIGN TRAIN INFO` with **`ui_text_editor.py`** multi-position editing alongside quick access to **`Delete Train`**, **`EMP Messages`** (when Class D EMP traffic exists), and Confirmed Train **`Path History`** (click any signal to center map or **`Map All`**).
 
 ---
 
@@ -556,6 +581,26 @@ python View_ApexBOS.220.py --engine-host 192.168.1.100 --engine-port 5008 --mcas
 - **Left Click on Train Badge**: Opens the Train Symbol / ID Assignment dialog.
 - **Hover on Train Row (Train Scroller)**: Activates live visual locator, highlighting route path and drawing leader line with radar pulse to the train.
 - **Hover on WIU Row (Address Table)**: Activates live asset locator, drawing leader line to physical equipment and highlighting all linked signals/switches.
+
+---
+
+## What's New in `v26.1220.17` (Since `v26.1210.03`)
+
+- **Special Locomotives Panel & Global Editor (`special_locos.py`)**: Displays matched locomotives from the global special-loco watchlist with resizable/sortable columns, age-based color fading toward a subdued tint, configurable arrival chime (**`Snd:ON/OFF`**), 3-hour configurable history retention, **Clear Sighted** reset, full in-Viewer editing, and click-to-map breadcrumb trails (`Special Locos History`).
+- **Resizable Split `K|C` CTC & Enhanced 35-Row WIU Research**:
+  - **CTC Split `K|C` Matrix**: Splits 2x2 cells into `1x2 K` (left) and `1x2 C` (right) pixels, separates `K Δ` and `C Δ` text columns with vertical unchanged lines, adds `CFG`/`EFF` & `#1` divider lines, interactive header element checkmarks with colored bit numbers, unconfigured changed-bit warnings (`!` header banner + underline), cross-panel hover pointers, and resizable panel clipping.
+  - **WIU Research (`P`)**: Expands history to 35 unique transitions with decoded colored signal heads, `NRM`/`REV` turnout switch graphics, numeric bit values, and hover pointers back to layout elements.
+- **WIU Address Table `NAME` + `ID` Columns & Cache Clear**: Splits `NAME` (from layout/`id_names.db`) and numeric `ID` into separate sortable and column-resizable columns, and adds **`Clr Cache`** buttons on both WIU Table and Packet Scroller.
+- **Panel Z-Order Isolation**: Enforces strict active-panel Z-order so mouse hover tooltips, wheel scrolling, and clicks never bleed through to obscured panels or canvas elements underneath.
+- **Train Board GPS, EMP Messages & Path History Popups**:
+  - PTC Loco rows in the Train Board feature a small **`GPS`** button to pinpoint known coordinates directly on the mini-map, while clicking any train/special loco row consistently opens Edit Train Info.
+  - Edit Train Info offers **`EMP Messages`** (with preserved scroll offset, a **`Top`** button, clickable `w.*` CTC element `GPS` buttons, and **`Map All`**) for PTC locos and **`Path History`** (click any visited signal to map it, or **`Map All`**) for Confirmed trains.
+  - EMP Panel saves up to 35 history entries per row and renders multi-fragment bulletins/faults/diagnostics, speed/track metadata, `10201` LCCM GPS pins, and `2083` (`0x0823`) alerts.
+- **Refined Board Readability, Hover UX & Signal/Turnout Rendering**:
+  - **Viewport-Culled Rendering & 3s Change Pulses**: Draws only elements inside the current zoom/pan viewport for major CPU savings and flashes 3-second radiating rings on signal/turnout changes.
+  - **Decoupled Occupancy & Tentative Shading**: Raw occupancy renders red tracks without creating Train Board entries; Confirmed trains (blue badges, compact tags, `-.-MPH` when speed is unknown) and Tentative trains (lighter red track shading, deletable from Train Board) appear cleanly, with enlarged opaque hover badges and corner-docked Train Board / EMP tooltips that never obscure adjacent rows.
+  - **Accurate Multi-Head Hitboxes & Turnout Switch Gaps**: Middle/bottom signal heads align with their Creator canvas positions and click bounds; diagonal and tangent turnouts render an unmistakable gap on the unlined leg.
+- **Window Startup Mode & Full Text Editing**: Honors `viewer_window_mode` (`maximized` default / `suggested` / `last` geometry via `window_state_utils.py`, including Linux upstream `pygame._sdl2.video.Window` fixes) and uses `ui_text_editor.py` for key repeat, cursor navigation, `Delete`, `Ctrl+A`/`C`/`X`/`V`, and click-to-cursor across all Viewer prompts, dialogs, inspector fields, and chat boxes.
 
 ---
 

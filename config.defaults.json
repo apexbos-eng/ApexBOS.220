@@ -1,5 +1,5 @@
 {
-  "version": "v26.1210.03",
+  "version": "v26.1220.17",
   "common": {
     "deployment_mode": "local",
     "packet_source": "flux",
@@ -12,7 +12,7 @@
       "ui_port": 23010,
       "auth_secret": "",
       "encryption_key": "",
-      "identity": "ApexNode_5ceedb71",
+      "identity": "ApexNode_0386d196",
       "banc_initial_history_sec": 60
     },
     "multicast": {
@@ -122,6 +122,12 @@
     "time_scale": 360.0,
     "inferred_timeout_sec": 120,
     "train_logic_interval_sec": 7.0,
+    "enable_why": false,
+    "special_locos_file": "config/special_locos.json",
+    "special_locos_track_in_boards": false,
+    "special_locos_max_packets": 0,
+    "special_locos_max_locations": 25,
+    "special_locos_history_retention_sec": 10800.0,
     "emp_tracking_enabled": true,
     "emp_track_only_configured_ids": false,
     "emp_fade_timeout_sec": 120.0,
@@ -131,6 +137,7 @@
       "1071",
       "2070",
       "2081",
+      "2083",
       "2084",
       "2087",
       "2210",
@@ -182,7 +189,7 @@
       "banc_port": "none",
       "auth_secret": "",
       "encryption_key": "",
-      "identity": "ApexNode_5ceedb71",
+      "identity": "ApexNode_0386d196",
       "banc_initial_history_sec": 60
     }
   },
@@ -193,20 +200,26 @@
     "mcast_group": "224.1.1.1",
     "mcast_port": 5007,
     "stale_timeout": 120.0,
+    "window_mode": "maximized",
+    "enable_why": false,
     "banc_host": "none",
     "banc_port": 23009,
     "auth_secret": "",
     "encryption_key": "",
-    "identity": "ApexNode_5ceedb71"
+    "identity": "ApexNode_0386d196"
   },
   "creator": {
     "db_path": "wius.db",
     "default_layout": "layouts/arrow_layout.json",
+    "window_mode": "maximized",
     "banc_host": "none",
     "banc_port": 23009,
     "auth_secret": "",
     "encryption_key": "",
-    "identity": "ApexNode_5ceedb71"
+    "identity": "ApexNode_0386d196"
+  },
+  "chroma": {
+    "window_mode": "maximized"
   },
   "banc": {
     "port": 23009,

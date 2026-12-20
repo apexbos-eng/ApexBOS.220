@@ -67,7 +67,7 @@ Using the mouse wheel zooms smoothly around the cursor down to a 30 kHz span (~1
 ![ApexBOSChroma Zoomed Blips](images/Chroma/ChromaZoomedBlips.png)
 
 ### Paused Waterfall & Packet Inspector Card (`ChromaBlipInspector.png`)
-Pressing **`Space`** freezes both the waterfall and its locked packet blips. Hovering or clicking any blip opens an on-screen inspector card displaying message category, type, rate (`FR`/`HR`), channel, exact frequency and $\Delta f$ offset, RSSI/SNR, Railroad prefix, WIU/Node ID, route (`src -> dst`), sync bit errors, byte length, and raw HEX payload.
+Pressing **`Space`** freezes both the waterfall and its locked packet blips. Hovering or clicking any blip opens an on-screen inspector card displaying message category, type, rate (`FR`/`HR`), channel, exact frequency and $\Delta f$ offset, RSSI/SNR, Railroad prefix, resolved station **`Name`** + decimal **`ID`** (`ID` fallback when unnamed), resolved **`Route`** (`src_name (src) -> dst_name (dst)`), sync bit errors, byte length, and raw HEX payload.
 
 ![ApexBOSChroma Blip Inspector](images/Chroma/ChromaBlipInspector.png)
 
@@ -103,8 +103,9 @@ Between the spectrum pane and the waterfall sits the **ITC 220 MHz PTC Channel R
 
 | Visual Indicator | Meaning |
 | :--- | :--- |
-| **Cyan Shaded Band & Label** | Channel is currently monitored by `ApexBOSGrabber`. |
-| **Amber/Gold Shaded Band & `.` Suffix** (e.g. `102.`) | Channel is **locked** in `ApexBOSGrabber` (protected against auto-pruning). |
+| **Cyan Shaded Band & Label** | Monitored channel actively decoding packets (`< 60s` since last decode). |
+| **Amber/Gold Shaded Band & `.` Suffix** (e.g. `103.`) | **Locked** channel in `ApexBOSGrabber` actively decoding packets. |
+| **Orange Shaded Band** (`>= 60s` idle) | Any monitored channel (including locked `.` channels) with no decoded packets for `>= 60s`, fading progressively toward subdued gray (`300s+`) until a fresh packet decodes. |
 | **Green Top Activity Bar** | Rolling 60-second decoded packet rate on that channel. |
 | **Vertical Channel Gridlines** | Automatically scale density (1, 2, 5, or 10 channel steps) as you zoom in/out; exact MHz frequencies appear when zoomed in. |
 
@@ -239,3 +240,11 @@ Generates realistic synthetic bursts and enriched packet blips across PTC, ATCS,
 - **Dialing In Gain for Clean Decoding**: Switch from `AGC` to fixed manual gain (`+`/`-`) and raise gain until the noise floor rises ~3–5 dB above its baseline while keeping strong local bursts below `-10 dBFS` so **`! ADC CLIP !`** never triggers.
 - **Verifying Master Oscillator PPM**: Zoom into an active continuous or frequent channel (such as a base station beacon), disable `AutoPPM`, and step PPM (`-1`/`+1`) until the carrier spike sits dead-center on the vertical channel gridline (and blip inspector $\Delta f$ reads near `0 Hz`).
 - **Hunting Unmonitored Channels**: Click **`BW:Native`** to expand to **`BW:Wide(2.30M)`**, turn on **`MaxHold:On`**, and watch for violet energy peaks appearing on unhighlighted channels—then simply click those channels on the ruler to start demodulating them live in Grabber.
+
+---
+
+## What's New in `v26.1220.17` (Since `v26.1210.03`)
+
+- **Portable Window Launch Geometry (`chroma_window_mode`)**: Configure Chroma in `config.json` or `config_editor.py` to start **`maximized`** (default), **`suggested`**, or restore **`last`** closed position/size across Windows, Linux, and macOS via `window_state_utils.py`.
+- **60-Second Orange & Fade-to-Gray Idle Channel Indicators**: Any monitored channel (even if **locked**) shifts to orange if no packet is successfully decoded for `60s`, then fades gradually toward gray as idle time increases—instantly snapping back to active cyan/gold as soon as a fresh packet decodes.
+- **Decoded Station Names & Decimal ID Blips (`config/id_names.db`)**: `PacketRuleEnricher` reads the shared SQLite WAL dictionary (`config/id_names.db`, kept fresh in the background by Dispatcher Engine and Creator) plus explicit Grabber `*_dec` decimal IDs to render real WIU/CTC/Locomotive/Base station names directly on waterfall blips and inside the Blip Inspector Route card, falling back cleanly to full decimal IDs when unnamed (never truncated raw hex).
