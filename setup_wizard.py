@@ -313,7 +313,7 @@ def copy_to_clipboard(text: str) -> bool:
     if sys.platform == "win32":
         try:
             p = subprocess.Popen(["clip"], stdin=subprocess.PIPE, shell=False)
-            p.communicate(input=text.encode("utf-16"))
+            p.communicate(input=text.encode("utf-16-le"))
             if p.returncode == 0:
                 return True
         except Exception:
